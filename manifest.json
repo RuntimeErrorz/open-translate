@@ -1,0 +1,109 @@
+{
+  "manifest_version": 3,
+  "name": "Open Translate — AI 双语网页翻译",
+  "version": "1.0.0",
+  "description": "轻量级 AI 双语对照网页翻译扩展：支持网页双语/原位仅译文、划词/悬停/圈选/输入框翻译、AI 大模型（OpenAI/Claude/Gemini/DeepSeek/Ollama/Chrome 内置 AI）、AI 专家与术语库、本地隐私脱敏。",
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png",
+      "48": "icons/48.png",
+      "128": "icons/128.png"
+    },
+    "default_title": "Open Translate 双语翻译"
+  },
+  "background": {
+    "service_worker": "background/service-worker.js",
+    "type": "module"
+  },
+  "side_panel": {
+    "default_path": "sidepanel/sidepanel.html"
+  },
+  "options_page": "options/options.html",
+  "permissions": [
+    "storage",
+    "activeTab",
+    "contextMenus",
+    "sidePanel",
+    "declarativeNetRequest",
+    "alarms"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "local_llm_cors",
+        "enabled": true,
+        "path": "rules/local_llm_cors.json"
+      }
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>", "file:///*"],
+      "js": ["content/guard.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "matches": ["<all_urls>", "file:///*"],
+      "resources": [
+        "content/main.js",
+        "content/dom-walker.js",
+        "content/inplace-mapper.js",
+        "content/translator.js",
+        "content/ui-overlay.js",
+        "content/selection-translator.js",
+        "content/screenshot-area.js",
+        "content/input-translator.js",
+        "content/search-enhancement.js",
+        "content/styles.css",
+        "shared/constants.js",
+        "shared/site-rules.js",
+        "shared/builtin-rules-generated.js",
+        "shared/lang.js",
+        "shared/i18n.js",
+        "shared/ai-experts.js",
+        "shared/pii-guard.js"
+      ]
+    }
+  ],
+  "commands": {
+    "toggle-translate-page": {
+      "suggested_key": {
+        "default": "Alt+Q"
+      },
+      "description": "切换当前网页双语翻译"
+    },
+    "toggle-translation-mode": {
+      "suggested_key": {
+        "default": "Alt+T"
+      },
+      "description": "切换双语对照 / 仅显示译文模式"
+    },
+    "translate-input-box": {
+      "suggested_key": {
+        "default": "Alt+U"
+      },
+      "description": "翻译当前聚焦输入框内容"
+    },
+    "toggle-side-panel": {
+      "suggested_key": {
+        "default": "Alt+E"
+      },
+      "description": "打开或关闭翻译侧边栏"
+    }
+  }
+}

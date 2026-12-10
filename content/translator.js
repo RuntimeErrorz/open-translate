@@ -1,0 +1,1555 @@
+/**
+ * Bilingual Webpage Translation Controller — Surpassing Official & Open-Source Parity:
+ * - Token-level structural in-place TextNode replacement (`inplace-mapper.js`)
+ * - Hierarchical Merged Site Rules (`resolveMergedSiteRule`, `selectorMatches`, `additional*`, remote rules)
+ * - Open Shadow DOM recursive traversal & automatic style injection
+ * - Smart Readability + Main-Area ("main") vs Whole-Page ("all") modes
+ * - SPA `history` / `popstate` / `hashchange` URL change detection & `body` MutationObserver
+ * - 24 visual themes, typography vars, independent blur mask, double-click edit persistence
+ * - Stage-1 AI Refined bounded synchronous pre-analysis + real DOM term highlighting (`.bf-term-highlight`)
+ * - Immediate-to-Page-End mode, `<br>` splitting, `pre`-like line translation, and live per-tab badge
+ * - Abortable `translateStream` Port (falls back to injected `rpcCall` cleanly for unit tests)
+ */
+
+import {
+  matchUrlPattern,
+  resolveMergedSiteRule,
+  resolveSceneProviderId,
+} from "../shared/constants.js";
+import { detectPageLanguage } from "../shared/lang.js";
+import {
+  QUEUED_ATTR,
+  TRANSLATED_ATTR,
+  WALKED_ATTR,
+  WRAPPER_CLASS,
+  collectElementTextNodes,
+  collectTranslatableElementsAsync,
+  hasTranslationBoundaryAncestor,
+  hasTranslationBoundaryDescendant,
+  isAlreadyTargetLanguage,
+  isExcludedElement,
+  isPreLikeElement,
+  joinPreLikeTranslation,
+  renderTranslatedIntoFragment,
+  resolveTranslationRoots,
+  serializeInlineHtml,
+  splitPreLikeText,
+  stripPlaceholderTags,
+} from "./dom-walker.js";
+import { applyInPlaceTextReplacement, revertInPlaceTextReplacement } from "./inplace-mapper.js";
+
+const BLOCK_DUAL_TAGS = new Set([
+  "P", "H1", "H2", "H3", "H4", "H5", "H6", "BLOCKQUOTE", "LI", "FIGCAPTION", "DD", "DT", "DIV",
+]);
+const RTL_LANGS = new Set(["ar", "he", "fa", "ur"]);
+
+function stripTags(str) {
+  return stripPlaceholderTags(str);
+}
+
+function normalizeCompare(str) {
+  return stripTags(str).replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function simpleHash(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+function overrideStorageKey(sourceText, targetLang) {
+  return `bf_edit:${location.pathname}:${targetLang}:${simpleHash(sourceText)}`;
+}
+
+export function saveEditOverride(sourceText, targetLang, editedText) {
+  try {
+    localStorage.setItem(overrideStorageKey(sourceText, targetLang), String(editedText));
+  } catch {}
+}
+
+export function loadEditOverride(sourceText, targetLang) {
+  try {
+    return localStorage.getItem(overrideStorageKey(sourceText, targetLang));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Highlight extracted AI Refined glossary terms inside a translated container node.
+ */
+export function applyTermHighlightsToElement(container, terms = {}) {
+  const undoOps = [];
+  const undo = () => {
+    for (let i = undoOps.length - 1; i >= 0; i--) {
+      const { parent, origNode, inserted } = undoOps[i];
+      if (!parent || !inserted[0]?.isConnected) continue;
+      parent.insertBefore(origNode, inserted[0]);
+      for (const n of inserted) n.remove();
+    }
+    undoOps.length = 0;
+  };
+  if (!container || !terms || typeof terms !== "object") return { count: 0, undo };
+  const entries = Object.entries(terms)
+    .filter(([src, tgt]) => src && tgt && String(tgt).trim().length >= 2)
+    .sort((a, b) => String(b[1]).length - String(a[1]).length);
+  if (!entries.length) return { count: 0, undo };
+
+  const doc = container.ownerDocument || document;
+  const highlightedOnce = new Set();
+  let count = 0;
+
+  const walk = (node) => {
+    if (!node) return;
+    if (node.nodeType === 1) {
+      if (
+        node.classList?.contains("bf-term-highlight") ||
+        node.tagName === "CODE" ||
+        node.tagName === "SCRIPT" ||
+        node.tagName === "STYLE"
+      ) {
+        return;
+      }
+      for (const child of Array.from(node.childNodes)) walk(child);
+      return;
+    }
+    if (node.nodeType !== 3) return;
+    const text = node.nodeValue || "";
+    if (text.trim().length < 2) return;
+
+    for (const [src, tgt] of entries) {
+      const targetStr = String(tgt).trim();
+      if (highlightedOnce.has(targetStr)) continue;
+      let matched = "";
+      let idx = text.indexOf(targetStr);
+      if (idx >= 0) {
+        matched = targetStr;
+      } else {
+        const lower = text.toLowerCase();
+        const srcLower = String(src).trim().toLowerCase();
+        if (srcLower.length >= 3) {
+          idx = lower.indexOf(srcLower);
+          if (idx >= 0) matched = text.slice(idx, idx + src.trim().length);
+        }
+      }
+      if (idx < 0 || !matched || !node.parentNode) continue;
+
+      const parent = node.parentNode;
+      const before = text.slice(0, idx);
+      const after = text.slice(idx + matched.length);
+      const inserted = [];
+      if (before) inserted.push(doc.createTextNode(before));
+      const span = doc.createElement("span");
+      span.className = "bf-term-highlight";
+      span.setAttribute("data-term", String(src));
+      span.title = `术语对照：${src} → ${tgt}`;
+      span.textContent = matched;
+      inserted.push(span);
+      if (after) inserted.push(doc.createTextNode(after));
+
+      const frag = doc.createDocumentFragment();
+      for (const n of inserted) frag.appendChild(n);
+      parent.replaceChild(frag, node);
+      undoOps.push({ parent, origNode: node, inserted });
+      highlightedOnce.add(targetStr);
+      count += 1;
+      break;
+    }
+  };
+
+  walk(container);
+  return { count, undo };
+}
+
+export class PageTranslator {
+  constructor(rpcCall, { onLoadingChange, onStatsChange, onUrlChange } = {}) {
+    this.rpcCall = rpcCall;
+    this.onLoadingChange = onLoadingChange || (() => {});
+    this.onStatsChange = onStatsChange || (() => {});
+    this.onUrlChange = onUrlChange || (() => {});
+    this.active = false;
+    this.config = null;
+    this.siteRule = null;
+    this.remoteRules = [];
+    this.io = null;
+    this.mo = null;
+    this.urlUnsub = null;
+    this.pendingQueue = [];
+    this.flushTimer = null;
+    this.moTimer = null;
+    this.spaRescanTimer = null;
+    this.activePorts = new Set();
+    this.trackedElements = new Set();
+    this.records = new Set();
+    this.shadowRoots = new Set();
+    this.elementCache = new WeakMap();
+    this.stylesInjected = false;
+    this.siteCssEl = null;
+    this.customGlobalCssEl = null;
+    this.generation = 0;
+    this.inFlightBatches = 0;
+    this.originalTitle = null;
+    this.translatedTitle = null;
+    this.articleContext = null;
+    this.lastTranslatedCount = 0;
+    this.lastErrorCount = 0;
+    this.activeProviderUsed = null;
+    this.immediateMode = false;
+  }
+
+  setRemoteRules(rules = []) {
+    this.remoteRules = Array.isArray(rules) ? rules : [];
+  }
+
+  getStats() {
+    let translatedCount = 0;
+    let errorCount = 0;
+    for (const rec of this.records) {
+      if (rec.translated) translatedCount += 1;
+      else if (rec.hasError) errorCount += 1;
+    }
+    return {
+      active: this.active,
+      translatedCount,
+      errorCount,
+      providerId: this.activeProviderUsed || (this.config ? this._effectiveProviderId(this.config) : ""),
+      articleContext: this.articleContext,
+    };
+  }
+
+  _notifyStats() {
+    const stats = this.getStats();
+    this.onStatsChange(stats);
+    if (window === window.top) {
+      const badgeStatus =
+        !this.active
+          ? "idle"
+          : this.inFlightBatches > 0
+            ? "translating"
+            : stats.errorCount > 0 && stats.translatedCount === 0
+              ? "error"
+              : "done";
+      this.rpcCall("setBadge", {
+        status: badgeStatus,
+        count: stats.translatedCount,
+        errors: stats.errorCount,
+      }).catch(() => {});
+    }
+  }
+
+  ensureStyles(targetRoot = null) {
+    const cssUrl = chrome.runtime.getURL("content/styles.css");
+    if (targetRoot) {
+      if (!targetRoot.querySelector("#bf-translate-styles")) {
+        const link = document.createElement("link");
+        link.id = "bf-translate-styles";
+        link.rel = "stylesheet";
+        link.href = cssUrl;
+        targetRoot.appendChild(link);
+      }
+      return;
+    }
+
+    if (this.stylesInjected) return;
+    if (!document.getElementById("bf-translate-styles")) {
+      const link = document.createElement("link");
+      link.id = "bf-translate-styles";
+      link.rel = "stylesheet";
+      link.href = cssUrl;
+      (document.head || document.documentElement).appendChild(link);
+    }
+    this.stylesInjected = true;
+  }
+
+  _injectSiteCss() {
+    if (this.siteCssEl) {
+      this.siteCssEl.remove();
+      this.siteCssEl = null;
+    }
+    const rules = this.siteRule?.injectedCss;
+    if (rules?.length) {
+      const style = document.createElement("style");
+      style.id = "bf-site-rule-css";
+      style.textContent = Array.isArray(rules) ? rules.join("\n") : String(rules);
+      (document.head || document.documentElement).appendChild(style);
+      this.siteCssEl = style;
+    }
+    if (this.customGlobalCssEl) {
+      this.customGlobalCssEl.remove();
+      this.customGlobalCssEl = null;
+    }
+    if (this.config?.customGlobalCss?.trim()) {
+      const style = document.createElement("style");
+      style.id = "bf-custom-global-css";
+      style.textContent = this.config.customGlobalCss;
+      (document.head || document.documentElement).appendChild(style);
+      this.customGlobalCssEl = style;
+    }
+  }
+
+  _resolveRule(config) {
+    return resolveMergedSiteRule(location.href, {
+      customRules: config?.customSiteRules || [],
+      remoteRules: this.remoteRules,
+      doc: typeof document !== "undefined" ? document : null,
+    });
+  }
+
+  _effectiveMode(config, siteRule) {
+    if (matchUrlPattern(location.href, config?.translationOnlyDomains)) return "translation";
+    if (matchUrlPattern(location.href, config?.dualModeDomains)) return "dual";
+
+    const urlPatterns = config?.translationModeUrlPattern || {};
+    for (const [pat, mode] of Object.entries(urlPatterns)) {
+      if ((mode === "dual" || mode === "translation") && matchUrlPattern(location.href, [pat])) {
+        return mode;
+      }
+    }
+
+    const langPatterns = config?.translationModeLanguagePattern || {};
+    if (Object.keys(langPatterns).length > 0 && typeof document !== "undefined") {
+      const pageLang = detectPageLanguage(document);
+      if (langPatterns[pageLang] === "dual" || langPatterns[pageLang] === "translation") {
+        return langPatterns[pageLang];
+      }
+    }
+
+    if (siteRule?.translationMode === "dual" || siteRule?.translationMode === "translation") {
+      return siteRule.translationMode;
+    }
+    return config?.translationMode || "dual";
+  }
+
+  _effectiveTheme(config, siteRule) {
+    const themePatterns = config?.translationThemePatterns || {};
+    for (const [pat, theme] of Object.entries(themePatterns)) {
+      if (theme && matchUrlPattern(location.href, [pat])) return theme;
+    }
+    if (siteRule?.theme) return siteRule.theme;
+    return config?.theme || "default";
+  }
+
+  _effectiveProviderId(config, siteRule = this.siteRule) {
+    if (siteRule?.service && config?.providers?.[siteRule.service]) {
+      return siteRule.service;
+    }
+    return resolveSceneProviderId(config, "webpage");
+  }
+
+  applyDocumentState(config) {
+    const prev = this.config;
+    const prevProvider = prev ? this._effectiveProviderId(prev, this.siteRule) : null;
+
+    this.config = config;
+    this.siteRule = this._resolveRule(config);
+
+    const nextMode = this._effectiveMode(config, this.siteRule);
+    const nextTheme = this._effectiveTheme(config, this.siteRule);
+    const nextProvider = this._effectiveProviderId(config, this.siteRule);
+
+    const rootEl = document.documentElement;
+    rootEl.setAttribute("data-bf-theme", nextTheme);
+    rootEl.setAttribute("data-bf-position", config.translationPosition || "after");
+
+    if (config.translationMask) rootEl.setAttribute("data-bf-mask", "1");
+    else rootEl.removeAttribute("data-bf-mask");
+
+    const spacing = Number.isFinite(Number(config.translationSpacing)) ? Number(config.translationSpacing) : 8;
+    rootEl.style.setProperty("--bf-translation-spacing", `${spacing}px`);
+    if (config.translationFont && config.translationFont !== "inherit") {
+      rootEl.setAttribute("data-bf-custom-font", "1");
+      rootEl.style.setProperty("--bf-target-font", config.translationFont);
+    } else {
+      rootEl.removeAttribute("data-bf-custom-font");
+      rootEl.style.removeProperty("--bf-target-font");
+    }
+    if (config.translationFontSize && config.translationFontSize !== "inherit") {
+      rootEl.setAttribute("data-bf-custom-font-size", "1");
+      rootEl.style.setProperty("--bf-target-font-size", config.translationFontSize);
+    } else {
+      rootEl.removeAttribute("data-bf-custom-font-size");
+      rootEl.style.removeProperty("--bf-target-font-size");
+    }
+    if (config.translationLineHeight && config.translationLineHeight !== "inherit") {
+      rootEl.setAttribute("data-bf-custom-line-height", "1");
+      rootEl.style.setProperty("--bf-target-line-height", config.translationLineHeight);
+    } else {
+      rootEl.removeAttribute("data-bf-custom-line-height");
+      rootEl.style.removeProperty("--bf-target-line-height");
+    }
+    if (config.translationColor && config.translationColor.trim()) {
+      rootEl.setAttribute("data-bf-custom-color", "1");
+      rootEl.style.setProperty("--bf-target-color", config.translationColor.trim());
+    } else {
+      rootEl.removeAttribute("data-bf-custom-color");
+      rootEl.style.removeProperty("--bf-target-color");
+    }
+
+    if (this.active) {
+      const needsRetranslate =
+        prev &&
+        (prev.translationArea !== config.translationArea ||
+          prev.targetLanguage !== config.targetLanguage ||
+          prev.sourceLanguage !== config.sourceLanguage ||
+          prevProvider !== nextProvider ||
+          prev.activeExpertId !== config.activeExpertId ||
+          Boolean(prev.aiRefined?.enabled) !== Boolean(config.aiRefined?.enabled) ||
+          prev.enableRichInlineTags !== config.enableRichInlineTags ||
+          prev.enablePreLineTranslation !== config.enablePreLineTranslation);
+
+      if (needsRetranslate) {
+        this.restore();
+        this.start(config);
+        return;
+      }
+
+      rootEl.setAttribute("data-bf-state", nextMode);
+      this._injectSiteCss();
+      if (
+        prev &&
+        (prev.translationMode !== nextMode || prev.translationPosition !== config.translationPosition)
+      ) {
+        this._syncAllRecordsToMode(nextMode);
+      }
+      this._applyTitleDisplay();
+    } else {
+      rootEl.removeAttribute("data-bf-state");
+    }
+  }
+
+  installUrlListener() {
+    this._installSpaUrlListener();
+  }
+
+  _installSpaUrlListener() {
+    if (this.urlUnsub || typeof window === "undefined") return;
+    let lastHref = location.href;
+    let timer = null;
+
+    const handleHrefTransition = (reason = "navigation") => {
+      if (location.href === lastHref) return;
+      lastHref = location.href;
+      this.onUrlChange(location.href, reason);
+      if (this.active) {
+        const cfg = this.config;
+        this.restore();
+        if (cfg) {
+          this.start(cfg);
+          this._scheduleSpaRescan();
+        }
+      }
+    };
+
+    const notifyIfChanged = (ev) => {
+      const reason = ev?.detail?.method || ev?.type || "navigation";
+      clearTimeout(timer);
+      timer = setTimeout(() => handleHrefTransition(reason), 200);
+    };
+
+    if (!window.__bfHistoryPatched) {
+      window.__bfHistoryPatched = true;
+      for (const method of ["pushState", "replaceState"]) {
+        const orig = history[method];
+        history[method] = function (...args) {
+          const ret = orig.apply(this, args);
+          window.dispatchEvent(new CustomEvent("bf:urlchange", { detail: { method } }));
+          return ret;
+        };
+      }
+    }
+
+    window.addEventListener("bf:urlchange", notifyIfChanged);
+    window.addEventListener("popstate", notifyIfChanged);
+    window.addEventListener("hashchange", notifyIfChanged);
+    this.urlUnsub = () => {
+      clearTimeout(timer);
+      clearTimeout(this.spaRescanTimer);
+      window.removeEventListener("bf:urlchange", notifyIfChanged);
+      window.removeEventListener("popstate", notifyIfChanged);
+      window.removeEventListener("hashchange", notifyIfChanged);
+    };
+  }
+
+  _scheduleSpaRescan() {
+    clearTimeout(this.spaRescanTimer);
+    const gen = this.generation;
+    const delay = Math.max(400, Math.min(2500, Number(this.siteRule?.urlChangeDelay) || 1000));
+    this.spaRescanTimer = setTimeout(() => {
+      this.spaRescanTimer = null;
+      this._rescanActivePage(gen);
+    }, delay);
+  }
+
+  async _rescanActivePage(gen) {
+    if (!this.active || gen !== this.generation || !this.config) return;
+    this.siteRule = this._resolveRule(this.config);
+    this._injectSiteCss();
+    if (
+      this.siteRule?.isTranslateTitle !== false &&
+      !this.translatedTitle &&
+      document.title &&
+      document.title !== this.originalTitle
+    ) {
+      this.originalTitle = null;
+      this._translatePageTitle(gen);
+    }
+
+    const area = this.config.translationArea || "all";
+    const roots = resolveTranslationRoots(document, this.siteRule, area);
+    for (const root of roots) {
+      const elements = await collectTranslatableElementsAsync(
+        root,
+        this.siteRule,
+        this.config.targetLanguage,
+        {
+          translationArea: area,
+          onShadowRoot: (sr) => this._registerShadowRoot(sr),
+          configuredPairs: this.config.translationLanguagePairs || [],
+          enablePreLineTranslation: this.config.enablePreLineTranslation !== false,
+          lineBreakMaxTextCount: this.config.lineBreakMaxTextCount || 0,
+          strictSelectors: Boolean(this.siteRule?.selectors?.length),
+        },
+      );
+      if (!this.active || gen !== this.generation) return;
+      if (this.immediateMode) this.enqueueImmediateElements(elements);
+      else for (const el of elements) this._observeElement(el);
+    }
+  }
+
+  async start(config, { immediateToEnd = false } = {}) {
+    this.config = config;
+    this.siteRule = this._resolveRule(config);
+    this.immediateMode = Boolean(immediateToEnd || config.translateToPageEndImmediately);
+    this.ensureStyles();
+    this._injectSiteCss();
+    this._installSpaUrlListener();
+
+    this.generation += 1;
+    const gen = this.generation;
+    this.articleContext = null;
+    this.activeProviderUsed = this._effectiveProviderId(config, this.siteRule);
+    this.active = true;
+
+    const effectiveMode = this._effectiveMode(config, this.siteRule);
+    this.applyDocumentState({ ...config, translationMode: effectiveMode });
+    this._notifyStats();
+
+    if (this.siteRule?.isTranslateTitle !== false) {
+      this._translatePageTitle(gen);
+    }
+    this._setupIntersectionObserver();
+
+    const area = config.translationArea || "all";
+    const roots = resolveTranslationRoots(document, this.siteRule, area);
+    this._setupMutationObserver(roots);
+
+    const allCollected = [];
+    for (const root of roots) {
+      const elements = await collectTranslatableElementsAsync(root, this.siteRule, config.targetLanguage, {
+        translationArea: area,
+        onShadowRoot: (sr) => this._registerShadowRoot(sr),
+        configuredPairs: config.translationLanguagePairs || [],
+        enablePreLineTranslation: config.enablePreLineTranslation !== false,
+        lineBreakMaxTextCount: config.lineBreakMaxTextCount || 0,
+      });
+      if (gen !== this.generation || !this.active) return;
+      allCollected.push(...elements);
+    }
+
+    // AI Refined Stage 1: Wait up to 2.5s before sending first batch so opening viewport gets extracted terms
+    if (
+      config.aiRefined?.enabled &&
+      config.aiRefined?.enableArticleTerminology !== false &&
+      allCollected.length >= 2
+    ) {
+      const excerpts = allCollected
+        .slice(0, 6)
+        .map((el) => (el.textContent || "").trim())
+        .filter((s) => s.length >= 20);
+      if (excerpts.length) {
+        const ctx = await Promise.race([
+          this.rpcCall("analyzeArticleContext", {
+            title: document.title || "",
+            excerpts,
+            to: config.targetLanguage,
+            pageUrl: location.href,
+          }).catch(() => null),
+          new Promise((r) => setTimeout(() => r(null), 2500)),
+        ]);
+        if (gen !== this.generation || !this.active) return;
+        if (ctx) {
+          this.articleContext = ctx;
+          this._notifyStats();
+        }
+      }
+    }
+
+    if (this.immediateMode) {
+      this.enqueueImmediateElements(allCollected);
+    } else {
+      for (const el of allCollected) {
+        this._observeElement(el);
+      }
+    }
+
+    if (this.siteRule?.observeUrlChange) {
+      this._scheduleSpaRescan();
+    }
+  }
+
+  enqueueImmediateElements(elements) {
+    this.immediateMode = true;
+    for (const el of elements) {
+      if (!el?.isConnected || this._hasActiveRelation(el)) continue;
+      el.removeAttribute(QUEUED_ATTR);
+      this.io?.unobserve(el);
+      this._enqueueElement(el, false);
+    }
+    this._flushQueue();
+  }
+
+  async translateToPageEndNow(config) {
+    if (!this.active) {
+      await this.start(config, { immediateToEnd: true });
+      return;
+    }
+    this.immediateMode = true;
+    const area = (config || this.config)?.translationArea || "all";
+    const roots = resolveTranslationRoots(document, this.siteRule, area);
+    const remaining = [];
+    for (const root of roots) {
+      const elements = await collectTranslatableElementsAsync(
+        root,
+        this.siteRule,
+        (config || this.config).targetLanguage,
+        {
+          translationArea: area,
+          onShadowRoot: (sr) => this._registerShadowRoot(sr),
+          configuredPairs: (config || this.config).translationLanguagePairs || [],
+          enablePreLineTranslation: (config || this.config).enablePreLineTranslation !== false,
+          lineBreakMaxTextCount: (config || this.config).lineBreakMaxTextCount || 0,
+        },
+      );
+      remaining.push(...elements);
+    }
+    for (const el of this.trackedElements) {
+      if (el.isConnected && !el.hasAttribute(WALKED_ATTR)) remaining.push(el);
+    }
+    this.enqueueImmediateElements(remaining);
+  }
+
+  restore() {
+    this.generation += 1;
+    this.active = false;
+    this.immediateMode = false;
+    this.inFlightBatches = 0;
+    this.onLoadingChange(false);
+    clearTimeout(this.flushTimer);
+    this.flushTimer = null;
+    clearTimeout(this.moTimer);
+    this.moTimer = null;
+    clearTimeout(this.spaRescanTimer);
+    this.spaRescanTimer = null;
+    this.pendingQueue = [];
+    for (const port of this.activePorts) {
+      try {
+        port.postMessage({ type: "abort" });
+        port.disconnect();
+      } catch {}
+    }
+    this.activePorts.clear();
+    this.rpcCall("cancelTranslation", {}).catch(() => {});
+
+    this.io?.disconnect();
+    this.mo?.disconnect();
+    this.io = null;
+    this.mo = null;
+
+    for (const rec of this.records) {
+      try {
+        this._revertRecord(rec);
+      } catch {}
+    }
+    this.records.clear();
+
+    const cleanRoot = (r) => {
+      if (!r?.querySelectorAll) return;
+      r.querySelectorAll(`.${WRAPPER_CLASS}`).forEach((w) => w.remove());
+      r.querySelectorAll(`[${WALKED_ATTR}], [${QUEUED_ATTR}], [${TRANSLATED_ATTR}], [data-bf-translation-only], [data-bf-editing], [data-bf-clamp-unlocked]`).forEach((el) => {
+        el.removeAttribute(WALKED_ATTR);
+        el.removeAttribute(QUEUED_ATTR);
+        el.removeAttribute(TRANSLATED_ATTR);
+        el.removeAttribute("data-bf-translation-only");
+        el.removeAttribute("data-bf-editing");
+        el.removeAttribute("data-bf-clamp-unlocked");
+      });
+    };
+    cleanRoot(document);
+    for (const sr of this.shadowRoots) cleanRoot(sr);
+    try {
+      document.querySelectorAll("*").forEach((node) => {
+        if (node.shadowRoot && node.id !== "bilingual-flow-shadow-host") {
+          cleanRoot(node.shadowRoot);
+        }
+      });
+    } catch {}
+
+    if (this.siteCssEl) {
+      this.siteCssEl.remove();
+      this.siteCssEl = null;
+    }
+
+    if (this.originalTitle !== null && this.translatedTitle !== null) {
+      document.title = this.originalTitle;
+    }
+    this.originalTitle = null;
+    this.translatedTitle = null;
+    this.trackedElements.clear();
+    document.documentElement.removeAttribute("data-bf-state");
+    document.documentElement.removeAttribute("data-bf-mask");
+    this._notifyStats();
+  }
+
+  async toggle(config) {
+    if (this.active) {
+      this.restore();
+      return false;
+    }
+    await this.start(config);
+    return true;
+  }
+
+  setMode(mode) {
+    if (this.config) this.config.translationMode = mode;
+    if (this.active) {
+      document.documentElement.setAttribute("data-bf-state", mode);
+      this._syncAllRecordsToMode(mode);
+      this._applyTitleDisplay();
+    }
+  }
+
+  setArea(area) {
+    if (!this.config) return;
+    this.config.translationArea = area;
+    if (this.active) {
+      this.restore();
+      this.start(this.config);
+    }
+  }
+
+  setTheme(theme) {
+    if (this.config) this.config.theme = theme;
+    document.documentElement.setAttribute("data-bf-theme", theme || "default");
+  }
+
+  setMask(enabled) {
+    if (this.config) this.config.translationMask = Boolean(enabled);
+    if (enabled) document.documentElement.setAttribute("data-bf-mask", "1");
+    else document.documentElement.removeAttribute("data-bf-mask");
+  }
+
+  async translateSingleElement(el, config, scene = "mouseHover") {
+    this.config = config;
+    this.siteRule = this._resolveRule(config);
+    if (!el || isExcludedElement(el, this.siteRule?.excludeSelectors, this.siteRule?.stayOriginalSelectors)) return;
+    this.ensureStyles();
+    document.documentElement.setAttribute("data-bf-theme", this._effectiveTheme(config, this.siteRule));
+
+    for (const rec of this.records) {
+      if (rec.el === el) {
+        this._revertRecord(rec);
+        this.records.delete(rec);
+        return;
+      }
+    }
+    this._enqueueElement(el, true, "dual", scene);
+  }
+
+  _registerShadowRoot(sr) {
+    if (this.shadowRoots.has(sr)) return;
+    this.shadowRoots.add(sr);
+    this.ensureStyles(sr);
+    this.mo?.observe(sr, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["hidden", "aria-hidden"],
+    });
+  }
+
+  _syncAllRecordsToMode(mode) {
+    for (const rec of this.records) {
+      if (!rec.translated || !rec.el.isConnected) continue;
+      this._applyRecordMode(rec, rec.forcedMode || mode);
+    }
+  }
+
+  _revertRecord(rec) {
+    if (rec.undoHighlights) {
+      rec.undoHighlights();
+      rec.undoHighlights = null;
+    }
+    if (rec.clampTargets?.length) {
+      for (const t of rec.clampTargets) {
+        if (t?.isConnected) t.removeAttribute("data-bf-clamp-unlocked");
+      }
+      rec.clampTargets = null;
+    }
+    if (rec.inPlaceBackup) {
+      revertInPlaceTextReplacement(rec.el, rec.inPlaceBackup);
+      rec.inPlaceBackup = null;
+    }
+    if (rec.wrapper?.isConnected) {
+      rec.wrapper.remove();
+    }
+    rec.wrapper = null;
+    if (rec.clampTargets?.length) {
+      for (const t of rec.clampTargets) {
+        if (t?.isConnected) t.removeAttribute("data-bf-clamp-unlocked");
+      }
+      rec.clampTargets = null;
+    }
+    if (rec.el?.isConnected) {
+      rec.el.removeAttribute(WALKED_ATTR);
+      rec.el.removeAttribute(QUEUED_ATTR);
+      rec.el.removeAttribute(TRANSLATED_ATTR);
+      rec.el.removeAttribute("data-bf-translation-only");
+      rec.el.removeAttribute("data-bf-editing");
+      rec.el.removeAttribute("data-bf-clamp-unlocked");
+    }
+  }
+
+  _ruleFilterOpts() {
+    return {
+      excludeSelectors: this.siteRule?.excludeSelectors || [],
+      stayOriginalSelectors: this.siteRule?.stayOriginalSelectors || [],
+    };
+  }
+
+  _attachEditHandler(targetEl, rec) {
+    if (this.config?.enableEditTranslation === false || !targetEl) return;
+    targetEl.addEventListener("dblclick", (ev) => {
+      ev.stopPropagation();
+      if (targetEl.getAttribute("data-bf-editing") === "true") return;
+      targetEl.setAttribute("data-bf-editing", "true");
+      try {
+        targetEl.contentEditable = "plaintext-only";
+      } catch {
+        targetEl.contentEditable = "true";
+      }
+      targetEl.focus();
+
+      const commit = () => {
+        targetEl.removeAttribute("contenteditable");
+        targetEl.removeAttribute("data-bf-editing");
+        const nextText = (targetEl.textContent || "").trim();
+        if (nextText) {
+          rec.translated = nextText;
+          this.elementCache.set(rec.el, { key: rec.cacheKey, translated: nextText });
+          saveEditOverride(rec.text, rec.targetLang, nextText);
+        }
+        targetEl.removeEventListener("blur", commit);
+        targetEl.removeEventListener("keydown", onKey);
+      };
+
+      const onKey = (kev) => {
+        if (kev.key === "Enter" && !kev.shiftKey) {
+          kev.preventDefault();
+          commit();
+        } else if (kev.key === "Escape") {
+          kev.preventDefault();
+          targetEl.textContent = stripTags(rec.translated);
+          targetEl.removeAttribute("contenteditable");
+          targetEl.removeAttribute("data-bf-editing");
+          targetEl.removeEventListener("blur", commit);
+          targetEl.removeEventListener("keydown", onKey);
+        }
+      };
+
+      targetEl.addEventListener("blur", commit);
+      targetEl.addEventListener("keydown", onKey);
+    });
+  }
+
+  _measureSourceLeafTypography(el) {
+    try {
+      if (typeof getComputedStyle !== "function") return null;
+      const nodes = collectElementTextNodes(el, {
+        ...this._ruleFilterOpts(),
+        checkVisibility: el.isConnected !== false,
+      });
+      const first = nodes.find((n) => (n.textContent || "").trim().length > 0);
+      const leaf = first?.parentElement || el;
+      const leafCs = getComputedStyle(leaf);
+      const elCs = getComputedStyle(el);
+      const leafSize = parseFloat(leafCs.fontSize);
+      const elSize = parseFloat(elCs.fontSize);
+      return {
+        fontSize: Number.isFinite(leafSize) && leafSize > 0 ? leafCs.fontSize : null,
+        differsFromContainer:
+          Number.isFinite(leafSize) && Number.isFinite(elSize) && Math.abs(leafSize - elSize) >= 0.5,
+        lineHeight: leafCs.lineHeight || null,
+        fontWeight: leafCs.fontWeight || null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  _applyRecordMode(rec, mode) {
+    if (!rec.el.isConnected || !rec.translated) return;
+
+    if (rec.undoHighlights) {
+      rec.undoHighlights();
+      rec.undoHighlights = null;
+    }
+    if (rec.clampTargets?.length) {
+      for (const t of rec.clampTargets) {
+        if (t?.isConnected) t.removeAttribute("data-bf-clamp-unlocked");
+      }
+      rec.clampTargets = null;
+    }
+    if (rec.inPlaceBackup) {
+      revertInPlaceTextReplacement(rec.el, rec.inPlaceBackup);
+      rec.inPlaceBackup = null;
+    }
+    if (rec.wrapper?.isConnected) {
+      rec.wrapper.remove();
+      rec.wrapper = null;
+    }
+
+    const highlightTerms =
+      this.config?.aiRefined?.enabled &&
+      this.config?.aiRefined?.showHighlights !== false &&
+      this.articleContext?.terms
+        ? this.articleContext.terms
+        : null;
+
+    if (mode === "translation" && !rec.preLines) {
+      rec.inPlaceBackup = applyInPlaceTextReplacement(
+        rec.el,
+        rec.translated,
+        rec.tagMap,
+        rec.targetLang,
+        document,
+        this._ruleFilterOpts(),
+      );
+      rec.el.setAttribute(TRANSLATED_ATTR, "1");
+      if (highlightTerms) {
+        const hl = applyTermHighlightsToElement(rec.el, highlightTerms);
+        rec.undoHighlights = hl.undo;
+      }
+      return;
+    }
+
+    const wrapper = this._createWrapper(rec.targetLang);
+    const inner = document.createElement("font");
+    inner.className = "bf-translate-inner";
+    if (rec.preLines) {
+      inner.classList.add("bf-preformatted");
+      inner.textContent = rec.translated;
+    } else if (rec.tagMap.length > 0) {
+      inner.appendChild(renderTranslatedIntoFragment(rec.translated, rec.tagMap));
+    } else {
+      inner.textContent = stripTags(rec.translated);
+    }
+
+    if (highlightTerms && !rec.preLines) {
+      applyTermHighlightsToElement(inner, highlightTerms);
+    }
+    this._attachEditHandler(inner, rec);
+
+    const hasCustomFontSize =
+      Boolean(this.config?.translationFontSize?.trim()) && this.config.translationFontSize.trim() !== "inherit";
+    const hasCustomLineHeight =
+      Boolean(this.config?.translationLineHeight?.trim()) && this.config.translationLineHeight.trim() !== "inherit";
+    if (!hasCustomFontSize && rec.sourceTypography?.differsFromContainer && rec.sourceTypography.fontSize) {
+      inner.style.fontSize = rec.sourceTypography.fontSize;
+      if (!hasCustomLineHeight && rec.sourceTypography.lineHeight && rec.sourceTypography.lineHeight !== "normal") {
+        inner.style.lineHeight = rec.sourceTypography.lineHeight;
+      }
+      if (rec.sourceTypography.fontWeight) {
+        inner.style.fontWeight = rec.sourceTypography.fontWeight;
+      }
+    }
+
+    const putBefore = this.config?.translationPosition === "before";
+
+    if (rec.isBlock || rec.preLines) {
+      const blockWrap = document.createElement("font");
+      blockWrap.className = "bf-translate-block-wrapper";
+      blockWrap.appendChild(inner);
+      if (putBefore) {
+        wrapper.appendChild(blockWrap);
+        rec.el.insertBefore(wrapper, rec.el.firstChild);
+      } else {
+        wrapper.appendChild(document.createElement("br"));
+        wrapper.appendChild(blockWrap);
+        rec.el.appendChild(wrapper);
+      }
+    } else {
+      const inlineWrap = document.createElement("font");
+      inlineWrap.className = "bf-translate-inline-wrapper";
+      if (putBefore) {
+        inlineWrap.appendChild(inner);
+        inlineWrap.appendChild(document.createTextNode(" "));
+        wrapper.appendChild(inlineWrap);
+        rec.el.insertBefore(wrapper, rec.el.firstChild);
+      } else {
+        inlineWrap.appendChild(document.createTextNode(" "));
+        inlineWrap.appendChild(inner);
+        wrapper.appendChild(inlineWrap);
+        rec.el.appendChild(wrapper);
+      }
+    }
+
+    rec.wrapper = wrapper;
+    rec.el.setAttribute(TRANSLATED_ATTR, "1");
+    if (typeof getComputedStyle === "function") {
+      const clamped = [];
+      let cur = rec.el;
+      for (let depth = 0; depth < 3 && cur && cur.nodeType === 1 && cur !== document.body; depth++) {
+        try {
+          const clampVal = getComputedStyle(cur).webkitLineClamp;
+          if (clampVal && clampVal !== "none" && clampVal !== "unset") {
+            cur.setAttribute("data-bf-clamp-unlocked", "1");
+            clamped.push(cur);
+          }
+        } catch {}
+        cur = cur.parentElement;
+      }
+      if (clamped.length) rec.clampTargets = clamped;
+    }
+  }
+
+  async _translatePageTitle(gen) {
+    if (window !== window.top) return;
+    const raw = (this.originalTitle ?? document.title ?? "").trim();
+    if (!raw || raw.length < 2) return;
+    if (isAlreadyTargetLanguage(raw, this.config?.targetLanguage, this.config?.translationLanguagePairs)) return;
+    if (this.originalTitle === null) this.originalTitle = raw;
+
+    try {
+      const res = await this.rpcCall("translateBatch", {
+        texts: [raw],
+        providerId: this._effectiveProviderId(this.config, this.siteRule),
+        pageUrl: location.href,
+      });
+      if (gen !== this.generation || !this.active) return;
+      const t = (res?.translations?.[0] || "").trim();
+      if (t && normalizeCompare(t) !== normalizeCompare(raw)) {
+        this.translatedTitle = t;
+        this._applyTitleDisplay();
+      }
+    } catch {}
+  }
+
+  _applyTitleDisplay() {
+    if (!this.originalTitle || !this.translatedTitle) return;
+    document.title =
+      this._effectiveMode(this.config, this.siteRule) === "translation"
+        ? this.translatedTitle
+        : `${this.translatedTitle} | ${this.originalTitle}`;
+  }
+
+  _setupIntersectionObserver() {
+    this.io?.disconnect();
+    this.io = new IntersectionObserver(
+      (entries) => {
+        const visible = entries
+          .filter((e) => e.isIntersecting)
+          .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+        for (const entry of visible) {
+          const el = entry.target;
+          this.io?.unobserve(el);
+          this._enqueueElement(el, false);
+        }
+      },
+      { rootMargin: "320px 0px 320px 0px", threshold: 0.01 },
+    );
+  }
+
+  _setupMutationObserver(roots) {
+    this.mo?.disconnect();
+    clearTimeout(this.moTimer);
+    this.moTimer = null;
+    const addedNodes = new Set();
+    const mutationExclude = this.siteRule?.mutationExcludeSelectors || [];
+    const ruleSelectors = Array.isArray(this.siteRule?.selectors) ? this.siteRule.selectors : [];
+    const moGen = this.generation;
+
+    this.mo = new MutationObserver((mutations) => {
+      if (!this.active || moGen !== this.generation) return;
+      for (const m of mutations) {
+        if (m.type === "attributes") {
+          const attrTarget = m.target;
+          if (
+            attrTarget?.nodeType === 1 &&
+            attrTarget !== document.body &&
+            attrTarget !== document.documentElement &&
+            !attrTarget.hasAttribute("hidden") &&
+            attrTarget.getAttribute("aria-hidden") !== "true" &&
+            !this._hasActiveRelation(attrTarget)
+          ) {
+            addedNodes.add(attrTarget);
+          }
+          continue;
+        }
+        let hadAddedElement = false;
+        for (const node of m.addedNodes) {
+          if (node.nodeType !== 1) continue;
+          hadAddedElement = true;
+          if (node.id === "bilingual-flow-shadow-host" || node.id === "bf-translate-selection") continue;
+          if (hasTranslationBoundaryAncestor(node)) continue;
+          if (mutationExclude.some((sel) => { try { return node.matches?.(sel) || node.closest?.(sel); } catch { return false; } })) {
+            continue;
+          }
+          addedNodes.add(node);
+        }
+        // Catch late React/Polymer hydration into an existing empty container (e.g. X tweetText / YouTube comment / Reddit post)
+        const tgt = m.target?.nodeType === 3 ? m.target.parentElement : m.target;
+        if (tgt && tgt.nodeType === 1 && tgt !== document.body && tgt !== document.documentElement) {
+          if (!this._hasActiveRelation(tgt)) {
+            let matchedContainer = null;
+            for (const sel of ruleSelectors) {
+              try {
+                const hit = tgt.closest?.(sel);
+                if (hit) {
+                  matchedContainer = hit;
+                  break;
+                }
+              } catch {}
+            }
+            if (matchedContainer) {
+              if (!this._hasActiveRelation(matchedContainer)) addedNodes.add(matchedContainer);
+            } else if (!hadAddedElement) {
+              addedNodes.add(tgt);
+            }
+          }
+        }
+      }
+      if (!addedNodes.size) return;
+      clearTimeout(this.moTimer);
+      this.moTimer = setTimeout(async () => {
+        this.moTimer = null;
+        if (!this.active || moGen !== this.generation) return;
+        const rawSnapshot = Array.from(addedNodes);
+        addedNodes.clear();
+        const snapshot = rawSnapshot.filter(
+          (n) =>
+            n.isConnected &&
+            !this._hasActiveRelation(n) &&
+            !rawSnapshot.some((other) => other !== n && other.isConnected && other.contains?.(n)),
+        );
+        const area = this.config?.translationArea || "all";
+        const activeRoots = area === "main" ? resolveTranslationRoots(document, this.siteRule, "main") : null;
+
+        for (const node of snapshot) {
+          if (!this.active || moGen !== this.generation) return;
+          if (!node.isConnected || this._hasActiveRelation(node)) continue;
+          if (activeRoots && !activeRoots.some((r) => r === node || r.contains(node) || node.contains(r))) {
+            continue;
+          }
+          const els = await collectTranslatableElementsAsync(node, this.siteRule, this.config?.targetLanguage, {
+            translationArea: area,
+            onShadowRoot: (sr) => this._registerShadowRoot(sr),
+            configuredPairs: this.config?.translationLanguagePairs || [],
+            enablePreLineTranslation: this.config?.enablePreLineTranslation !== false,
+            lineBreakMaxTextCount: this.config?.lineBreakMaxTextCount || 0,
+            strictSelectors: Boolean(this.siteRule?.selectors?.length),
+          });
+          if (!this.active || moGen !== this.generation) return;
+          if (this.immediateMode) this.enqueueImmediateElements(els);
+          else for (const el of els) this._observeElement(el);
+        }
+      }, 280);
+    });
+
+    this.mo.observe(document.body || document.documentElement, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["hidden", "aria-hidden"],
+    });
+  }
+
+  _hasActiveRelation(el) {
+    if (!el || el.nodeType !== 1) return true;
+    return hasTranslationBoundaryAncestor(el) || hasTranslationBoundaryDescendant(el);
+  }
+
+  _observeElement(el) {
+    if (this.trackedElements.has(el) || this._hasActiveRelation(el)) return;
+    el.setAttribute(QUEUED_ATTR, "1");
+    this.trackedElements.add(el);
+    this.io?.observe(el);
+  }
+
+  _createWrapper(targetLang) {
+    const wrapper = document.createElement("font");
+    wrapper.className = `notranslate ${WRAPPER_CLASS}`;
+    wrapper.setAttribute("translate", "no");
+    wrapper.setAttribute("lang", targetLang);
+    if (RTL_LANGS.has(targetLang.split("-")[0])) {
+      wrapper.setAttribute("dir", "rtl");
+    }
+    return wrapper;
+  }
+
+  _isBlockForDual(el, text) {
+    if (this.siteRule?.extraInlineSelectors?.some((s) => { try { return el.matches?.(s); } catch { return false; } })) return false;
+    if (this.siteRule?.extraBlockSelectors?.some((s) => { try { return el.matches?.(s); } catch { return false; } })) return true;
+    if (!BLOCK_DUAL_TAGS.has(el.tagName)) return false;
+    if (el.tagName === "DIV" && text.length < (this.siteRule?.blockMinTextCount ?? 24)) return false;
+    return true;
+  }
+
+  _cacheKeyFor(serializedText) {
+    const providerId = this._effectiveProviderId(this.config, this.siteRule);
+    return `${providerId}|${this.config?.targetLanguage || ""}|${this.config?.activeExpertId || ""}|${serializedText}`;
+  }
+
+  _enqueueElement(el, immediate = false, forcedMode = null, scene = "webpage") {
+    if (!el || !el.isConnected) return;
+    el.removeAttribute(QUEUED_ATTR);
+    if (hasTranslationBoundaryAncestor(el) || hasTranslationBoundaryDescendant(el)) return;
+    for (const existing of this.records) {
+      if (existing.el?.isConnected && (existing.el === el || existing.el.contains(el) || el.contains(existing.el))) {
+        return;
+      }
+    }
+    el.setAttribute(WALKED_ATTR, "1");
+    const sourceTypography = this._measureSourceLeafTypography(el);
+
+    const preLineActive =
+      this.config?.enablePreLineTranslation !== false &&
+      (this.siteRule?.isTransformPreTagNewLine === true || this.siteRule?.advanceTransformPreTagNewLine === true) &&
+      isPreLikeElement(el, this.siteRule);
+
+    let serializedText = "";
+    let tagMap = [];
+    let preLines = null;
+    if (preLineActive) {
+      const rawText = el.textContent || "";
+      preLines = splitPreLikeText(rawText);
+      const nonEmpty = preLines.map((l) => l.text).filter(Boolean);
+      if (!nonEmpty.length) {
+        el.removeAttribute(WALKED_ATTR);
+        return;
+      }
+      serializedText = nonEmpty.join("\n");
+    } else {
+      const useRich = this.config?.enableRichInlineTags !== false && this.siteRule?.enableRichTranslate !== false;
+      const filterOpts = this._ruleFilterOpts();
+      ({ serializedText, tagMap } = useRich
+        ? serializeInlineHtml(el, filterOpts)
+        : { serializedText: (el.innerText || el.textContent || "").trim(), tagMap: [] });
+    }
+
+    const targetLang = this.config?.targetLanguage || "zh-CN";
+    const plainSource = stripTags(serializedText).trim();
+    const minLen = this.siteRule?.paragraphMinTextCount ?? 2;
+    if (
+      !serializedText ||
+      plainSource.length < minLen ||
+      isAlreadyTargetLanguage(plainSource, targetLang, this.config?.translationLanguagePairs || [])
+    ) {
+      el.removeAttribute(WALKED_ATTR);
+      return;
+    }
+
+    const mode = forcedMode || this._effectiveMode(this.config, this.siteRule);
+    const cacheKey = this._cacheKeyFor(serializedText);
+    const rec = {
+      el,
+      text: serializedText,
+      preLines,
+      tagMap,
+      sourceTypography,
+      targetLang,
+      isBlock: this._isBlockForDual(el, serializedText),
+      forcedMode,
+      scene,
+      cacheKey,
+      gen: this.generation,
+      translated: null,
+      hasError: false,
+      wrapper: null,
+      inPlaceBackup: null,
+    };
+    this.records.add(rec);
+
+    // Check inline edit override first, then element memory WeakMap cache
+    const editedOverride = loadEditOverride(serializedText, targetLang);
+    if (editedOverride) {
+      rec.translated = editedOverride;
+      this.elementCache.set(el, { key: cacheKey, translated: editedOverride });
+      this._applyRecordMode(rec, mode);
+      this._notifyStats();
+      return;
+    }
+
+    const memHit = this.elementCache.get(el);
+    if (memHit && memHit.key === cacheKey) {
+      rec.translated = memHit.translated;
+      if (normalizeCompare(rec.translated) !== normalizeCompare(serializedText)) {
+        this._applyRecordMode(rec, mode);
+        this._notifyStats();
+      }
+      return;
+    }
+
+    const spinnerWrap = this._createWrapper(targetLang);
+    const spinner = document.createElement("span");
+    spinner.className = "bf-translate-loading-spinner";
+    spinnerWrap.appendChild(spinner);
+    el.appendChild(spinnerWrap);
+    rec.wrapper = spinnerWrap;
+
+    this.pendingQueue.push(rec);
+
+    if (immediate) {
+      this._flushQueue();
+    } else if (!this.flushTimer) {
+      this.flushTimer = setTimeout(() => {
+        this.flushTimer = null;
+        this._flushQueue();
+      }, 25);
+    }
+  }
+
+  async _flushQueue() {
+    if (!this.pendingQueue.length) return;
+    const activeId = this._effectiveProviderId(this.config, this.siteRule);
+    const providerCfg = this.config?.providers?.[activeId] || {};
+    const batchSize = Math.max(1, Number(providerCfg.batchSize) || Number(this.config?.batchSize) || 4);
+    const maxChars = Math.max(400, Number(providerCfg.maxCharsPerBatch) || Number(this.config?.maxCharsPerBatch) || 2400);
+
+    const batches = [];
+    let current = [];
+    let chars = 0;
+
+    while (this.pendingQueue.length > 0) {
+      const rec = this.pendingQueue.shift();
+      if (rec.gen !== this.generation || !rec.el.isConnected) continue;
+      if (rec.preLines) {
+        // Pre-like multi-line element runs as its own line-batch
+        if (current.length) {
+          batches.push(current);
+          current = [];
+          chars = 0;
+        }
+        batches.push([rec]);
+        continue;
+      }
+      if (current.length >= batchSize || (current.length > 0 && chars + rec.text.length > maxChars)) {
+        batches.push(current);
+        current = [];
+        chars = 0;
+      }
+      current.push(rec);
+      chars += rec.text.length;
+    }
+    if (current.length) batches.push(current);
+
+    if (this.immediateMode) {
+      const conc = Math.max(1, Math.min(8, Number(this.config?.immediateConcurrency) || 4));
+      let idx = 0;
+      const workers = Array.from({ length: Math.min(conc, batches.length) }, async () => {
+        while (idx < batches.length) {
+          const b = batches[idx++];
+          if (b) await this._dispatchBatch(b);
+        }
+      });
+      await Promise.all(workers);
+      return;
+    }
+
+    await Promise.all(batches.map((batch) => this._dispatchBatch(batch)));
+  }
+
+  _sendBatch(payload) {
+    if (typeof chrome?.runtime?.connect === "function") {
+      return new Promise((resolve, reject) => {
+        const requestId = Math.random().toString(36).slice(2);
+        let settled = false;
+        let port = null;
+        try {
+          port = chrome.runtime.connect({ name: "translateStream" });
+        } catch {
+          this.rpcCall("translateBatch", payload).then(resolve, reject);
+          return;
+        }
+        this.activePorts.add(port);
+
+        const cleanup = () => {
+          this.activePorts.delete(port);
+          try { port.disconnect(); } catch {}
+        };
+
+        port.onMessage.addListener((msg) => {
+          if (settled) return;
+          if (msg?.type === "done") {
+            settled = true;
+            cleanup();
+            resolve(msg.value);
+          } else if (msg?.type === "error") {
+            settled = true;
+            cleanup();
+            reject(new Error(msg.error || "Batch translation failed"));
+          }
+        });
+
+        port.onDisconnect.addListener(() => {
+          this.activePorts.delete(port);
+          if (!settled) {
+            settled = true;
+            reject(new Error("Translation aborted"));
+          }
+        });
+
+        port.postMessage({ type: "start", requestId, data: { ...payload, requestId } });
+      });
+    }
+    return this.rpcCall("translateBatch", payload);
+  }
+
+  async _dispatchBatch(batch) {
+    const batchGen = batch[0]?.gen;
+    if (batchGen !== this.generation) return;
+
+    this.inFlightBatches += 1;
+    this.onLoadingChange(true);
+    this._notifyStats();
+
+    try {
+      const providerId = this._effectiveProviderId(this.config, this.siteRule);
+
+      // Handle line-by-line pre-like element
+      if (batch.length === 1 && batch[0].preLines) {
+        const rec = batch[0];
+        const lineTexts = rec.preLines.map((l) => l.text).filter(Boolean);
+        const res = await this._sendBatch({
+          texts: lineTexts,
+          scene: rec.scene || "webpage",
+          providerId,
+          pageUrl: location.href,
+          articleContext: this.articleContext,
+        });
+        if (batchGen !== this.generation || !rec.el.isConnected) return;
+        if (rec.wrapper?.isConnected) {
+          rec.wrapper.remove();
+          rec.wrapper = null;
+        }
+        const joined = joinPreLikeTranslation(rec.preLines, res?.translations || []);
+        rec.translated = joined;
+        rec.hasError = false;
+        if (res?.providerId) this.activeProviderUsed = res.providerId;
+        this.elementCache.set(rec.el, { key: rec.cacheKey, translated: joined });
+        this._applyRecordMode(rec, rec.forcedMode || this._effectiveMode(this.config, this.siteRule));
+        return;
+      }
+
+      const res = await this._sendBatch({
+        texts: batch.map((b) => b.text),
+        scene: batch[0]?.scene || "webpage",
+        providerId,
+        pageUrl: location.href,
+        articleContext: this.articleContext,
+      });
+      if (batchGen !== this.generation) return;
+      if (res?.providerId) this.activeProviderUsed = res.providerId;
+
+      const translations = res?.translations || [];
+      const currentMode = this._effectiveMode(this.config, this.siteRule);
+      const plainRetries = [];
+
+      batch.forEach((rec, idx) => {
+        if (rec.gen !== this.generation || !rec.el.isConnected) return;
+        const translated = (translations[idx] || "").trim();
+
+        if (rec.wrapper?.isConnected) {
+          rec.wrapper.remove();
+          rec.wrapper = null;
+        }
+
+        const origPlain = stripTags(rec.text).trim();
+        const transPlain = stripTags(translated).trim();
+
+        if (
+          rec.tagMap.length > 0 &&
+          !rec.retriedPlain &&
+          origPlain.length >= 25 &&
+          transPlain.length < Math.max(4, origPlain.length * 0.12)
+        ) {
+          const plainText = origPlain
+            .replace(/&lt;/g, "<")
+            .replace(/&gt;/g, ">")
+            .replace(/&amp;/g, "&");
+          const plainRec = {
+            ...rec,
+            text: plainText,
+            tagMap: [],
+            retriedPlain: true,
+          };
+          this.records.delete(rec);
+          this.records.add(plainRec);
+          plainRetries.push(plainRec);
+          return;
+        }
+
+        if (!transPlain || normalizeCompare(translated) === normalizeCompare(rec.text)) {
+          this.records.delete(rec);
+          return;
+        }
+
+        rec.translated = translated;
+        rec.hasError = false;
+        this.elementCache.set(rec.el, { key: rec.cacheKey, translated });
+        this._applyRecordMode(rec, rec.forcedMode || currentMode);
+      });
+
+      if (plainRetries.length > 0 && batchGen === this.generation) {
+        this._dispatchBatch(plainRetries);
+      }
+    } catch (err) {
+      if (batchGen !== this.generation) return;
+      const msg = err?.message || "翻译失败";
+      batch.forEach((rec) => {
+        if (!rec.el.isConnected) return;
+        rec.hasError = true;
+        if (!rec.wrapper?.isConnected) {
+          rec.wrapper = this._createWrapper(rec.targetLang);
+          rec.el.appendChild(rec.wrapper);
+        }
+        rec.wrapper.textContent = "";
+        const retry = document.createElement("span");
+        retry.className = "bf-translate-retry";
+        retry.textContent = "↻";
+        retry.title = `${msg}（点击重试）`;
+        retry.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          ev.preventDefault();
+          rec.hasError = false;
+          rec.wrapper.textContent = "";
+          const spinner = document.createElement("span");
+          spinner.className = "bf-translate-loading-spinner";
+          rec.wrapper.appendChild(spinner);
+          this._dispatchBatch([rec]);
+        });
+        rec.wrapper.appendChild(retry);
+      });
+    } finally {
+      this.inFlightBatches = Math.max(0, this.inFlightBatches - 1);
+      if (this.inFlightBatches === 0) {
+        this.onLoadingChange(false);
+      }
+      this._notifyStats();
+    }
+  }
+}

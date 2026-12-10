@@ -1,0 +1,565 @@
+/**
+ * BilingualFlow — ChatGPT Codex OAuth Device-Code Auth & Streaming Responses Engine
+ * Uses OpenAI Codex CLI device auth endpoints + chrome.alarms polling + SSE Responses API.
+ * Zero external dependencies.
+ */
+
+export const CODEX_OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
+export const CODEX_OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token";
+export const CODEX_DEVICE_CODE_URL = "https://auth.openai.com/api/accounts/deviceauth/usercode";
+export const CODEX_DEVICE_TOKEN_URL = "https://auth.openai.com/api/accounts/deviceauth/token";
+export const CODEX_DEVICE_LOGIN_URL = "https://auth.openai.com/codex/device";
+export const CODEX_DEVICE_REDIRECT_URL = "https://auth.openai.com/deviceauth/callback";
+export const CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex";
+export const CODEX_RESPONSES_URL = `${CODEX_BASE_URL}/responses`;
+export const CODEX_MODELS_URL = `${CODEX_BASE_URL}/models?client_version=1.0.0`;
+
+export const CHATGPT_AUTH_STORAGE_KEY = "bilingualFlowChatgptOauth";
+export const CHATGPT_MODELS_STORAGE_KEY = "bilingualFlowChatgptModels";
+export const CHATGPT_AUTH_ALARM = "bf:chatgpt-oauth:poll";
+
+const AUTH_CLAIM = "https://api.openai.com/auth";
+const LOGIN_TIMEOUT_MS = 15 * 60 * 1000;
+const REFRESH_SKEW_SECONDS = 120;
+const MODEL_CACHE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+export const EFFORT_LADDER = Object.freeze(["none", "low", "medium", "high", "xhigh", "max"]);
+const LEGACY_EFFORTS = EFFORT_LADDER.slice(0, -1);
+
+export const CHATGPT_FALLBACK_MODELS = Object.freeze([
+  "gpt-5.4-mini",
+  "gpt-5.4",
+  "gpt-5.3-codex",
+  "gpt-5.3-codex-spark",
+  "gpt-5.5",
+]);
+
+function isRecord(v) {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function nonEmpty(v) {
+  return typeof v === "string" && v.trim() ? v.trim() : undefined;
+}
+
+function decodeBase64Url(value) {
+  const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
+  const binary = atob(padded);
+  return new TextDecoder().decode(Uint8Array.from(binary, (c) => c.charCodeAt(0)));
+}
+
+/**
+ * Decode JWT payload claims without signature verification.
+ */
+export function decodeJwtClaims(token) {
+  if (typeof token !== "string") return undefined;
+  const parts = token.split(".");
+  if (parts.length < 2 || !parts[1]) return undefined;
+  try {
+    const claims = JSON.parse(decodeBase64Url(parts[1]));
+    return isRecord(claims) ? claims : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function decodeChatgptAccount(accessToken, idToken) {
+  const accessClaims = decodeJwtClaims(accessToken) ?? {};
+  const idClaims = decodeJwtClaims(idToken) ?? {};
+  const authClaims = isRecord(accessClaims[AUTH_CLAIM]) ? accessClaims[AUTH_CLAIM] : {};
+  const accountId =
+    nonEmpty(authClaims.chatgpt_account_id) ?? nonEmpty(accessClaims.chatgpt_account_id);
+  const planType =
+    nonEmpty(authClaims.chatgpt_plan_type) ??
+    nonEmpty(authClaims.plan_type) ??
+    nonEmpty(accessClaims.chatgpt_plan_type);
+  const email = nonEmpty(idClaims.email) ?? nonEmpty(accessClaims.email);
+  const exp = accessClaims.exp;
+  return {
+    ...(accountId ? { accountId } : {}),
+    ...(email ? { email } : {}),
+    ...(planType ? { planType } : {}),
+    ...(typeof exp === "number" ? { expiresAt: exp * 1000 } : {}),
+  };
+}
+
+export function isAccessTokenExpiring(accessToken, now = Date.now(), skewSeconds = REFRESH_SKEW_SECONDS) {
+  const exp = decodeJwtClaims(accessToken)?.exp;
+  return typeof exp === "number" && exp * 1000 <= now + Math.max(0, skewSeconds) * 1000;
+}
+
+export function clampEffort(level = "low", model = "") {
+  const supported = String(model || "").toLowerCase().includes("gpt-5.6")
+    ? EFFORT_LADDER
+    : LEGACY_EFFORTS;
+  if (supported.includes(level)) return level;
+  const reqIdx = EFFORT_LADDER.indexOf(level);
+  for (let i = reqIdx - 1; i >= 0; i -= 1) {
+    if (supported.includes(EFFORT_LADDER[i])) return EFFORT_LADDER[i];
+  }
+  return supported[0] ?? "none";
+}
+
+function statusFromState(state = {}) {
+  const tokens = state.tokens;
+  const account = tokens ? decodeChatgptAccount(tokens.accessToken, tokens.idToken) : undefined;
+  if (state.pending) {
+    return {
+      status: "pending",
+      loggedIn: Boolean(tokens),
+      userCode: state.pending.userCode,
+      verificationUri: CODEX_DEVICE_LOGIN_URL,
+      expiresAt: state.pending.startedAt + LOGIN_TIMEOUT_MS,
+      account,
+      error: state.error?.message,
+    };
+  }
+  if (tokens) {
+    return {
+      status: "logged_in",
+      loggedIn: true,
+      account,
+      error: state.error?.message,
+    };
+  }
+  return {
+    status: state.error ? "error" : "logged_out",
+    loggedIn: false,
+    error: state.error?.message,
+  };
+}
+
+async function readState() {
+  if (!globalThis.chrome?.storage?.local) return {};
+  const data = await chrome.storage.local.get(CHATGPT_AUTH_STORAGE_KEY);
+  return isRecord(data[CHATGPT_AUTH_STORAGE_KEY]) ? data[CHATGPT_AUTH_STORAGE_KEY] : {};
+}
+
+async function writeState(state) {
+  if (!globalThis.chrome?.storage?.local) return;
+  await chrome.storage.local.set({ [CHATGPT_AUTH_STORAGE_KEY]: state });
+}
+
+async function schedulePoll(pending) {
+  if (!globalThis.chrome?.alarms) return;
+  const when = Math.max(Date.now() + 2500, pending.nextPollAt || Date.now() + 5000);
+  await chrome.alarms.create(CHATGPT_AUTH_ALARM, { when });
+}
+
+async function clearPoll() {
+  if (!globalThis.chrome?.alarms) return;
+  await chrome.alarms.clear(CHATGPT_AUTH_ALARM);
+}
+
+async function storeError(message, tokens) {
+  await clearPoll();
+  const next = { ...(tokens ? { tokens } : {}), error: { message } };
+  await writeState(next);
+  return statusFromState(next);
+}
+
+async function responseMessage(response, fallback) {
+  try {
+    const val = await response.clone().json();
+    if (isRecord(val)) {
+      if (typeof val.error_description === "string") return val.error_description;
+      if (typeof val.message === "string") return val.message;
+      if (isRecord(val.error) && typeof val.error.message === "string") return val.error.message;
+    }
+  } catch {
+    // ignore JSON error
+  }
+  return fallback;
+}
+
+export async function getChatgptOauthStatus(now = Date.now()) {
+  const state = await readState();
+  if (state.pending && now - state.pending.startedAt >= LOGIN_TIMEOUT_MS) {
+    return storeError("ChatGPT device login expired after 15 minutes.", state.tokens);
+  }
+  return statusFromState(state);
+}
+
+export async function startChatgptOauth(fetchImpl = fetch) {
+  const previous = await readState();
+  await clearPoll();
+  let response;
+  try {
+    response = await fetchImpl(CODEX_DEVICE_CODE_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_id: CODEX_OAUTH_CLIENT_ID }),
+    });
+  } catch (err) {
+    return storeError(err?.message || "Failed to request ChatGPT device code.", previous.tokens);
+  }
+  if (!response.ok) {
+    return storeError(
+      await responseMessage(response, `Device code request failed (HTTP ${response.status}).`),
+      previous.tokens,
+    );
+  }
+  const payload = await response.json().catch(() => null);
+  const deviceAuthId = nonEmpty(payload?.device_auth_id);
+  const userCode = nonEmpty(payload?.user_code);
+  if (!deviceAuthId || !userCode) {
+    return storeError("Invalid device code response from OpenAI Auth.", previous.tokens);
+  }
+  const interval = Math.max(3, Number(payload?.interval) || 5);
+  const startedAt = Date.now();
+  const pending = {
+    deviceAuthId,
+    userCode,
+    intervalSeconds: interval,
+    startedAt,
+    nextPollAt: startedAt + interval * 1000,
+  };
+  const nextState = { ...(previous.tokens ? { tokens: previous.tokens } : {}), pending };
+  await writeState(nextState);
+  await schedulePoll(pending);
+  return statusFromState(nextState);
+}
+
+async function exchangeAuthorizationCode(authorizationCode, codeVerifier, previous, fetchImpl = fetch) {
+  let response;
+  try {
+    response = await fetchImpl(CODEX_OAUTH_TOKEN_URL, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: authorizationCode,
+        redirect_uri: CODEX_DEVICE_REDIRECT_URL,
+        client_id: CODEX_OAUTH_CLIENT_ID,
+        code_verifier: codeVerifier,
+      }).toString(),
+    });
+  } catch (err) {
+    return storeError(err?.message || "Token exchange failed.", previous.tokens);
+  }
+  if (!response.ok) {
+    return storeError(
+      await responseMessage(response, `Token exchange failed (HTTP ${response.status}).`),
+      previous.tokens,
+    );
+  }
+  const payload = await response.json().catch(() => null);
+  const accessToken = nonEmpty(payload?.access_token);
+  const refreshToken = nonEmpty(payload?.refresh_token);
+  if (!accessToken || !refreshToken) {
+    return storeError("Token exchange missing access_token or refresh_token.", previous.tokens);
+  }
+  const tokens = {
+    accessToken,
+    refreshToken,
+    idToken: nonEmpty(payload?.id_token),
+    tokenType: nonEmpty(payload?.token_type),
+    obtainedAt: Date.now(),
+  };
+  await clearPoll();
+  await writeState({ tokens });
+  return statusFromState({ tokens });
+}
+
+export async function pollChatgptOauth(fetchImpl = fetch) {
+  const state = await readState();
+  const pending = state.pending;
+  if (!pending) return statusFromState(state);
+  if (Date.now() - pending.startedAt >= LOGIN_TIMEOUT_MS) {
+    return storeError("ChatGPT device login timed out.", state.tokens);
+  }
+
+  let response;
+  try {
+    response = await fetchImpl(CODEX_DEVICE_TOKEN_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        device_auth_id: pending.deviceAuthId,
+        user_code: pending.userCode,
+      }),
+    });
+  } catch (err) {
+    return storeError(err?.message || "OAuth polling failed.", state.tokens);
+  }
+
+  if (response.status === 403 || response.status === 404 || response.status === 429) {
+    const retryAfter = Number(response.headers.get("Retry-After"));
+    const waitSec = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : pending.intervalSeconds;
+    pending.nextPollAt = Date.now() + waitSec * 1000;
+    const next = { ...state, pending, error: undefined };
+    await writeState(next);
+    await schedulePoll(pending);
+    return statusFromState(next);
+  }
+  if (!response.ok) {
+    return storeError(
+      await responseMessage(response, `OAuth polling failed (HTTP ${response.status}).`),
+      state.tokens,
+    );
+  }
+
+  const payload = await response.json().catch(() => null);
+  const authCode = nonEmpty(payload?.authorization_code);
+  const codeVerifier = nonEmpty(payload?.code_verifier);
+  if (!authCode || !codeVerifier) {
+    return storeError("Polling response missing authorization_code or code_verifier.", state.tokens);
+  }
+  return exchangeAuthorizationCode(authCode, codeVerifier, state, fetchImpl);
+}
+
+export async function cancelChatgptOauth() {
+  const state = await readState();
+  await clearPoll();
+  const next = state.tokens ? { tokens: state.tokens } : {};
+  await writeState(next);
+  return statusFromState(next);
+}
+
+export async function logoutChatgptOauth() {
+  await clearPoll();
+  await writeState({});
+  return statusFromState({});
+}
+
+export async function importCodexCliAuth(rawJson, now = Date.now()) {
+  let payload;
+  try {
+    payload = JSON.parse(String(rawJson || "").replace(/^\uFEFF/, ""));
+  } catch (err) {
+    throw new Error(`Codex auth.json invalid JSON: ${err.message}`);
+  }
+  const rawTokens = isRecord(payload?.tokens) ? payload.tokens : payload;
+  const accessToken = nonEmpty(rawTokens?.access_token);
+  const refreshToken = nonEmpty(rawTokens?.refresh_token);
+  if (!accessToken || !refreshToken) {
+    throw new Error("Codex CLI auth.json is missing access_token or refresh_token.");
+  }
+  if (isAccessTokenExpiring(accessToken, now, 0)) {
+    throw new Error("Codex CLI access_token is already expired.");
+  }
+  const tokens = {
+    accessToken,
+    refreshToken,
+    idToken: nonEmpty(rawTokens?.id_token),
+    tokenType: "Bearer",
+    obtainedAt: now,
+  };
+  await clearPoll();
+  await writeState({ tokens });
+  return statusFromState({ tokens });
+}
+
+export async function refreshChatgptOauthTokens(fetchImpl = fetch) {
+  const state = await readState();
+  const tokens = state.tokens;
+  if (!tokens?.refreshToken) throw new Error("Not logged in to ChatGPT.");
+
+  const response = await fetchImpl(CODEX_OAUTH_TOKEN_URL, {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: tokens.refreshToken,
+      client_id: CODEX_OAUTH_CLIENT_ID,
+    }).toString(),
+  });
+  if (!response.ok) {
+    throw new Error(await responseMessage(response, `ChatGPT token refresh failed (HTTP ${response.status}).`));
+  }
+  const payload = await response.json();
+  const accessToken = nonEmpty(payload?.access_token);
+  if (!accessToken) throw new Error("Token refresh response missing access_token.");
+  const refreshed = {
+    accessToken,
+    refreshToken: nonEmpty(payload?.refresh_token) || tokens.refreshToken,
+    idToken: nonEmpty(payload?.id_token) || tokens.idToken,
+    tokenType: nonEmpty(payload?.token_type) || tokens.tokenType,
+    obtainedAt: Date.now(),
+  };
+  await writeState({ tokens: refreshed });
+  return refreshed;
+}
+
+export async function getValidChatgptOauthTokens(fetchImpl = fetch) {
+  const state = await readState();
+  const tokens = state.tokens;
+  if (!tokens) throw new Error("请先在设置中登录 ChatGPT OAuth 或导入 Codex auth.json。");
+  return isAccessTokenExpiring(tokens.accessToken)
+    ? refreshChatgptOauthTokens(fetchImpl)
+    : tokens;
+}
+
+export function buildChatgptHeaders(tokens) {
+  const accountId = decodeChatgptAccount(tokens.accessToken, tokens.idToken).accountId;
+  const ver = globalThis.chrome?.runtime?.getManifest?.()?.version || "1.0.0";
+  return {
+    Authorization: `Bearer ${tokens.accessToken}`,
+    ...(accountId ? { "ChatGPT-Account-ID": accountId } : {}),
+    originator: "open-translate",
+    "User-Agent": `open-translate/${ver}`,
+    Accept: "text/event-stream",
+    "Content-Type": "application/json",
+  };
+}
+
+export async function getChatgptModels(force = false) {
+  const now = Date.now();
+  if (globalThis.chrome?.storage?.local) {
+    const stored = await chrome.storage.local.get(CHATGPT_MODELS_STORAGE_KEY);
+    const cached = stored[CHATGPT_MODELS_STORAGE_KEY];
+    if (!force && cached?.models?.length && now - (cached.fetchedAt || 0) < MODEL_CACHE_MAX_AGE_MS) {
+      return cached.models;
+    }
+  }
+  try {
+    const tokens = await getValidChatgptOauthTokens();
+    const res = await fetch(CODEX_MODELS_URL, {
+      headers: { ...buildChatgptHeaders(tokens), Accept: "application/json" },
+    });
+    if (res.ok) {
+      const json = await res.json();
+      const models = (json?.models || [])
+        .filter((m) => typeof m?.slug === "string" && !/^(hide|hidden)$/i.test(String(m?.visibility || "")))
+        .sort((a, b) => (a.priority ?? 9999) - (b.priority ?? 9999))
+        .map((m) => m.slug.trim())
+        .filter((v, i, arr) => v && arr.indexOf(v) === i);
+      if (models.length && globalThis.chrome?.storage?.local) {
+        await chrome.storage.local.set({ [CHATGPT_MODELS_STORAGE_KEY]: { models, fetchedAt: now } });
+        return models;
+      }
+    }
+  } catch {
+    // fallback below
+  }
+  return [...CHATGPT_FALLBACK_MODELS];
+}
+
+/**
+ * Parse one Codex SSE data payload into incremental delta text or throw on error event.
+ */
+export function parseCodexSseEvent(data, eventType) {
+  let event;
+  try {
+    event = JSON.parse(data);
+  } catch (err) {
+    throw new Error(`ChatGPT SSE JSON parse error: ${err.message}`);
+  }
+  const type = typeof event?.type === "string" ? event.type : eventType;
+  if (type === "response.output_text.delta") {
+    return typeof event.delta === "string" ? event.delta : "";
+  }
+  if (type === "error" || type === "response.failed") {
+    const msg =
+      event?.message ||
+      event?.error?.message ||
+      event?.response?.error?.message ||
+      "ChatGPT Codex stream error.";
+    throw new Error(msg);
+  }
+  return "";
+}
+
+async function readCodexSseStream(response, onPartial) {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let accumulated = "";
+  let currentEvent = undefined;
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? "";
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) {
+        currentEvent = undefined;
+        continue;
+      }
+      if (line.startsWith("event:")) {
+        currentEvent = line.slice(6).trim();
+        continue;
+      }
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim();
+      if (data === "[DONE]") continue;
+      const delta = parseCodexSseEvent(data, currentEvent);
+      if (delta) {
+        accumulated += delta;
+        if (onPartial) onPartial(accumulated, delta);
+      }
+    }
+  }
+  return accumulated.trim();
+}
+
+export async function callChatgptCodex({
+  systemPrompt,
+  messages,
+  model,
+  reasoningEffort = "low",
+  signal,
+  onPartial,
+}) {
+  const tokens = await getValidChatgptOauthTokens();
+  const chosenModel = model || "gpt-5.4-mini";
+  const body = {
+    model: chosenModel,
+    reasoning: { effort: clampEffort(reasoningEffort, chosenModel) },
+    instructions: systemPrompt || "You are a helpful bilingual translation assistant.",
+    input: (messages || []).map((m) => ({
+      role: m.role === "assistant" ? "assistant" : "user",
+      content: [
+        {
+          type: m.role === "assistant" ? "output_text" : "input_text",
+          text: String(m.content ?? ""),
+        },
+      ],
+    })),
+    store: false,
+    stream: true,
+  };
+
+  let res = await fetch(CODEX_RESPONSES_URL, {
+    method: "POST",
+    headers: buildChatgptHeaders(tokens),
+    body: JSON.stringify(body),
+    signal,
+  });
+  if (res.status === 401) {
+    const refreshed = await refreshChatgptOauthTokens();
+    res = await fetch(CODEX_RESPONSES_URL, {
+      method: "POST",
+      headers: buildChatgptHeaders(refreshed),
+      body: JSON.stringify(body),
+      signal,
+    });
+  }
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`ChatGPT Codex error ${res.status}: ${errText.slice(0, 300)}`);
+  }
+  return readCodexSseStream(res, onPartial);
+}
+
+export function registerChatgptOauthPolling() {
+  if (!globalThis.chrome?.alarms?.onAlarm) return () => {};
+  const onAlarm = (alarm) => {
+    if (alarm?.name === CHATGPT_AUTH_ALARM) {
+      pollChatgptOauth().catch(() => {});
+    }
+  };
+  chrome.alarms.onAlarm.addListener(onAlarm);
+  return () => chrome.alarms.onAlarm.removeListener(onAlarm);
+}

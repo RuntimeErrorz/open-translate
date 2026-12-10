@@ -1,0 +1,259 @@
+import { LANGUAGES, THEMES, matchUrlPattern } from "../shared/constants.js";
+import { applyI18nToDom, setUiLocaleOverride, t } from "../shared/i18n.js";
+
+function rpc(method, data = {}) {
+  return new Promise((resolve, reject) => {
+    chrome.runtime.sendMessage({ namespace: "bilingualFlow", method, data }, (resp) => {
+      if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+      else if (!resp?.ok) reject(new Error(resp?.error || "RPC error"));
+      else resolve(resp.value);
+    });
+  });
+}
+
+async function getActiveTab() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  return tab;
+}
+
+function toggleDomainInList(list = [], host, enabled) {
+  const clean = Array.isArray(list) ? list.filter((item) => item !== host) : [];
+  if (enabled) clean.push(host);
+  return clean;
+}
+
+async function init() {
+  let config = await rpc("getConfig");
+  setUiLocaleOverride(config.uiLanguage);
+  applyI18nToDom(document);
+
+  const oauthStatus = await rpc("chatgptOauthStatus").catch(() => ({ loggedIn: false }));
+
+  const providerSel = document.getElementById("providerSel");
+  const langSel = document.getElementById("langSel");
+  const themeSel = document.getElementById("themeSel");
+  const toggleBtn = document.getElementById("toggleBtn");
+  const modeDual = document.getElementById("modeDual");
+  const modeOnly = document.getElementById("modeOnly");
+  const areaAll = document.getElementById("areaAll");
+  const areaMain = document.getElementById("areaMain");
+  const maskBtn = document.getElementById("maskBtn");
+  const immediateEndBtn = document.getElementById("immediateEndBtn");
+  const statsText = document.getElementById("statsText");
+  const shortcutHint = document.getElementById("shortcutHint");
+
+  for (const [id, p] of Object.entries(config.providers || {})) {
+    const opt = document.createElement("option");
+    opt.value = id;
+    const suffix = id === "chatgpt-oauth" && !oauthStatus?.loggedIn ? " (未登录)" : "";
+    opt.textContent = (p.name || id) + suffix;
+    providerSel.appendChild(opt);
+  }
+  providerSel.value = config.activeProvider;
+
+  for (const l of LANGUAGES) {
+    const opt = document.createElement("option");
+    opt.value = l.code;
+    opt.textContent = l.label;
+    langSel.appendChild(opt);
+  }
+  langSel.value = config.targetLanguage;
+
+  for (const th of THEMES) {
+    const opt = document.createElement("option");
+    opt.value = th.id;
+    opt.textContent = th.label;
+    themeSel.appendChild(opt);
+  }
+  themeSel.value = config.theme || "default";
+
+  const renderMode = (mode) => {
+    modeDual.classList.toggle("active", mode !== "translation");
+    modeOnly.classList.toggle("active", mode === "translation");
+  };
+  renderMode(config.translationMode);
+
+  const renderArea = (area) => {
+    areaAll.classList.toggle("active", area !== "main");
+    areaMain.classList.toggle("active", area === "main");
+  };
+  renderArea(config.translationArea || "all");
+
+  const renderMask = (mask) => {
+    maskBtn.classList.toggle("active", Boolean(mask));
+  };
+  renderMask(config.translationMask);
+
+  const localToggleKey = config.localShortcuts?.toggleTranslatePage || "Alt+Q";
+  let effectiveToggleKey = localToggleKey;
+  if (chrome.commands?.getAll) {
+    const cmds = await chrome.commands.getAll().catch(() => []);
+    const toggleCmd = cmds.find((c) => c.name === "toggle-translate-page");
+    if (toggleCmd?.shortcut) effectiveToggleKey = toggleCmd.shortcut;
+  }
+  shortcutHint.textContent = `${effectiveToggleKey} · ${config.localShortcuts?.toggleTranslationMode || "Alt+T"}`;
+
+  const tab = await getActiveTab();
+  const renderPageState = (status) => {
+    const active = Boolean(status?.active);
+    toggleBtn.classList.toggle("active", active);
+    toggleBtn.textContent = active
+      ? `${t("popup.showOriginal")} (${effectiveToggleKey})`
+      : `${t("popup.translate")} (${effectiveToggleKey})`;
+    if (active) {
+      statsText.textContent = t("popup.stats", {
+        count: status.translatedCount || 0,
+        errors: status.errorCount || 0,
+        provider: status.providerId || config.activeProvider,
+      });
+    } else {
+      statsText.textContent = t("popup.statsEmpty", { shortcut: effectiveToggleKey });
+    }
+  };
+  renderPageState(null);
+
+  // Current site quick rule toggle
+  const siteHostEl = document.getElementById("siteHost");
+  const alwaysSiteCb = document.getElementById("alwaysSiteCb");
+  const neverSiteCb = document.getElementById("neverSiteCb");
+  let siteHostname = "";
+  try {
+    const u = new URL(tab?.url || "");
+    if (u.protocol === "http:" || u.protocol === "https:") siteHostname = u.hostname;
+  } catch {}
+
+  if (siteHostname) {
+    siteHostEl.textContent = siteHostname;
+    alwaysSiteCb.checked = matchUrlPattern(tab?.url || "", config.autoTranslateDomains || []);
+    neverSiteCb.checked = matchUrlPattern(tab?.url || "", config.userBlockUrls || []);
+    alwaysSiteCb.addEventListener("change", async () => {
+      let nextAuto;
+      if (alwaysSiteCb.checked) {
+        nextAuto = toggleDomainInList(config.autoTranslateDomains, siteHostname, true);
+      } else {
+        nextAuto = (config.autoTranslateDomains || []).filter(
+          (pat) => !matchUrlPattern(tab?.url || "", [pat]),
+        );
+      }
+      const nextNever = alwaysSiteCb.checked
+        ? (config.userBlockUrls || []).filter((pat) => !matchUrlPattern(tab?.url || "", [pat]))
+        : config.userBlockUrls;
+      neverSiteCb.checked = matchUrlPattern(tab?.url || "", nextNever || []);
+      config = await rpc("saveConfig", { autoTranslateDomains: nextAuto, userBlockUrls: nextNever });
+    });
+    neverSiteCb.addEventListener("change", async () => {
+      let nextNever;
+      if (neverSiteCb.checked) {
+        nextNever = toggleDomainInList(config.userBlockUrls, siteHostname, true);
+      } else {
+        nextNever = (config.userBlockUrls || []).filter(
+          (pat) => !matchUrlPattern(tab?.url || "", [pat]),
+        );
+      }
+      const nextAuto = neverSiteCb.checked
+        ? (config.autoTranslateDomains || []).filter((pat) => !matchUrlPattern(tab?.url || "", [pat]))
+        : config.autoTranslateDomains;
+      alwaysSiteCb.checked = matchUrlPattern(tab?.url || "", nextAuto || []);
+      config = await rpc("saveConfig", { autoTranslateDomains: nextAuto, userBlockUrls: nextNever });
+    });
+  } else {
+    siteHostEl.textContent = t("popup.noSite");
+    alwaysSiteCb.disabled = true;
+    neverSiteCb.disabled = true;
+  }
+
+  const queryStatus = () => {
+    if (!tab?.id) return;
+    chrome.tabs.sendMessage(tab.id, { namespace: "bilingualFlow", action: "getPageStatus" }, (resp) => {
+      if (!chrome.runtime.lastError && resp?.ok) {
+        renderPageState(resp.value);
+      }
+    });
+  };
+  queryStatus();
+
+  toggleBtn.addEventListener("click", () => {
+    if (!tab?.id) return;
+    chrome.tabs.sendMessage(tab.id, { namespace: "bilingualFlow", action: "toggleTranslatePage" }, (resp) => {
+      if (chrome.runtime.lastError || !resp?.ok) {
+        statsText.textContent = t("popup.toggleFailed");
+        return;
+      }
+      queryStatus();
+    });
+  });
+
+  providerSel.addEventListener("change", () => rpc("saveConfig", { activeProvider: providerSel.value }));
+  langSel.addEventListener("change", () => rpc("saveConfig", { targetLanguage: langSel.value }));
+  themeSel.addEventListener("change", () => rpc("saveConfig", { theme: themeSel.value }));
+
+  modeDual.addEventListener("click", async () => {
+    config = await rpc("saveConfig", { translationMode: "dual" });
+    renderMode("dual");
+  });
+  modeOnly.addEventListener("click", async () => {
+    config = await rpc("saveConfig", { translationMode: "translation" });
+    renderMode("translation");
+  });
+  areaAll.addEventListener("click", async () => {
+    config = await rpc("saveConfig", { translationArea: "all" });
+    renderArea("all");
+  });
+  areaMain.addEventListener("click", async () => {
+    config = await rpc("saveConfig", { translationArea: "main" });
+    renderArea("main");
+  });
+
+  maskBtn.addEventListener("click", async () => {
+    const next = !config.translationMask;
+    config = await rpc("saveConfig", { translationMask: next });
+    renderMask(next);
+  });
+
+  immediateEndBtn.addEventListener("click", () => {
+    if (!tab?.id) return;
+    chrome.tabs.sendMessage(tab.id, { namespace: "bilingualFlow", action: "immediateTranslateToEnd" }, () => {
+      setTimeout(queryStatus, 350);
+    });
+  });
+
+  document.getElementById("screenshotBtn").addEventListener("click", () => {
+    if (!tab?.id) return;
+    chrome.tabs.sendMessage(tab.id, { namespace: "bilingualFlow", action: "startScreenshotArea" }, () => {});
+    window.close();
+  });
+  document.getElementById("openSidePanel").addEventListener("click", async () => {
+    if (tab?.windowId) await chrome.sidePanel.open({ windowId: tab.windowId });
+    window.close();
+  });
+  document.getElementById("openOptions").addEventListener("click", () => rpc("openOptions"));
+
+  document.getElementById("shortcutsBtn").addEventListener("click", () => {
+    chrome.tabs.create({ url: "chrome://extensions/shortcuts" });
+  });
+
+  // Two-step clear cache with count preview
+  const clearCacheBtn = document.getElementById("clearCacheBtn");
+  let confirmingClear = false;
+  clearCacheBtn.addEventListener("click", async () => {
+    if (!confirmingClear) {
+      const stats = await rpc("getCacheStats").catch(() => ({ entries: 0 }));
+      confirmingClear = true;
+      clearCacheBtn.classList.add("danger");
+      clearCacheBtn.textContent = `确认清空 ${stats.entries || 0} 条?`;
+      setTimeout(() => {
+        confirmingClear = false;
+        clearCacheBtn.classList.remove("danger");
+        clearCacheBtn.textContent = t("popup.clearCache");
+      }, 4000);
+      return;
+    }
+    confirmingClear = false;
+    clearCacheBtn.classList.remove("danger");
+    clearCacheBtn.textContent = t("popup.clearCache");
+    const res = await rpc("clearCache");
+    statsText.textContent = t("popup.cacheCleared", { count: res?.clearedCount || 0 });
+  });
+}
+
+init();

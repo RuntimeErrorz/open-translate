@@ -1,0 +1,289 @@
+/**
+ * Shadow DOM Isolated Floating UI:
+ * - Left- or right-edge docked subtle pill (vertically draggable, remembers position)
+ * - Compact hover actions: Dual/Only mode, Main/All area, Blur Mask, Full-Page-Now, Area OCR, SidePanel, Hide
+ * - Clean toast notifications
+ */
+
+const POS_STORAGE_KEY = "bf_float_ball_top_pct";
+
+export class UiOverlay {
+  constructor({
+    onToggleTranslate,
+    onToggleMode,
+    onToggleArea,
+    onToggleMask,
+    onImmediateEnd,
+    onScreenshotArea,
+    onOpenSidePanel,
+    onHideOnSite,
+  }) {
+    this.callbacks = {
+      onToggleTranslate,
+      onToggleMode,
+      onToggleArea,
+      onToggleMask,
+      onImmediateEnd,
+      onScreenshotArea,
+      onOpenSidePanel,
+      onHideOnSite,
+    };
+    this.host = null;
+    this.shadow = null;
+    this.ballWrap = null;
+    this.ballBtn = null;
+    this.glyphEl = null;
+    this.modeBtn = null;
+    this.areaBtn = null;
+    this.maskBtn = null;
+    this.toastEl = null;
+    this.toastTimer = null;
+  }
+
+  mount(showBall = true, transparencyPct = 30, position = "right") {
+    if (this.host || window !== window.top) return;
+    const idleOpacity = Math.max(0.2, Math.min(1, 1 - (Number(transparencyPct) || 30) / 100));
+
+    let savedTop = 68;
+    try {
+      const v = Number(localStorage.getItem(POS_STORAGE_KEY));
+      if (Number.isFinite(v) && v >= 10 && v <= 90) savedTop = v;
+    } catch {}
+
+    this.host = document.createElement("div");
+    this.host.id = "bilingual-flow-shadow-host";
+    this.host.setAttribute("translate", "no");
+    this.host.style.cssText = "all: initial; position: fixed; z-index: 2147483647; pointer-events: none;";
+    this.shadow = this.host.attachShadow({ mode: "open" });
+
+    this.shadow.innerHTML = `
+      <style>
+        * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+        .dock {
+          position: fixed;
+          right: 0;
+          top: ${savedTop}%;
+          transform: translateY(-50%);
+          display: ${showBall ? "flex" : "none"};
+          flex-direction: column;
+          align-items: flex-end;
+          gap: 6px;
+          pointer-events: auto;
+          user-select: none;
+        }
+        .dock.left {
+          right: auto;
+          left: 0;
+          align-items: flex-start;
+        }
+        .pill {
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          width: 34px;
+          height: 36px;
+          padding-left: 4px;
+          border: 1px solid rgba(15, 23, 42, 0.1);
+          border-right: none;
+          border-radius: 18px 0 0 18px;
+          background: rgba(255, 255, 255, 0.92);
+          color: #334155;
+          box-shadow: -2px 2px 10px rgba(15, 23, 42, 0.12);
+          cursor: pointer;
+          opacity: ${idleOpacity};
+          transform: translateX(4px);
+          transition: opacity 0.18s ease, transform 0.18s ease, width 0.18s ease;
+          position: relative;
+        }
+        .dock.left .pill {
+          padding-left: 0;
+          padding-right: 4px;
+          border-right: 1px solid rgba(15, 23, 42, 0.1);
+          border-left: none;
+          border-radius: 0 18px 18px 0;
+          box-shadow: 2px 2px 10px rgba(15, 23, 42, 0.12);
+          transform: translateX(-4px);
+        }
+        .dock:hover .pill {
+          opacity: 1;
+          width: 40px;
+          transform: translateX(0);
+        }
+        .pill.active {
+          background: rgba(238, 242, 255, 0.96);
+          color: #4f46e5;
+          border-color: rgba(79, 70, 229, 0.28);
+        }
+        .glyph {
+          font-size: 13px;
+          font-weight: 700;
+          line-height: 1;
+        }
+        .pill.loading .glyph { display: none; }
+        .pill-spinner {
+          display: none;
+          width: 14px;
+          height: 14px;
+          border: 2px solid rgba(79, 70, 229, 0.22);
+          border-top-color: #4f46e5;
+          border-radius: 50%;
+          animation: spin 0.7s linear infinite;
+        }
+        .pill.loading .pill-spinner { display: block; }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        .mini-actions {
+          display: none;
+          flex-direction: column;
+          align-items: flex-end;
+          gap: 5px;
+          padding-right: 4px;
+        }
+        .dock.left .mini-actions {
+          align-items: flex-start;
+          padding-right: 0;
+          padding-left: 4px;
+        }
+        .dock:hover .mini-actions { display: flex; }
+        .mini-btn {
+          height: 25px;
+          padding: 0 9px;
+          border-radius: 13px;
+          border: 1px solid rgba(148, 163, 184, 0.35);
+          background: rgba(255, 255, 255, 0.96);
+          color: #334155;
+          font-size: 11px;
+          font-weight: 600;
+          cursor: pointer;
+          box-shadow: 0 2px 8px rgba(15, 23, 42, 0.12);
+          white-space: nowrap;
+        }
+        .mini-btn:hover,
+        .mini-btn.on {
+          background: #eef2ff;
+          color: #4f46e5;
+          border-color: rgba(79, 70, 229, 0.35);
+        }
+        .toast {
+          position: fixed;
+          top: 5%;
+          left: 50%;
+          transform: translateX(-50%);
+          background: rgba(15, 23, 42, 0.88);
+          color: #fff;
+          padding: 9px 15px;
+          border-radius: 10px;
+          font-size: 13px;
+          display: none;
+          pointer-events: none;
+          max-width: 360px;
+        }
+      </style>
+      <div class="dock ${position === "left" ? "left" : ""}" id="ballWrap">
+        <div class="mini-actions">
+          <button class="mini-btn" id="modeBtn" title="切换双语 / 仅译文 (Alt+T)">双语</button>
+          <button class="mini-btn" id="areaBtn" title="切换全网页 / 仅正文 (Alt+W)">全页</button>
+          <button class="mini-btn" id="maskBtn" title="切换译文模糊遮罩 (Alt+M)">遮罩</button>
+          <button class="mini-btn" id="immediateEndBtn" title="立即翻译整页到底 (Alt+Shift+Q)">全速</button>
+          <button class="mini-btn" id="areaShotBtn" title="圈选截图翻译 (Alt+X)">圈选</button>
+          <button class="mini-btn" id="panelBtn" title="打开翻译侧边栏 (Alt+E)">侧栏</button>
+          <button class="mini-btn" id="hideSiteBtn" title="在此网站隐藏悬浮球">隐藏</button>
+        </div>
+        <button class="pill" id="ballBtn" title="双语翻译 / 恢复原文 (Alt+Q，可上下拖动)">
+          <span class="glyph" id="glyph">译</span>
+          <span class="pill-spinner"></span>
+        </button>
+      </div>
+      <div class="toast" id="toast"></div>
+    `;
+
+    this.ballWrap = this.shadow.getElementById("ballWrap");
+    this.ballBtn = this.shadow.getElementById("ballBtn");
+    this.glyphEl = this.shadow.getElementById("glyph");
+    this.modeBtn = this.shadow.getElementById("modeBtn");
+    this.areaBtn = this.shadow.getElementById("areaBtn");
+    this.maskBtn = this.shadow.getElementById("maskBtn");
+    this.toastEl = this.shadow.getElementById("toast");
+
+    let dragging = false;
+    let moved = false;
+    let startY = 0;
+
+    this.ballBtn.addEventListener("mousedown", (ev) => {
+      if (ev.button !== 0) return;
+      dragging = true;
+      moved = false;
+      startY = ev.clientY;
+    });
+
+    window.addEventListener("mousemove", (ev) => {
+      if (!dragging) return;
+      if (Math.abs(ev.clientY - startY) > 4) moved = true;
+      if (!moved) return;
+      const pct = Math.max(10, Math.min(90, (ev.clientY / window.innerHeight) * 100));
+      this.ballWrap.style.top = `${pct}%`;
+    });
+
+    window.addEventListener("mouseup", () => {
+      if (!dragging) return;
+      dragging = false;
+      if (moved) {
+        const pct = parseFloat(this.ballWrap.style.top);
+        if (Number.isFinite(pct)) {
+          try {
+            localStorage.setItem(POS_STORAGE_KEY, String(Math.round(pct)));
+          } catch {}
+        }
+      }
+    });
+
+    this.ballBtn.addEventListener("click", () => {
+      if (moved) {
+        moved = false;
+        return;
+      }
+      this.callbacks.onToggleTranslate?.();
+    });
+    this.modeBtn.addEventListener("click", () => this.callbacks.onToggleMode?.());
+    this.areaBtn.addEventListener("click", () => this.callbacks.onToggleArea?.());
+    this.maskBtn.addEventListener("click", () => this.callbacks.onToggleMask?.());
+    this.shadow.getElementById("immediateEndBtn").addEventListener("click", () => this.callbacks.onImmediateEnd?.());
+    this.shadow.getElementById("areaShotBtn").addEventListener("click", () => this.callbacks.onScreenshotArea?.());
+    this.shadow.getElementById("panelBtn").addEventListener("click", () => this.callbacks.onOpenSidePanel?.());
+    this.shadow.getElementById("hideSiteBtn").addEventListener("click", () => this.callbacks.onHideOnSite?.());
+
+    document.documentElement.appendChild(this.host);
+  }
+
+  setBallVisibility(show, transparencyPct, position) {
+    if (this.ballWrap) {
+      this.ballWrap.style.display = show ? "flex" : "none";
+      if (position) this.ballWrap.classList.toggle("left", position === "left");
+    }
+    if (this.ballBtn && transparencyPct !== undefined) {
+      const idleOpacity = Math.max(0.2, Math.min(1, 1 - (Number(transparencyPct) || 30) / 100));
+      this.ballBtn.style.opacity = String(idleOpacity);
+    }
+  }
+
+  setLoading(isLoading) {
+    if (this.ballBtn) this.ballBtn.classList.toggle("loading", Boolean(isLoading));
+  }
+
+  setState({ active, mode, area, mask }) {
+    if (this.ballBtn) this.ballBtn.classList.toggle("active", Boolean(active));
+    if (this.glyphEl) this.glyphEl.textContent = active ? "原" : "译";
+    if (this.modeBtn) this.modeBtn.textContent = mode === "translation" ? "仅译文" : "双语";
+    if (this.areaBtn && area) this.areaBtn.textContent = area === "main" ? "仅正文" : "全页";
+    if (this.maskBtn) this.maskBtn.classList.toggle("on", Boolean(mask));
+  }
+
+  showToast(message, durationMs = 2600) {
+    if (!this.toastEl) return;
+    this.toastEl.textContent = message;
+    this.toastEl.style.display = "block";
+    clearTimeout(this.toastTimer);
+    this.toastTimer = setTimeout(() => {
+      if (this.toastEl) this.toastEl.style.display = "none";
+    }, durationMs);
+  }
+}

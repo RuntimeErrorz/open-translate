@@ -1,0 +1,720 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+
+const ROOT = path.resolve(import.meta.dirname, "..");
+
+// 1. Verify manifest.json & all declared asset paths
+console.log("1. Checking manifest.json and referenced files...");
+const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, "manifest.json"), "utf8"));
+assert.equal(manifest.manifest_version, 3);
+
+const declaredPaths = [
+  ...Object.values(manifest.icons || {}),
+  manifest.action?.default_popup,
+  manifest.background?.service_worker,
+  manifest.side_panel?.default_path,
+  manifest.options_page,
+  ...(manifest.declarative_net_request?.rule_resources || []).map((r) => r.path),
+  ...(manifest.content_scripts || []).flatMap((cs) => cs.js || []),
+  ...(manifest.web_accessible_resources || []).flatMap((w) => w.resources || []),
+].filter(Boolean);
+
+for (const rel of declaredPaths) {
+  const full = path.join(ROOT, rel);
+  assert.ok(fs.existsSync(full), `Missing manifest asset: ${rel}`);
+  assert.ok(!rel.toLowerCase().includes("subtitle"), `Unexpected subtitle asset: ${rel}`);
+  assert.ok(!rel.toLowerCase().includes("epub"), `Unexpected epub asset: ${rel}`);
+  assert.ok(!rel.toLowerCase().includes("pdf"), `Unexpected pdf asset: ${rel}`);
+  assert.ok(!rel.toLowerCase().includes("image-translator"), `Unexpected manga/image asset: ${rel}`);
+}
+assert.equal(fs.existsSync(path.join(ROOT, "epub")), false, "epub directory should be removed");
+assert.equal(fs.existsSync(path.join(ROOT, "pdf")), false, "pdf directory should be removed");
+assert.equal(fs.existsSync(path.join(ROOT, "content/image-translator.js")), false, "image-translator.js should be removed");
+console.log(`   OK (${declaredPaths.length} manifest paths verified, 0 subtitle/epub/pdf/manga references)`);
+
+// 2. Syntax check every JS file with node --check
+console.log("2. Running syntax checks on all .js files...");
+function walkJs(dir) {
+  const out = [];
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (ent.name === "tests") continue;
+    const p = path.join(dir, ent.name);
+    if (ent.isDirectory()) out.push(...walkJs(p));
+    else if (ent.name.endsWith(".js")) out.push(p);
+  }
+  return out;
+}
+const jsFiles = walkJs(ROOT);
+for (const file of jsFiles) {
+  execFileSync(process.execPath, ["--check", file], { stdio: "pipe" });
+}
+console.log(`   OK (${jsFiles.length} JS files passed syntax check)`);
+
+// 3. Test shared/constants.js
+console.log("3. Testing shared/constants.js...");
+const { matchUrlPattern, findSiteRule, mergeConfig } = await import("../shared/constants.js");
+assert.equal(matchUrlPattern("https://en.wikipedia.org/wiki/AI", ["*.wikipedia.org"]), true);
+assert.equal(matchUrlPattern("https://example.com", ["*.wikipedia.org"]), false);
+assert.equal(findSiteRule("https://github.com/org/repo")?.id, "github");
+const merged = mergeConfig({ activeProvider: "deepseek", providers: { deepseek: { apiKey: "sk-test" } } });
+assert.equal(merged.activeProvider, "deepseek");
+assert.equal(merged.providers.deepseek.apiKey, "sk-test");
+assert.equal(merged.providers.deepseek.model, "deepseek-chat");
+assert.ok(merged.providers.openai.apiUrl);
+console.log("   OK");
+
+// 4. Test shared/pii-guard.js
+console.log("4. Testing shared/pii-guard.js...");
+const { maskPiiText, restorePiiText } = await import("../shared/pii-guard.js");
+const sample = "Contact alice@example.com with key sk-abcdef1234567890xyz from 192.168.1.42 or call 415-555-0199.";
+const { maskedText, tokens } = maskPiiText(sample);
+assert.equal(tokens.length, 4);
+assert.ok(!maskedText.includes("alice@example.com"));
+assert.ok(!maskedText.includes("sk-abcdef1234567890xyz"));
+assert.ok(!maskedText.includes("192.168.1.42"));
+assert.ok(!maskedText.includes("415-555-0199"));
+const translatedMock = maskedText.replace("Contact", "联系").replace("with key", "使用密钥");
+const restored = restorePiiText(translatedMock, tokens);
+assert.ok(restored.includes("alice@example.com"));
+assert.ok(restored.includes("sk-abcdef1234567890xyz"));
+assert.ok(restored.includes("192.168.1.42"));
+assert.ok(restored.includes("415-555-0199"));
+console.log("   OK");
+
+// 5. Test background/crypto.js (PBKDF2 + AES-256-GCM)
+console.log("5. Testing background/crypto.js...");
+const { encryptConfigSecrets, decryptConfigSecrets } = await import("../background/crypto.js");
+const cfgToEncrypt = mergeConfig({ providers: { openai: { apiKey: "sk-secret-9999" } } });
+const encrypted = await encryptConfigSecrets(cfgToEncrypt, "my-strong-pass");
+assert.ok(encrypted.providers.openai.apiKey.startsWith("bf_aes_"));
+assert.notEqual(encrypted.providers.openai.apiKey, "sk-secret-9999");
+const decrypted = await decryptConfigSecrets(encrypted, "my-strong-pass");
+assert.equal(decrypted.providers.openai.apiKey, "sk-secret-9999");
+await assert.rejects(() => decryptConfigSecrets(encrypted, "wrong-pass"));
+console.log("   OK");
+
+// 6. Test background/permit-gate.js
+console.log("6. Testing background/permit-gate.js...");
+const { PermitGate } = await import("../background/permit-gate.js");
+const gate = new PermitGate();
+const o1 = await gate.acquire("openai", { limit: 1, tabId: 42 });
+let secondResolved = false;
+const p2 = gate.acquire("openai", { limit: 1, tabId: 99 }).then((id) => {
+  secondResolved = true;
+  return id;
+});
+await new Promise((r) => setTimeout(r, 20));
+assert.equal(secondResolved, false);
+assert.equal(gate.snapshot()[0].waiting, 1);
+gate.releaseTab(42); // Should free o1 and wake p2!
+const o2 = await p2;
+assert.equal(secondResolved, true);
+gate.release("openai", o2);
+assert.equal(gate.snapshot()[0].inFlight, 0);
+console.log("   OK");
+
+// 7. Test background/providers.js prompt & batch splitting
+console.log("7. Testing background/providers.js...");
+const { buildLlmPrompts, splitBatchResult } = await import("../background/providers.js");
+const pBuilt = buildLlmPrompts(["Hello LLM", "Second line"], {}, {
+  to: "zh-CN",
+  glossary: [{ source: "LLM", target: "大语言模型" }],
+});
+assert.equal(pBuilt.isBatch, true);
+assert.ok(pBuilt.systemPrompt.includes("大语言模型"));
+assert.ok(pBuilt.userPrompt.includes("%%%"));
+assert.deepEqual(splitBatchResult("你好大语言模型\n%%%\n第二行", 2), ["你好大语言模型", "第二行"]);
+assert.equal(splitBatchResult("Missing separator", 2), null);
+console.log("   OK");
+
+// 8. Test content/main.js matchesShortcut
+console.log("8. Testing content/main.js matchesShortcut...");
+const { matchesShortcut } = await import("../content/main.js");
+assert.equal(matchesShortcut({ altKey: true, ctrlKey: false, shiftKey: false, metaKey: false, code: "KeyQ", key: "q" }, "Alt+Q"), true);
+assert.equal(matchesShortcut({ altKey: true, ctrlKey: false, shiftKey: false, metaKey: false, code: "KeyA", key: "a" }, "Alt+Q"), false);
+assert.equal(matchesShortcut({ altKey: true, ctrlKey: false, shiftKey: true, metaKey: false, code: "KeyT", key: "T" }, "Alt+Shift+T"), true);
+console.log("   OK");
+
+// 9. Test same-language skip, Liquipedia flex/icon descent, Token-level structural in-place replacement, Shadow DOM & 30+ site rules
+console.log("9. Testing Token-level in-place mapper, Shadow DOM, and 30+ site rules...");
+const {
+  isAlreadyTargetLanguage,
+  shouldDescendIntoChildren,
+  collectTranslatableElements,
+  renderTranslatedIntoFragment,
+  serializeInlineHtml,
+} = await import("../content/dom-walker.js");
+const { applyInPlaceTextReplacement, revertInPlaceTextReplacement, pairTextNodesStructurally } = await import("../content/inplace-mapper.js");
+const { BUILTIN_SITE_RULES } = await import("../shared/site-rules.js");
+
+assert.ok(BUILTIN_SITE_RULES.length >= 30, `Expected >= 30 built-in site rules, got ${BUILTIN_SITE_RULES.length}`);
+assert.equal(findSiteRule("https://liquipedia.net/fighters/Main_Page")?.id, "liquipedia");
+assert.equal(
+  findSiteRule("https://liquipedia.net/fighters/Main_Page", [{ id: "custom-lp", matches: ["liquipedia.net"] }])?.id,
+  "custom-lp"
+);
+
+assert.equal(isAlreadyTargetLanguage("这是一段中文内容，目标语言为中文时应自动跳过", "zh-CN"), true);
+assert.equal(isAlreadyTargetLanguage("This is an English paragraph to translate.", "zh-CN"), false);
+assert.equal(isAlreadyTargetLanguage("これは日本語のテキストです", "zh-CN"), false);
+assert.equal(isAlreadyTargetLanguage("これは日本語のテキストです", "ja"), true);
+assert.equal(isAlreadyTargetLanguage("한국어 문장입니다", "ko"), true);
+assert.equal(isAlreadyTargetLanguage("This is a complete English sentence with common words.", "en"), true);
+
+// Minimal DOM mock with appendChild / createElement / createDocumentFragment / shadowRoot
+function mkText(value, parent = null) {
+  return {
+    nodeType: 3,
+    nodeValue: value,
+    get textContent() { return this.nodeValue; },
+    isConnected: true,
+    parentElement: parent,
+    get parentNode() { return this.parentElement; },
+    remove() {
+      if (this.parentElement) {
+        this.parentElement.childNodes = this.parentElement.childNodes.filter((n) => n !== this);
+        this.parentElement = null;
+      }
+      this.isConnected = false;
+    },
+  };
+}
+function mkEl(tag, children = [], attrs = {}, connected = true) {
+  const attrMap = new Map(Object.entries(attrs));
+  const el = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    childNodes: [],
+    shadowRoot: null,
+    style: {},
+    ownerDocument: null,
+    get children() { return this.childNodes.filter((c) => c.nodeType === 1); },
+    get textContent() { return this.childNodes.map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent)).join(""); },
+    set textContent(v) { this.childNodes = v ? [mkText(String(v), this)] : []; },
+    get title() { return attrMap.get("title") || ""; },
+    set title(v) { attrMap.set("title", String(v)); },
+    set className(v) { attrMap.set("class", String(v)); },
+    get className() { return attrMap.get("class") || ""; },
+    parentElement: null,
+    get parentNode() { return this.parentElement; },
+    isConnected: connected,
+    isContentEditable: false,
+    classList: {
+      contains: (cls) => String(attrMap.get("class") || "").split(/\s+/).includes(cls),
+    },
+    closest: (sel) => {
+      let cur = el;
+      while (cur) {
+        if (cur.matches?.(sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    },
+    matches: (sel) => {
+      for (const part of String(sel).split(",").map((s) => s.trim())) {
+        if (!part) continue;
+        if (part.startsWith(".") && el.classList.contains(part.slice(1))) return true;
+        if (part.startsWith("[") && part.endsWith("]")) {
+          const inner = part.slice(1, -1).split("=")[0].trim();
+          if (inner && attrMap.has(inner)) return true;
+        }
+        if (part.toUpperCase() === el.tagName) return true;
+      }
+      return false;
+    },
+    contains: (target) => {
+      let cur = target;
+      while (cur) {
+        if (cur === el) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    },
+    querySelector: (sel) => el.querySelectorAll(sel)[0] || null,
+    querySelectorAll: (sel) => {
+      const out = [];
+      const walkAll = (n) => {
+        for (const c of n.children || []) {
+          if (c.matches?.(sel)) out.push(c);
+          walkAll(c);
+        }
+      };
+      walkAll(el);
+      return out;
+    },
+    hasAttribute: (k) => attrMap.has(k),
+    getAttribute: (k) => (attrMap.has(k) ? attrMap.get(k) : null),
+    setAttribute: (k, v) => attrMap.set(k, String(v)),
+    removeAttribute: (k) => attrMap.delete(k),
+    remove() {
+      if (this.parentElement) {
+        this.parentElement.childNodes = this.parentElement.childNodes.filter((n) => n !== this);
+        this.parentElement = null;
+      }
+      this.isConnected = false;
+    },
+    cloneNode(deep = false) {
+      const clonedChildren = deep
+        ? this.childNodes.map((c) => (c.nodeType === 3 ? mkText(c.nodeValue) : c.cloneNode(true)))
+        : [];
+      return mkEl(this.tagName, clonedChildren, Object.fromEntries(attrMap.entries()), false);
+    },
+    insertBefore(newNode, refNode) {
+      const nodes = newNode.nodeType === 11 ? [...newNode.childNodes] : [newNode];
+      const idx = refNode ? this.childNodes.indexOf(refNode) : this.childNodes.length;
+      const insertAt = idx >= 0 ? idx : this.childNodes.length;
+      nodes.forEach((n, offset) => {
+        n.parentElement = this;
+        n.isConnected = this.isConnected;
+        this.childNodes.splice(insertAt + offset, 0, n);
+      });
+      return newNode;
+    },
+    replaceChild(newNode, oldNode) {
+      const idx = this.childNodes.indexOf(oldNode);
+      if (idx < 0) return oldNode;
+      const nodes = newNode.nodeType === 11 ? [...newNode.childNodes] : [newNode];
+      nodes.forEach((n) => {
+        n.parentElement = this;
+        n.isConnected = this.isConnected;
+      });
+      this.childNodes.splice(idx, 1, ...nodes);
+      oldNode.parentElement = null;
+      return oldNode;
+    },
+    appendChild(child) {
+      if (child.nodeType === 11) {
+        for (const c of [...child.childNodes]) this.appendChild(c);
+        return child;
+      }
+      child.parentElement = this;
+      if (this.isConnected) child.isConnected = true;
+      this.childNodes.push(child);
+      return child;
+    },
+  };
+  el.ownerDocument = mockDoc;
+  for (const c of children) el.appendChild(c);
+  return el;
+}
+const mockDoc = {
+  createElement: (tag) => mkEl(tag, [], {}, false),
+  createTextNode: (t) => mkText(t),
+  createDocumentFragment: () => ({
+    nodeType: 11,
+    childNodes: [],
+    appendChild(c) { this.childNodes.push(c); return c; },
+  }),
+};
+
+// A) Liquipedia row: <li><img/><a class="name">CPT 2026 WW: US Midwest</a><span class="date">Dec 6</span></li>
+const imgIcon = mkEl("img", [], { src: "cpt.png" });
+const titleText = mkText("CPT 2026 WW: US Midwest");
+const titleLink = mkEl("a", [titleText], { href: "/cpt" });
+const dateText = mkText("Dec 6");
+const dateSpan = mkEl("span", [dateText], { class: "date" });
+const rowLi = mkEl("li", [imgIcon, titleLink, dateSpan]);
+
+assert.equal(shouldDescendIntoChildren(rowLi), true);
+assert.deepEqual(collectTranslatableElements(rowLi, null, "zh-CN"), [titleLink, dateSpan]);
+
+const bTitle = applyInPlaceTextReplacement(titleLink, "CPT 2026 WW: 美国中西部", [], "zh-CN", mockDoc);
+const bDate = applyInPlaceTextReplacement(dateSpan, "12月6日", [], "zh-CN", mockDoc);
+assert.equal(titleText.nodeValue, "CPT 2026 WW: 美国中西部");
+assert.equal(dateText.nodeValue, "12月6日");
+assert.equal(titleLink.getAttribute("lang"), "zh-CN");
+assert.equal(titleLink.getAttribute("data-bf-translation-only"), "1");
+assert.equal(rowLi.children[0], imgIcon);
+
+revertInPlaceTextReplacement(titleLink, bTitle);
+revertInPlaceTextReplacement(dateSpan, bDate);
+assert.equal(titleText.nodeValue, "CPT 2026 WW: US Midwest");
+assert.equal(dateText.nodeValue, "Dec 6");
+assert.equal(titleLink.getAttribute("lang"), null);
+assert.equal(titleLink.getAttribute("data-bf-translation-only"), null);
+
+// B) Token-level structural in-place replacement on rich inline paragraph:
+//    <p>Read <a href="/docs">the API docs</a> and <strong>try</strong> it now.</p>
+const pT0 = mkText("Read ");
+const aT = mkText("the API docs");
+const aEl = mkEl("a", [aT], { href: "/docs" });
+const pT1 = mkText(" and ");
+const strongT = mkText("try");
+const strongEl = mkEl("strong", [strongT]);
+const pT2 = mkText(" it now.");
+const richP = mkEl("p", [pT0, aEl, pT1, strongEl, pT2]);
+
+const tagMap = [
+  { tag: "a", attrs: { href: "/docs" }, originalEl: aEl },
+  { tag: "strong", attrs: {}, originalEl: strongEl },
+];
+const richBackup = applyInPlaceTextReplacement(
+  richP,
+  '阅读 <span id="0">API 文档</span> 并 <span id="1">尝试</span> 立即使用。',
+  tagMap,
+  "zh-CN",
+  mockDoc
+);
+assert.equal(richBackup.mode, "structural-inplace");
+assert.equal(pT0.nodeValue, "阅读 ");
+assert.equal(aT.nodeValue, "API 文档");
+assert.equal(pT1.nodeValue, " 并 ");
+assert.equal(strongT.nodeValue, "尝试");
+assert.equal(pT2.nodeValue, " 立即使用。");
+// Revert restores every single original TextNode losslessly!
+revertInPlaceTextReplacement(richP, richBackup);
+assert.equal(aT.nodeValue, "the API docs");
+assert.equal(strongT.nodeValue, "try");
+
+// E) Regression test: container with hidden <ul>/<li> children (Wikipedia language menu) MUST NOT be swallowed!
+const hiddenLi1 = mkEl("li", [mkEl("a", [mkText("Español")])]);
+const hiddenLi2 = mkEl("li", [mkEl("a", [mkText("Türkçe")])]);
+const hiddenUl = mkEl("ul", [hiddenLi1, hiddenLi2]);
+hiddenUl.hidden = true;
+const langDropdown = mkEl("div", [hiddenUl]);
+assert.equal(shouldDescendIntoChildren(langDropdown), true);
+assert.deepEqual(collectTranslatableElements(langDropdown, null, "zh-CN"), []);
+
+// F) Regression test: malformed/stray placeholder tags MUST NEVER leak onto DOM!
+const strayFrag = renderTranslatedIntoFragment(
+  '<t97>西班牙语</t9 7><span id="0">链接</span><t100>尾巴</t101>',
+  [{ tag: "a", attrs: { href: "/es" } }],
+  mockDoc
+);
+const strayText = strayFrag.childNodes.map((n) => (n.nodeType === 3 ? n.nodeValue : n.textContent)).join("");
+assert.equal(strayText, "西班牙语链接尾巴");
+assert.ok(!strayText.includes("<t"));
+assert.ok(!strayText.includes("</t"));
+
+// G) Verify high-speed Google batch config (aligned with 1.35.4 maxTextLength=1800, maxTextGroupLength=50)
+const defaultCfg = mergeConfig(null);
+assert.equal(defaultCfg.providers["google-free"].batchSize, 50);
+assert.equal(defaultCfg.providers["google-free"].maxCharsPerBatch, 1800);
+assert.equal(defaultCfg.providers["google-free"].minIntervalMs, 0);
+
+// H) Regression test: Wikipedia Vector TOC hidden `.vector-toc-numb` MUST NOT swallow translation!
+const tocNumText = mkText("1");
+const tocNumSpan = mkEl("span", [tocNumText], { class: "vector-toc-numb" });
+tocNumSpan.hidden = true;
+const tocTitleText = mkText("Background");
+const tocTitleSpan = mkEl("span", [tocTitleText]);
+const tocDiv = mkEl("div", [tocNumSpan, tocTitleSpan], { class: "vector-toc-text" });
+const tocBackup = applyInPlaceTextReplacement(tocDiv, "背景", [], "zh-CN", mockDoc);
+assert.equal(tocNumText.nodeValue, "1", "Hidden TOC number must stay untouched");
+assert.equal(tocTitleText.nodeValue, "背景", "Visible TOC label must receive translation");
+revertInPlaceTextReplacement(tocDiv, tocBackup);
+assert.equal(tocTitleText.nodeValue, "Background");
+
+// I) Regression test: Wikipedia nested inline HTML + stayOriginal `.reference` -> valid nested <span id="N"> (ZERO nested <a>!)
+const wpT0 = mkText("The ");
+const wpBoldT = mkText("Nobel Prize in Physics");
+const wpBold = mkEl("b", [wpBoldT]);
+const wpT1 = mkText(" (");
+const wpSwT = mkText("Swedish");
+const wpSwA = mkEl("a", [wpSwT], { href: "/wiki/Swedish" });
+const wpSwWrap = mkEl("span", [wpSwA], { class: "lang" });
+const wpT2 = mkText(") is an annual award");
+const wpRefT = mkText("[1]");
+const wpRef = mkEl("sup", [wpRefT], { class: "reference" });
+const wpP = mkEl("p", [wpT0, wpBold, wpT1, wpSwWrap, wpT2, wpRef]);
+const wpRule = findSiteRule("https://en.wikipedia.org/wiki/Nobel_Prize_in_Physics");
+const wpFilter = { excludeSelectors: wpRule.excludeSelectors, stayOriginalSelectors: wpRule.stayOriginalSelectors };
+const wpSer = serializeInlineHtml(wpP, wpFilter);
+assert.ok(!wpSer.serializedText.includes("<a "), "Must NEVER emit <a i=...> placeholders");
+assert.ok(wpSer.serializedText.includes('<span id="0">Nobel Prize in Physics</span>'));
+assert.ok(wpSer.serializedText.includes('translate="no"'), "stayOriginal .reference must emit atomic placeholder");
+const wpTranslated =
+  '该 <span id="0">诺贝尔物理学奖</span>（<span id="2"><span id="1">瑞典语</span></span>）是一项年度奖项<span id="3" translate="no"></span>';
+const wpBackup = applyInPlaceTextReplacement(wpP, wpTranslated, wpSer.tagMap, "zh-CN", mockDoc, wpFilter);
+assert.equal(wpBackup.mode, "structural-inplace");
+assert.equal(wpBoldT.nodeValue, "诺贝尔物理学奖");
+assert.equal(wpSwT.nodeValue, "瑞典语");
+assert.equal(wpRefT.nodeValue, "[1]", "Citation [1] must remain untouched");
+revertInPlaceTextReplacement(wpP, wpBackup);
+assert.equal(wpBoldT.nodeValue, "Nobel Prize in Physics");
+assert.equal(wpSwT.nodeValue, "Swedish");
+
+// J) Regression test: Literal < and & characters escaped for format=html and unescaped when plain
+const mathInlineP = mkEl("p", [mkText("A & B where x < y in "), mkEl("b", [mkText("Physics")])]);
+const mathSer = serializeInlineHtml(mathInlineP);
+assert.ok(mathSer.serializedText.includes("A &amp; B where x &lt; y"), "Must HTML-escape & and < when rich tags exist");
+const mathPlainP = mkEl("p", [mkText("A & B where x < y")]);
+assert.equal(serializeInlineHtml(mathPlainP).serializedText, "A & B where x < y");
+
+// K) Regression test: Liquipedia `.flag` + `<a>Punk</a>` table cell keeps flag intact
+const flagImg = mkEl("img", [], { src: "us.png" });
+const flagSpan = mkEl("span", [flagImg], { class: "flag" });
+const playerText = mkText("Punk");
+const playerLink = mkEl("a", [playerText], { href: "/fighters/Punk" });
+const lpCell = mkEl("td", [flagSpan, mkText(" "), playerLink]);
+const lpRule = findSiteRule("https://liquipedia.net/fighters/Main_Page");
+assert.equal(shouldDescendIntoChildren(lpCell), true);
+const lpTargets = collectTranslatableElements(lpCell, lpRule, "zh-CN");
+assert.deepEqual(lpTargets, [playerLink]);
+applyInPlaceTextReplacement(playerLink, "朋克", [], "zh-CN", mockDoc, {
+  excludeSelectors: lpRule.excludeSelectors,
+  stayOriginalSelectors: lpRule.stayOriginalSelectors,
+});
+assert.equal(playerText.nodeValue, "朋克");
+assert.equal(lpCell.children[0], flagSpan);
+
+// C) Length-Order Inversion Guard detects swapped unequal-length slots
+const invSrc = [mkText("A very long introductory clause with over thirty characters here"), mkText("Hi")];
+const invTgt = [mkText("短"), mkText("一段非常长非常长非常长非常长非常长的中文翻译句子在这里")];
+const invRes = pairTextNodesStructurally(invSrc, invTgt, richP, richP);
+assert.equal(invRes.ok, false);
+assert.equal(invRes.reason, "length-order-inversion");
+
+// D) Open Shadow DOM traversal (e.g. Reddit shreddit-comment)
+const shadowP = mkEl("p", [mkText("Hello from inside an open shadow root!")]);
+const hostComp = mkEl("shreddit-comment");
+hostComp.shadowRoot = { children: [shadowP] };
+let seenShadow = false;
+const shadowFound = collectTranslatableElements(hostComp, null, "zh-CN", {
+  onShadowRoot: () => { seenShadow = true; },
+});
+assert.equal(seenShadow, true);
+assert.deepEqual(shadowFound, [shadowP]);
+console.log("   OK");
+
+// 10. Test Scene Routing, Bing Free, AI Experts smart matching, Multi-Glossary CSV, and Input Box slash commands
+console.log("10. Testing Scene Routing, AI Experts, Multi-Glossary CSV, and Input Box commands...");
+assert.equal(defaultCfg.providers["bing-free"].type, "bing-free");
+const { resolveSceneProviderId } = await import("../shared/constants.js");
+assert.equal(resolveSceneProviderId(defaultCfg, "selection"), "google-free");
+assert.equal(
+  resolveSceneProviderId(mergeConfig({ sceneServices: { selection: "bing-free" } }), "selection"),
+  "bing-free"
+);
+
+const {
+  resolveActiveExpert,
+  collectActiveGlossaryEntries,
+  parseGlossaryCsv,
+  serializeGlossaryCsv,
+} = await import("../shared/ai-experts.js");
+const { parseInputCommand } = await import("../content/input-translator.js");
+
+assert.equal(resolveActiveExpert(defaultCfg, "https://arxiv.org/abs/2401.00001", matchUrlPattern).id, "academic");
+assert.equal(resolveActiveExpert(defaultCfg, "https://github.com/org/repo", matchUrlPattern).id, "programmer");
+assert.equal(resolveActiveExpert(defaultCfg, "https://liquipedia.net/fighters/Main_Page", matchUrlPattern).id, "gaming");
+
+const parsedCsv = parseGlossaryCsv('source,target\n"LLM","大语言模型"\nPrompt,提示词');
+assert.equal(parsedCsv.length, 2);
+assert.equal(parsedCsv[0].target, "大语言模型");
+assert.ok(serializeGlossaryCsv(parsedCsv).includes('"LLM","大语言模型"'));
+
+const glossCfg = mergeConfig({
+  builtinGlossaryEnabled: { "builtin-esports": true },
+  glossaries: [{ id: "g1", name: "Custom", enabled: true, matches: [], entries: [{ source: "BilingualFlow", target: "双语流" }] }],
+});
+const lpTerms = collectActiveGlossaryEntries(glossCfg, "https://liquipedia.net/fighters/Main_Page", matchUrlPattern);
+assert.ok(lpTerms.some((t) => t.source === "Transfers" && t.target === "转会动态"));
+assert.ok(lpTerms.some((t) => t.source === "BilingualFlow" && t.target === "双语流"));
+
+assert.deepEqual(parseInputCommand("/ja 你好世界", defaultCfg), { targetLang: "ja", cleanText: "你好世界" });
+assert.deepEqual(parseInputCommand("/法语 早上好", defaultCfg), { targetLang: "fr", cleanText: "早上好" });
+assert.deepEqual(parseInputCommand("你好世界", defaultCfg), { targetLang: "en", cleanText: "你好世界" });
+assert.deepEqual(parseInputCommand("This is a complete English sentence for the team.", defaultCfg), {
+  targetLang: "zh-CN",
+  cleanText: "This is a complete English sentence for the team.",
+});
+assert.deepEqual(parseInputCommand("// 你好世界", defaultCfg), {
+  targetLang: "en",
+  cleanText: "你好世界",
+});
+console.log("   OK");
+
+// 11. Test shared/lang.js & shared/i18n.js
+console.log("11. Testing shared/lang.js & shared/i18n.js...");
+const { detectLang, normalizeLang, isSameLang } = await import("../shared/lang.js");
+const { t, setUiLocaleOverride } = await import("../shared/i18n.js");
+assert.equal(normalizeLang("zh_HK"), "zh-TW");
+assert.equal(normalizeLang("pt-BR"), "pt");
+assert.equal(detectLang("The quick brown fox jumps over the lazy dog."), "en");
+assert.equal(detectLang("Ceci est une phrase dans le navigateur pour la traduction."), "fr");
+assert.equal(detectLang("Tiếng Việt là ngôn ngữ chính thức của Việt Nam."), "vi");
+assert.equal(detectLang("ภาษาไทยเป็นภาษาราชการของประเทศไทย"), "th");
+assert.equal(isSameLang("zh-CN", "zh-TW", []), true);
+assert.equal(isSameLang("zh-CN", "zh-TW", [{ from: "zh-CN", to: "zh-TW" }]), false);
+setUiLocaleOverride("en");
+assert.equal(t("popup.translate"), "Translate Page");
+setUiLocaleOverride("ja");
+assert.equal(t("popup.translate"), "ページを翻訳");
+setUiLocaleOverride("auto");
+console.log("   OK");
+
+// 12. Test 260+ Builtin Rules, additional* merging, selectorMatches & validateSiteRules
+console.log("12. Testing 260+ Builtin Rules, additional* merge, selectorMatches, validator...");
+const { resolveMergedSiteRule, validateSiteRules } = await import("../shared/site-rules.js");
+assert.ok(BUILTIN_SITE_RULES.length >= 200, `Expected >=200 ported rules, got ${BUILTIN_SITE_RULES.length}`);
+const mergedSelRule = resolveMergedSiteRule("https://example.org/post", {
+  doc: { querySelector: (sel) => (sel === ".vuepress-app" ? {} : null) },
+  customRules: [
+    {
+      id: "vuepress-ext",
+      matches: ["*://example.org/*"],
+      selectorMatches: [".vuepress-app"],
+      additionalExcludeSelectors: [".vp-sidebar"],
+    },
+  ],
+});
+assert.ok(mergedSelRule.excludeSelectors.includes(".vp-sidebar"));
+assert.ok(mergedSelRule.excludeSelectors.includes(".notranslate"));
+assert.equal(validateSiteRules({ matches: ["*://example.com/*"], additionalExcludeSelectors: [".nav"] }).ok, true);
+assert.equal(validateSiteRules({ matches: [], excludeRegexps: ["[unclosed"] }).ok, false);
+console.log(`   OK (${BUILTIN_SITE_RULES.length} builtin rules verified)`);
+
+// 13. Test MT Providers Suite, Bing HTML v3 parsing, Fallbacks, Refusals & Cache Variant
+console.log("13. Testing MT Suite, Bing Edge HTML v3, Failover, Refusals & Cache Variant...");
+const { md5, renderBodyTemplate, readJsonPath, supportsLanguagePair, translateWithMtProvider } =
+  await import("../background/mt-providers.js");
+const { translateTextsWithMeta, computeTranslationVariant } = await import("../background/providers.js");
+assert.equal(md5("abc"), "900150983cd24fb0d6963f7d28e17f72");
+assert.equal(renderBodyTemplate('{"q":{{text}},"to":{{to}}}', { text: 'a "b"', to: "ja" }), '{"q":"a \\"b\\"","to":"ja"}');
+assert.equal(readJsonPath({ nested: [{ text: "hola" }] }, "$.nested[0].text"), "hola");
+assert.equal(supportsLanguagePair("caiyun", "en", "zh-CN"), true);
+assert.equal(supportsLanguagePair("caiyun", "fr", "zh-CN"), false);
+assert.deepEqual(
+  await translateWithMtProvider("mock", { type: "mock" }, ["Hello"], { to: "zh-CN" }),
+  ["[zh-CN] Hello"]
+);
+// Test fallback failover & refusal filter with temporary mock fallback
+const failoverCfg = mergeConfig({
+  providers: {
+    badPrimary: {
+      name: "Bad",
+      type: "custom-http",
+      url: "http://127.0.0.1:1/unreachable",
+      fallbackService: "mock",
+    },
+  },
+});
+const fbOut = await translateTextsWithMeta(["Fallback check"], failoverCfg, { providerId: "badPrimary", to: "ja" });
+assert.equal(fbOut.providerId, "mock");
+assert.deepEqual(fbOut.translations, ["[ja] Fallback check"]);
+assert.ok(computeTranslationVariant(defaultCfg, "https://arxiv.org/abs/1", { theme: "ML" }).includes("exp:academic"));
+console.log("   OK");
+
+// 14. Test ChatGPT OAuth helpers, Effort clamping, Codex SSE & Remote Rules
+console.log("14. Testing ChatGPT OAuth helpers & Remote Rule validation...");
+const { decodeJwtClaims, decodeChatgptAccount, clampEffort, parseCodexSseEvent, importCodexCliAuth } =
+  await import("../background/chatgpt-oauth.js");
+const { parseRemoteRulePayload } = await import("../background/remote-rules.js");
+const b64u = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
+const fakeJwt = `${b64u({ alg: "none" })}.${b64u({
+  email: "dev@example.com",
+  exp: Math.floor(Date.now() / 1000) + 3600,
+  "https://api.openai.com/auth": { chatgpt_account_id: "acct-42", chatgpt_plan_type: "plus" },
+})}.sig`;
+assert.equal(decodeJwtClaims(fakeJwt).email, "dev@example.com");
+assert.equal(decodeChatgptAccount(fakeJwt).accountId, "acct-42");
+assert.equal(clampEffort("max", "gpt-5.4-mini"), "xhigh");
+assert.equal(clampEffort("max", "gpt-5.6-sol"), "max");
+assert.equal(parseCodexSseEvent('{"type":"response.output_text.delta","delta":"你好"}'), "你好");
+await assert.rejects(() => importCodexCliAuth("{bad"), /invalid JSON/i);
+assert.equal(parseRemoteRulePayload({ rules: [{ matches: ["*://good.dev/*"] }, { matches: [] }] }).length, 1);
+console.log("   OK");
+
+// 15. Test Readability scoring, <br> splitting, pre-like lines, repetitive widget guard, Term Highlight & Search Enhancement
+console.log("15. Testing Readability, <br> split, pre-like, Term Highlights & Search Enhancement...");
+const {
+  mainContentScore,
+  splitPreLikeText,
+  joinPreLikeTranslation,
+  shouldSkipRepetitiveWidget,
+  expandBrSegmentsIfNeeded,
+  collectTranslatableElementsAsync,
+} = await import("../content/dom-walker.js");
+const { applyTermHighlightsToElement } = await import("../content/translator.js");
+const { isSingleLookupWord } = await import("../content/selection-translator.js");
+const { getSearchPage, englishSearchUrl, isTargetLanguageQuery } = await import("../content/search-enhancement.js");
+
+const articleNode = mkEl("article", [
+  mkEl("p", [mkText("This article explains software engineering principles across distributed consensus systems in detail.")]),
+  mkEl("p", [mkText("Second rich prose paragraph with substantial length and minimal external anchor clutter for testing.")]),
+]);
+assert.ok(mainContentScore(articleNode) > 30);
+
+const preLines = splitPreLikeText("  # Hello\n\n    world\n");
+assert.equal(joinPreLikeTranslation(preLines, ["# 你好", "世界"]), "  # 你好\n\n    世界\n");
+
+const repParent = mkEl("ul", Array.from({ length: 26 }, (_, i) => mkEl("li", [mkText(`Tag${i}`)])));
+assert.equal(shouldSkipRepetitiveWidget(repParent.children[0]), true);
+
+const brNode = mkEl("p", [
+  mkText("First visual line sentence exceeding limit"),
+  mkEl("br"),
+  mkText("Second visual line sentence also exceeding limit"),
+]);
+assert.equal(expandBrSegmentsIfNeeded(brNode, 20), true);
+assert.equal(brNode.children.filter((c) => c.classList?.contains("bf-br-segment")).length, 2);
+
+const asyncCollected = await collectTranslatableElementsAsync(articleNode, null, "zh-CN");
+assert.equal(asyncCollected.length, 2);
+
+// Lossless AI Refined Term Highlighting + undo() round-trip
+const hlText = mkText("Transformer uses Self-Attention mechanism.");
+const hlP = mkEl("p", [hlText]);
+const hlRes = applyTermHighlightsToElement(hlP, { "Self-Attention": "Self-Attention", Transformer: "Transformer" });
+assert.ok(hlRes.count >= 1);
+assert.ok(hlP.children.some((c) => c.classList?.contains("bf-term-highlight")));
+hlRes.undo();
+assert.equal(hlP.childNodes[0], hlText);
+assert.equal(hlP.children.length, 0);
+
+assert.equal(isSingleLookupWord("ephemeral"), true);
+assert.equal(isSingleLookupWord("two words"), false);
+
+const gPage = getSearchPage(new URL("https://www.google.com/search?q=%E5%88%86%E5%B8%83%E5%BC%8F%E4%B8%80%E8%87%B4%E6%80%A7"));
+assert.equal(gPage?.engine, "google");
+assert.equal(isTargetLanguageQuery("分布式一致性", "zh-CN"), true);
+assert.equal(
+  englishSearchUrl(gPage, new URL("https://www.google.com/search?q=x&start=10"), "distributed consensus"),
+  "https://www.google.com/search?q=distributed+consensus&hl=en"
+);
+
+// Auto-translate whitelist must override <html lang="zh-CN"> UI localization (e.g. X / YouTube / Reddit)
+const { shouldAutoTranslatePage } = await import("../content/main.js");
+const autoCfg = mergeConfig({
+  targetLanguage: "zh-CN",
+  autoTranslateDomains: ["x.com", "youtube.com/", "https://www.reddit.com"],
+  userBlockUrls: ["bank.x.com"],
+});
+const zhDocMock = { documentElement: { lang: "zh-CN" }, body: { textContent: "主页 探索 通知" }, querySelector: () => null };
+assert.equal(shouldAutoTranslatePage("https://x.com/home", autoCfg, zhDocMock), true);
+assert.equal(shouldAutoTranslatePage("https://m.youtube.com/watch?v=abc", autoCfg, zhDocMock), true);
+assert.equal(shouldAutoTranslatePage("https://www.reddit.com/r/MachineLearning/", autoCfg, zhDocMock), true);
+assert.equal(shouldAutoTranslatePage("https://bank.x.com/login", autoCfg, zhDocMock), false);
+assert.equal(shouldAutoTranslatePage("https://github.com/org/repo", autoCfg, zhDocMock), false);
+assert.ok(findSiteRule("https://www.youtube.com/watch?v=1")?.selectors?.length > 0);
+assert.ok(findSiteRule("https://x.com/home")?.selectors?.includes("[data-testid='tweetText']"));
+assert.ok(findSiteRule("https://sh.reddit.com/r/LocalLLaMA/")?.selectors?.includes("[slot='text-body']"));
+
+// Overlapping selectors & ancestor WALKED_ATTR boundary guard (YouTube double-spinner prevention)
+const ytRule = resolveMergedSiteRule("https://www.youtube.com/watch?v=abc");
+assert.equal(ytRule.observeUrlChange, true);
+assert.ok(ytRule.selectors.includes("h1.ytd-watch-metadata"));
+assert.ok(ytRule.excludeSelectors.includes(".ytp-caption-segment"));
+assert.ok(ytRule.injectedCss.some((css) => css.includes("h1.ytd-watch-metadata")));
+assert.ok(ytRule.injectedCss.some((css) => css.includes(".bf-translate-wrapper")));
+
+const redditRule = findSiteRule("https://www.reddit.com/r/programming/comments/1/test/");
+assert.equal(redditRule.observeUrlChange, true);
+assert.ok(redditRule.excludeSelectors.includes("faceplate-screen-reader-content"));
+
+const childSpan = mkEl("span", [mkText("Late hydrated comment body inside nested selector.")], { class: "yt-core-attributed-string" });
+const commentParent = mkEl("div", [childSpan], { class: "content-text" });
+const commentRoot = mkEl("div", [commentParent]);
+const overlapRule = { selectors: [".yt-core-attributed-string", ".content-text"] };
+const pickedOverlap = await collectTranslatableElementsAsync(commentRoot, overlapRule, "zh-CN");
+assert.equal(pickedOverlap.length, 1);
+
+commentParent.setAttribute("data-bf-walked", "1");
+const nestedWalkedPicked = await collectTranslatableElementsAsync(childSpan, overlapRule, "zh-CN");
+assert.equal(nestedWalkedPicked.length, 0);
+console.log("   OK");
+
+console.log("\nALL TESTS PASSED!");

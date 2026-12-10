@@ -1,0 +1,851 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Open Translate 设置</title>
+  <style>
+    :root {
+      --bg: #f8fafc; --surface: #ffffff; --sidebar: #fbfcfd; --border: #e5e7eb;
+      --text: #0f172a; --muted: #64748b; --primary: #4f46e5; --primary-soft: #eef2ff;
+      --danger: #dc2626; --ok: #059669; --input-bg: #ffffff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f172a; --surface: #1e293b; --sidebar: #141c2f; --border: #334155;
+        --text: #f8fafc; --muted: #94a3b8; --primary-soft: rgba(99, 102, 241, 0.22); --input-bg: #0f172a;
+      }
+      .search-wrap input, input[type="text"], input[type="password"], input[type="number"], select, textarea {
+        background: var(--input-bg) !important; color: var(--text) !important; border-color: var(--border) !important;
+      }
+      .btn { background: var(--surface) !important; color: var(--text) !important; border-color: var(--border) !important; }
+      .nav-item { color: #cbd5e1 !important; }
+      .nav-item:hover { background: rgba(255, 255, 255, 0.06) !important; }
+      .list-item { background: #162033 !important; border-color: var(--border) !important; }
+      .badge { background: #334155 !important; color: #cbd5e1 !important; }
+      pre { background: #0f172a !important; color: #e2e8f0; }
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Microsoft YaHei", sans-serif; }
+    body { background: var(--bg); color: var(--text); display: flex; height: 100vh; overflow: hidden; font-size: 13.5px; }
+
+    aside {
+      width: 248px; background: var(--sidebar); border-right: 1px solid var(--border);
+      display: flex; flex-direction: column; padding: 16px 12px; overflow-y: auto; flex-shrink: 0;
+    }
+    .brand { display: flex; align-items: center; justify-content: space-between; padding: 4px 8px 14px; }
+    .brand-left { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 15px; }
+    .brand-left img { width: 24px; height: 24px; border-radius: 6px; }
+    .ver { font-size: 11.5px; color: var(--muted); }
+    .search-wrap { position: relative; margin-bottom: 14px; }
+    .search-wrap input {
+      width: 100%; padding: 8px 46px 8px 11px; border: 1px solid var(--border);
+      border-radius: 9px; background: #fff; font-size: 12.5px; outline: none;
+    }
+    .search-wrap input:focus { border-color: var(--primary); }
+    .kbd-hint {
+      position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
+      font-size: 11px; color: var(--muted); background: #f1f5f9; padding: 1px 5px;
+      border-radius: 4px; border: 1px solid #e2e8f0;
+    }
+    .nav-group { margin-bottom: 14px; }
+    .nav-group-title { font-size: 11.5px; color: #94a3b8; padding: 4px 10px; font-weight: 600; }
+    .nav-item {
+      width: 100%; text-align: left; border: none; background: transparent; padding: 8px 10px;
+      border-radius: 8px; color: #334155; font-size: 13.5px; cursor: pointer;
+      display: flex; align-items: center; gap: 10px; margin-top: 2px; transition: background 0.12s ease, color 0.12s ease;
+    }
+    .nav-icon { width: 18px; height: 18px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; color: #64748b; }
+    .nav-icon svg { width: 17px; height: 17px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .nav-label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .nav-item:hover { background: #f1f5f9; }
+    .nav-item.active { background: var(--primary-soft); color: var(--primary); font-weight: 600; }
+    .nav-item.active .nav-icon { color: var(--primary); }
+    .nav-switch { position: relative; display: inline-flex; align-items: center; width: 30px; height: 17px; flex-shrink: 0; cursor: pointer; }
+    .nav-switch input { opacity: 0; width: 0; height: 0; position: absolute; }
+    .nav-slider { position: absolute; inset: 0; background: #cbd5e1; border-radius: 999px; transition: background 0.16s ease; }
+    .nav-slider::before {
+      content: ""; position: absolute; width: 13px; height: 13px; left: 2px; top: 2px;
+      background: #fff; border-radius: 50%; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.2); transition: transform 0.16s ease;
+    }
+    .nav-switch input:checked + .nav-slider { background: var(--primary); }
+    .nav-switch input:checked + .nav-slider::before { transform: translateX(13px); }
+
+    main { flex: 1; overflow-y: auto; padding: 28px 36px 64px; }
+    .container { max-width: 860px; margin: 0 auto; }
+    .topbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; }
+    .topbar h1 { font-size: 20px; font-weight: 700; }
+    .save-status { font-size: 12.5px; color: var(--ok); font-weight: 600; }
+    .section { display: none; }
+    .section.active { display: block; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; margin-bottom: 16px; }
+    .card h2 { font-size: 15px; font-weight: 700; margin-bottom: 4px; }
+    .desc { font-size: 12.5px; color: var(--muted); margin-bottom: 14px; line-height: 1.5; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 18px; }
+    .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 11px; }
+    .field label { font-size: 12.5px; font-weight: 600; color: var(--muted); }
+    input[type="text"], input[type="password"], input[type="number"], select, textarea {
+      width: 100%; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px; background: #fff; color: var(--text);
+    }
+    textarea { min-height: 82px; resize: vertical; line-height: 1.5; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+    .row:last-child { border-bottom: none; }
+    .row-info { flex: 1; min-width: 0; }
+    .row-title { font-weight: 600; font-size: 13.5px; line-height: 1.45; }
+    .row-sub { font-size: 12px; color: var(--muted); margin-top: 2px; line-height: 1.45; }
+    .btn { padding: 7px 14px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff; color: var(--text); font-size: 13px; font-weight: 600; cursor: pointer; }
+    .btn:hover { border-color: var(--primary); color: var(--primary); }
+    .btn-primary { background: var(--primary) !important; border-color: var(--primary) !important; color: #fff !important; }
+    .btn-primary:hover { opacity: 0.92; }
+    .btn-danger { color: var(--danger) !important; border-color: #fecaca !important; }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+    .badge { display: inline-block; font-size: 11px; padding: 2px 7px; border-radius: 999px; background: #f1f5f9; color: #475569; font-weight: 600; }
+    .badge-ok { background: #dcfce7; color: #166534; }
+    .badge-err { background: #fee2e2; color: #991b1b; }
+    .list-item { border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; background: #fcfdff; }
+    .list-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 6px; }
+    .preview-box {
+      padding: 12px 14px; border-radius: 10px; border: 1px dashed var(--border); margin: 10px 0 14px; font-size: 13.5px; line-height: 1.65;
+    }
+    input[type="text"].recorder {
+      width: 190px; min-width: 160px; flex-shrink: 0; text-align: center; font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-weight: 600; cursor: pointer; background: #f8fafc; transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    input[type="text"].recorder:hover { border-color: #94a3b8; }
+    input[type="text"].recorder.recording { border-color: var(--primary); background: var(--primary-soft); color: var(--primary); outline: none; }
+    .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+    .oauth-box { border: 1px solid #c7d2fe; background: rgba(79, 70, 229, 0.05); border-radius: 10px; padding: 14px; margin-top: 12px; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <aside>
+    <div class="brand">
+      <div class="brand-left">
+        <img src="../icons/32.png" alt="logo" />
+        <span>Open Translate</span>
+      </div>
+      <span class="ver">2.0.0</span>
+    </div>
+
+    <div class="search-wrap">
+      <input type="text" id="navSearch" placeholder="搜索设置项..." />
+      <span class="kbd-hint">Ctrl K</span>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">基础功能</div>
+      <button class="nav-item active" data-sec="basic">
+        <span class="nav-icon"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></span>
+        <span class="nav-label">基本与排版样式</span>
+      </button>
+      <div class="nav-item" role="button" tabindex="0" data-sec="floatBall">
+        <span class="nav-icon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 12h8M12 8v8"/></svg></span>
+        <span class="nav-label">悬浮球</span>
+        <label class="nav-switch" title="开启 / 关闭网页悬浮球">
+          <input type="checkbox" id="showFloatingBall" />
+          <span class="nav-slider"></span>
+        </label>
+      </div>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">翻译入口</div>
+      <div class="nav-item" role="button" tabindex="0" data-sec="hover">
+        <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M5 4l6.5 16 2.5-6 6-2.5L5 4z"/></svg></span>
+        <span class="nav-label">鼠标悬停</span>
+        <label class="nav-switch" title="开启 / 关闭鼠标悬停翻译">
+          <input type="checkbox" id="enableHoverTranslate" />
+          <span class="nav-slider"></span>
+        </label>
+      </div>
+      <div class="nav-item" role="button" tabindex="0" data-sec="selection">
+        <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M8 4h8M12 4v16M8 20h8"/></svg></span>
+        <span class="nav-label">划词与词典</span>
+        <label class="nav-switch" title="开启 / 关闭划词翻译">
+          <input type="checkbox" id="enableSelectionTranslate" />
+          <span class="nav-slider"></span>
+        </label>
+      </div>
+      <div class="nav-item" role="button" tabindex="0" data-sec="area">
+        <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/></svg></span>
+        <span class="nav-label">圈选截图 OCR</span>
+        <label class="nav-switch" title="开启 / 关闭圈选翻译">
+          <input type="checkbox" id="enableScreenshotArea" />
+          <span class="nav-slider"></span>
+        </label>
+      </div>
+      <div class="nav-item" role="button" tabindex="0" data-sec="input">
+        <span class="nav-icon"><svg viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="2"/><path d="M6.5 9.5h.01M10.5 9.5h.01M14.5 9.5h.01M17.5 9.5h.01M7 14h10"/></svg></span>
+        <span class="nav-label">输入框翻译</span>
+        <label class="nav-switch" title="开启 / 关闭输入框翻译">
+          <input type="checkbox" id="enableTripleSpaceInput" />
+          <span class="nav-slider"></span>
+        </label>
+      </div>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">服务及能力</div>
+      <button class="nav-item" data-sec="services">
+        <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M4 6h10M9 4v2m3 0c-.8 3.6-3.2 6.8-7 8.5M6.5 9.5c1.5 2.1 3.7 4 6.5 5"/><path d="M13 20l3.5-9 3.5 9M14.3 17h4.4"/></svg></span>
+        <span class="nav-label">翻译服务 (38+)</span>
+      </button>
+      <button class="nav-item" data-sec="experts">
+        <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M12 3l2.2 6.2L20.5 12l-6.3 2.2L12 20.5l-2.2-6.3L3.5 12l6.3-2.8L12 3z"/></svg></span>
+        <span class="nav-label">AI 专家</span>
+      </button>
+      <button class="nav-item" data-sec="glossary">
+        <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v18H6.5A2.5 2.5 0 0 1 4 18.5v-13z"/><path d="M8 7h8M8 11h8M8 15h5"/></svg></span>
+        <span class="nav-label">AI 术语库</span>
+      </button>
+      <button class="nav-item" data-sec="aiRefined">
+        <span class="nav-icon"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7.5 15l2.5-6 2.5 6M8.3 13.2h3.4M16.5 9.5v5M14 12h5"/></svg></span>
+        <span class="nav-label">AI 精翻</span>
+      </button>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">规则与操作</div>
+      <button class="nav-item" data-sec="rules">
+        <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="17.5" cy="18" r="2"/></svg></span>
+        <span class="nav-label">站点规则 (260+)</span>
+      </button>
+      <button class="nav-item" data-sec="shortcuts">
+        <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/></svg></span>
+        <span class="nav-label">快捷键</span>
+      </button>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">更多</div>
+      <button class="nav-item" data-sec="importExport">
+        <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M7 16V4m0 0L3.5 7.5M7 4l3.5 3.5M17 8v12m0 0l3.5-3.5M17 20l-3.5-3.5"/></svg></span>
+        <span class="nav-label">导入/导出</span>
+      </button>
+      <button class="nav-item" data-sec="about">
+        <span class="nav-icon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg></span>
+        <span class="nav-label">关于</span>
+      </button>
+      <button class="nav-item" data-sec="developer">
+        <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M8.5 8L4 12l4.5 4M15.5 8L20 12l-4.5 4M13.5 6l-3 12"/></svg></span>
+        <span class="nav-label">隐私与开发者</span>
+      </button>
+    </div>
+  </aside>
+
+  <main>
+    <div class="container">
+      <div class="topbar">
+        <h1 id="pageHeading">基本与排版样式</h1>
+        <span id="saveMsg" class="save-status"></span>
+      </div>
+
+      <!-- 1. 基本与排版样式 -->
+      <section class="section active" id="sec-basic" data-keywords="基本设置 语言 样式 主题 字体 字号 颜色 遮罩 双语 仅译文 正文 间距 编辑 全页">
+        <div class="card">
+          <h2>语言与显示方式</h2>
+          <p class="desc">配置界面语言、目标语种、24 套双语主题与译文自定义排版属性。</p>
+          <div class="grid-2">
+            <div class="field">
+              <label>扩展界面语言 (UI Language)</label>
+              <select id="uiLanguageSel">
+                <option value="auto">跟随浏览器自动选择</option>
+                <option value="zh-CN">简体中文</option>
+                <option value="zh-TW">繁體中文</option>
+                <option value="en">English</option>
+                <option value="ja">日本語</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>默认目标语言</label>
+              <select id="targetLangSel"></select>
+            </div>
+            <div class="field">
+              <label>译文主题样式（24 套沉浸式主题）</label>
+              <select id="themeSel"></select>
+            </div>
+            <div class="field">
+              <label>默认显示模式</label>
+              <select id="modeSel">
+                <option value="dual">双语对照</option>
+                <option value="translation">仅译文（原位无损替换）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>默认翻译范围</label>
+              <select id="areaSel">
+                <option value="all">全网页（含导航栏、卡片、表格）</option>
+                <option value="main">仅智能正文区（Readability + 规则识别）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>双语译文位置</label>
+              <select id="posSel">
+                <option value="after">译文在原文下方（默认）</option>
+                <option value="before">译文在原文上方</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label>译文字体 (如 inherit / "PingFang SC" / Georgia)</label>
+              <input type="text" id="translationFont" placeholder="inherit" />
+            </div>
+            <div class="field">
+              <label>译文字号 (如 inherit / 0.94em / 15px)</label>
+              <input type="text" id="translationFontSize" placeholder="inherit" />
+            </div>
+            <div class="field">
+              <label>自定义译文颜色 (留空跟随主题)</label>
+              <input type="text" id="translationColor" placeholder="#2563eb 或留空" />
+            </div>
+            <div class="field">
+              <label>译文行高 (如 inherit / 1.65)</label>
+              <input type="text" id="translationLineHeight" placeholder="inherit" />
+            </div>
+            <div class="field">
+              <label>双语段落间距 (px)</label>
+              <input type="number" id="spacingInput" min="0" max="24" />
+            </div>
+            <div class="field">
+              <label>超长 &lt;br&gt; 换行分段阈值 (字符数, 0=关闭)</label>
+              <input type="number" id="lineBreakMaxTextCount" min="0" max="2000" />
+            </div>
+          </div>
+
+          <div id="themePreviewBox" class="preview-box">
+            <div>Original: Design systems align engineering and design into a shared language.</div>
+            <div id="themePreviewTarget" style="margin-top:6px;">译文样式实时预览：设计系统将工程与设计统一到同一套语言规范中。</div>
+          </div>
+
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">默认开启译文模糊遮罩（外语学习防偷看模式）</div>
+              <div class="row-sub">在任意主题之上叠加模糊效果，鼠标悬停或双击编辑时自动清晰显示（Alt+M）</div>
+            </div>
+            <input type="checkbox" id="translationMask" />
+          </div>
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">允许双击译文直接在线编辑并持久化记忆</div>
+              <div class="row-sub">双击双语译文可手动润色，修改将按页面 URL 记住，下次自动应用</div>
+            </div>
+            <input type="checkbox" id="enableEditTranslation" />
+          </div>
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">打开翻译时立即全页并发翻译到底</div>
+              <div class="row-sub">跳过滚动懒加载，立即按下方并发数从上到下翻译完整页面</div>
+            </div>
+            <input type="checkbox" id="translateToPageEndImmediately" />
+          </div>
+          <div class="field" style="margin-top:8px;max-width:240px;">
+            <label>全页立即翻译并发数 (1-8)</label>
+            <input type="number" id="immediateConcurrency" min="1" max="8" />
+          </div>
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">开启 &lt;pre&gt; / 歌词与特定规则代码块逐行无损翻译</div>
+              <div class="row-sub">对声明了 isTransformPreTagNewLine 的站点保持每行缩进与换行格式</div>
+            </div>
+            <input type="checkbox" id="enablePreLineTranslation" />
+          </div>
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">保留行内 HTML 标签（超链接、加粗、代码等）</div>
+              <div class="row-sub">使用嵌套 span id="N" 标签透传，完美兼容 Google/Bing HTML、DeepL 与所有大模型</div>
+            </div>
+            <input type="checkbox" id="enableRichInlineTags" />
+          </div>
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">开启搜索结果页双语扩展增强 (Google / Bing / DuckDuckGo)</div>
+              <div class="row-sub">用中文等非英语查询检索时，自动在结果顶部给出英文检索扩展链接</div>
+            </div>
+            <input type="checkbox" id="enableSearchEnhancement" />
+          </div>
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">启用 IndexedDB 分库段落缓存（含专家/术语版本隔离）</div>
+            </div>
+            <input type="checkbox" id="enableCache" />
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. 悬浮球 -->
+      <section class="section" id="sec-floatBall" data-keywords="悬浮球 左侧 右侧 透明度 隐藏 拖拽">
+        <div class="card">
+          <h2>悬浮球设置</h2>
+          <p class="desc">边缘停靠半隐式快捷胶囊，支持上下拖动与位置记忆。鼠标悬停可展开双语/正文/遮罩/全速/圈选/侧栏动作。</p>
+          <div class="grid-2">
+            <div class="field">
+              <label>停靠边缘位置</label>
+              <select id="floatBallPosition">
+                <option value="right">屏幕右侧（默认）</option>
+                <option value="left">屏幕左侧</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>闲置透明度 (<span id="floatTransVal">30</span>%)</label>
+              <input type="range" id="floatBallTransparency" min="0" max="75" />
+            </div>
+          </div>
+          <div class="field">
+            <label>隐藏悬浮球的网站（每行一个域名）</label>
+            <textarea id="floatBallBlockUrls" placeholder="example.com"></textarea>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. 鼠标悬停 -->
+      <section class="section" id="sec-hover" data-keywords="鼠标悬停 修饰键 直接悬停 单段">
+        <div class="card">
+          <h2>鼠标悬停翻译</h2>
+          <p class="desc">鼠标悬停段落点按修饰键即可单段双语对照；或按 Alt+H 开启无按键直接悬停翻译。</p>
+          <div class="grid-2">
+            <div class="field"><label>悬停翻译专用服务</label><select id="sceneHoverSel"></select></div>
+            <div class="field">
+              <label>悬停触发修饰键</label>
+              <select id="hoverKey">
+                <option value="Alt">Alt</option>
+                <option value="Control">Control</option>
+                <option value="Shift">Shift</option>
+              </select>
+            </div>
+          </div>
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">默认开启无按键直接悬停翻译</div>
+              <div class="row-sub">网页内随时按 Alt+H 快速切换</div>
+            </div>
+            <input type="checkbox" id="hoverDirectMode" />
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. 划词与词典 -->
+      <section class="section" id="sec-selection" data-keywords="划词翻译 单词 词典 音标 朗读 TTS 悬停图标">
+        <div class="card">
+          <h2>划词翻译、单词词典与语音朗读</h2>
+          <div class="grid-2">
+            <div class="field">
+              <label>划词触发方式</label>
+              <select id="selectionTriggerSel">
+                <option value="icon-click">选中后显示图标，点击弹出卡片（推荐）</option>
+                <option value="icon-hover">选中后显示图标，悬停即展开卡片</option>
+                <option value="direct">选中后直接弹出译文卡片</option>
+              </select>
+            </div>
+            <div class="field"><label>划词翻译专用服务</label><select id="sceneSelectionSel"></select></div>
+          </div>
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">英文单词自动显示音标、词性与词典释义</div>
+            </div>
+            <input type="checkbox" id="selectionDictionary" />
+          </div>
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">打开划词弹窗时自动语音朗读原文 (TTS)</div>
+            </div>
+            <input type="checkbox" id="selectionAutoRead" />
+          </div>
+          <div class="grid-2" style="margin-top:10px;">
+            <div class="field">
+              <label>仅在以下站点启用划词（留空表示全局启用）</label>
+              <textarea id="selectionSitePatterns" placeholder="*.wikipedia.org"></textarea>
+            </div>
+            <div class="field">
+              <label>禁用划词翻译的网站（每行一个域名）</label>
+              <textarea id="selectionBlockUrls" placeholder="docs.google.com"></textarea>
+            </div>
+          </div>
+          <div class="field">
+            <label>TTS 语音偏好映射 JSON (语言 → 浏览器 Voice 名称)</label>
+            <textarea id="selectionVoicesJson" class="mono" placeholder='{"en":"Google US English"}'></textarea>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. 圈选截图 OCR -->
+      <section class="section" id="sec-area" data-keywords="圈选翻译 截图 OCR 视觉大模型">
+        <div class="card">
+          <h2>圈选翻译（截图区域 OCR 翻译）</h2>
+          <p class="desc">按住触发键并用鼠标拖选任意区域（或按 Alt+X），自动 HiDPI 裁剪并调用视觉大模型识别翻译图片或不可选中文字。</p>
+          <div class="grid-2">
+            <div class="field"><label>图像识别与翻译服务</label><select id="sceneAreaSel"></select></div>
+            <div class="field"><label>按住拖拽触发按键（单个字母 a-z）</label><input type="text" id="screenshotHoldKey" maxlength="1" placeholder="z" /></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 7. 输入框翻译 -->
+      <section class="section" id="sec-input" data-keywords="输入框翻译 // 斜杠 三连空格 目标栏 长文本 确认">
+        <div class="card">
+          <h2>输入框翻译</h2>
+          <p class="desc">支持在输入框顶部显示目标语言悬浮栏、<code>// 内容</code> + Enter、<code>/ja 内容</code>、连按空格以及 Alt+U。</p>
+          <div class="grid-2">
+            <div class="field"><label>输入框专用服务</label><select id="sceneInputSel"></select></div>
+            <div class="field"><label>默认目标语言</label><select id="inputTargetLangSel"></select></div>
+            <div class="field">
+              <label>触发模式</label>
+              <select id="inputTriggerModeSel">
+                <option value="both">同时启用前导符 (//) 与连按空格</option>
+                <option value="prefix">仅前导符 (// + Enter)</option>
+                <option value="trailing">仅末尾连按空格</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>输出方式</label>
+              <select id="inputModeSel">
+                <option value="translation">直接替换为译文</option>
+                <option value="dual">保留原文 + 译文</option>
+              </select>
+            </div>
+            <div class="field"><label>前导触发符号</label><input type="text" id="inputStartingKey" placeholder="//" /></div>
+            <div class="field"><label>连按空格次数 (2-5)</label><input type="number" id="inputTrailingTimes" min="2" max="5" /></div>
+            <div class="field"><label>长文本二次确认阈值 (字符数)</label><input type="number" id="inputConfirmLength" min="20" max="5000" /></div>
+          </div>
+          <div class="row">
+            <div class="row-info"><div class="row-title">在聚焦输入框右上角显示目标语种快捷切换栏</div></div>
+            <input type="checkbox" id="inputShowTargetBar" />
+          </div>
+          <div class="row">
+            <div class="row-info"><div class="row-title">自动中英互译（输入英文时自动翻为中文）</div></div>
+            <input type="checkbox" id="enableEnToZhInput" />
+          </div>
+          <div class="field" style="margin-top:10px;">
+            <label>禁用输入框翻译的网站（每行一个域名）</label>
+            <textarea id="inputBlockUrls" placeholder="www.notion.so"></textarea>
+          </div>
+        </div>
+      </section>
+
+      <!-- 8. 翻译服务 -->
+      <section class="section" id="sec-services" data-keywords="翻译服务 Google Bing ChatGPT OAuth Codex DeepSeek Claude Gemini OpenAI Azure 火山 腾讯 百度 有道 彩云 阿里 DeepLX HTTP">
+        <div class="card">
+          <h2>多场景翻译服务分配（共 38+ 引擎）</h2>
+          <div class="grid-2">
+            <div class="field"><label>全局默认翻译服务</label><select id="activeProviderSel"></select></div>
+            <div class="field"><label>网页翻译场景</label><select id="sceneWebpageSel"></select></div>
+          </div>
+          <div class="actions">
+            <button id="testAllServicesBtn" class="btn" type="button">⚡ 一键批量测速（免费与已配置服务）</button>
+            <span id="batchTestResult" style="font-size:12.5px;color:var(--muted);"></span>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>服务参数配置与单点测试</h2>
+          <div class="grid-2">
+            <div class="field"><label>选择要配置的服务</label><select id="providerEditSel"></select></div>
+            <div class="field"><label>故障备用切换引擎 (Fallback Service)</label><select id="pFallbackSel"></select></div>
+            <div class="field"><label>全局并发上限 (Permit Limit)</label><input type="number" id="pLimit" min="1" max="50" /></div>
+            <div class="field"><label>单次批量段落数 (Batch Size)</label><input type="number" id="pBatchSize" min="1" max="50" /></div>
+          </div>
+
+          <div id="providerDynamicWrap" class="grid-2">
+            <div class="field dyn-field" data-for="openai-compatible,claude,gemini,deepl,deeplx,azure-translator,volcengine,tencent,baidu,youdao,caiyun,aliyun,papago,transmart,niutrans,openl,custom-http">
+              <label>API / Endpoint URL</label><input type="text" id="pApiUrl" />
+            </div>
+            <div class="field dyn-field" data-for="azure-openai">
+              <label>Azure OpenAI Endpoint</label><input type="text" id="pEndpoint" placeholder="https://xxx.openai.azure.com" />
+            </div>
+            <div class="field dyn-field" data-for="azure-openai">
+              <label>Azure Deployment 名称</label><input type="text" id="pDeployment" placeholder="gpt-4o-mini" />
+            </div>
+            <div class="field dyn-field" data-for="azure-openai">
+              <label>Azure API Version</label><input type="text" id="pApiVersion" placeholder="2024-10-21" />
+            </div>
+            <div class="field dyn-field" data-for="openai-compatible,azure-openai,claude,gemini,deepl,deeplx,azure-translator,niutrans,openl">
+              <label>API Key（本机存储）</label><input type="password" id="pApiKey" placeholder="sk-..." />
+            </div>
+            <div class="field dyn-field" data-for="volcengine,aliyun">
+              <label>AccessKey ID</label><input type="text" id="pAccessKeyId" />
+            </div>
+            <div class="field dyn-field" data-for="aliyun">
+              <label>AccessKey Secret</label><input type="password" id="pAccessKeySecret" />
+            </div>
+            <div class="field dyn-field" data-for="tencent">
+              <label>SecretId</label><input type="text" id="pSecretId" />
+            </div>
+            <div class="field dyn-field" data-for="baidu">
+              <label>App ID</label><input type="text" id="pAppId" />
+            </div>
+            <div class="field dyn-field" data-for="youdao">
+              <label>App Key</label><input type="text" id="pAppKey" />
+            </div>
+            <div class="field dyn-field" data-for="volcengine,tencent,baidu,youdao">
+              <label>SecretKey</label><input type="password" id="pSecretKey" />
+            </div>
+            <div class="field dyn-field" data-for="papago">
+              <label>Client ID</label><input type="text" id="pClientId" />
+            </div>
+            <div class="field dyn-field" data-for="papago">
+              <label>Client Secret</label><input type="password" id="pClientSecret" />
+            </div>
+            <div class="field dyn-field" data-for="caiyun,transmart">
+              <label>Access Token</label><input type="password" id="pToken" />
+            </div>
+            <div class="field dyn-field" data-for="azure-translator,volcengine,tencent,aliyun">
+              <label>Region 区域</label><input type="text" id="pRegion" placeholder="global / ap-beijing / cn-north-1" />
+            </div>
+            <div class="field dyn-field" data-for="openai-compatible,claude,gemini,chatgpt-oauth">
+              <label>模型名称 (Model)</label><input type="text" id="pModel" />
+            </div>
+            <div class="field dyn-field" data-for="chatgpt-oauth">
+              <label>推理强度 (Reasoning Effort)</label>
+              <select id="pReasoningEffort">
+                <option value="none">none (最快)</option>
+                <option value="low">low (默认均衡)</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="xhigh">xhigh</option>
+              </select>
+            </div>
+            <div class="field dyn-field" data-for="openai-compatible,azure-openai,claude,gemini">
+              <label>Temperature / Max Tokens / Timeout (ms)</label>
+              <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;">
+                <input type="number" step="0.1" id="pTemperature" placeholder="0" />
+                <input type="number" id="pMaxTokens" placeholder="2048" />
+                <input type="number" id="pTimeoutMs" placeholder="30000" />
+              </div>
+            </div>
+            <div class="field dyn-field" data-for="custom-http">
+              <label>HTTP Method</label>
+              <select id="pHttpMethod"><option value="POST">POST</option><option value="GET">GET</option></select>
+            </div>
+            <div class="field dyn-field" data-for="custom-http">
+              <label>Response JSONPath</label><input type="text" id="pResponsePath" placeholder="$.translation" />
+            </div>
+          </div>
+
+          <div class="field dyn-field" data-for="custom-http">
+            <label>Custom Headers JSON</label><textarea id="pHeadersJson" class="mono" placeholder='{"X-Auth":"..."}'></textarea>
+          </div>
+          <div class="field dyn-field" data-for="custom-http">
+            <label>Custom Request Body Template（支持 {{text}}, {{from}}, {{to}}）</label>
+            <textarea id="pBodyTemplate" class="mono"></textarea>
+          </div>
+          <div class="field dyn-field" data-for="openai-compatible,azure-openai,claude,gemini,chatgpt-oauth">
+            <label>自定义 System Prompt（支持 {{to}}）</label>
+            <textarea id="pSystemPrompt"></textarea>
+          </div>
+          <div class="field dyn-field" data-for="openai-compatible,azure-openai,claude,gemini,chatgpt-oauth">
+            <label>LLM 拒答重试匹配正则（每行一条，命中即自动触发 Fallback）</label>
+            <textarea id="pIgnoreResRegexs" class="mono" placeholder="I cannot translate|As an AI language model"></textarea>
+          </div>
+
+          <!-- ChatGPT OAuth Device-Code & Codex CLI Import Panel -->
+          <div id="chatgptOauthBox" class="oauth-box hidden">
+            <h2 style="margin-bottom:4px;">ChatGPT OAuth 免 Key 账号授权</h2>
+            <p class="desc" style="margin-bottom:8px;">通过 OpenAI Codex 设备码登录您的 ChatGPT Plus / Pro / Team 账号，或粘贴本地 <code>~/.codex/auth.json</code> 一键导入。</p>
+            <div id="oauthStateText" style="font-size:13px;font-weight:600;margin-bottom:8px;">状态检查中…</div>
+            <div id="oauthCodeRow" class="hidden" style="margin-bottom:8px;">
+              <span>设备授权码：</span>
+              <strong id="oauthUserCode" class="mono" style="font-size:15px;color:var(--primary);"></strong>
+              <button id="oauthCopyCodeBtn" class="btn" type="button" style="padding:3px 9px;">复制代码</button>
+              <a id="oauthOpenLink" href="https://auth.openai.com/codex/device" target="_blank" rel="noopener noreferrer" class="btn" style="text-decoration:none;padding:3px 9px;">打开登录页</a>
+            </div>
+            <div class="actions" style="margin-top:6px;">
+              <button id="oauthStartBtn" class="btn btn-primary" type="button">发起设备码登录</button>
+              <button id="oauthCancelBtn" class="btn hidden" type="button">取消登录</button>
+              <button id="oauthLogoutBtn" class="btn btn-danger hidden" type="button">退出账号</button>
+              <button id="refreshChatgptModelsBtn" class="btn" type="button">刷新可用模型列表</button>
+            </div>
+            <div class="field" style="margin-top:10px;">
+              <label>或从 Codex CLI 导入 (~/.codex/auth.json 全文)</label>
+              <textarea id="codexAuthJsonInput" class="mono" placeholder='{"tokens":{"access_token":"...","refresh_token":"..."}}'></textarea>
+            </div>
+            <button id="importCodexBtn" class="btn" type="button">导入并验证 auth.json</button>
+          </div>
+
+          <div class="actions">
+            <button id="testOneServiceBtn" class="btn" type="button">测试当前服务连通性</button>
+            <span id="oneTestResult" style="font-size:12.5px;"></span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 9. AI 专家 -->
+      <section class="section" id="sec-experts" data-keywords="AI 专家 角色 提示词 智能选择">
+        <div class="card">
+          <h2>AI 翻译专家（仅对 AI 大模型生效）</h2>
+          <p class="desc">选择“智能选择”后，将根据当前网站域名自动切换领域专家策略。</p>
+          <div class="field"><label>当前生效专家</label><select id="activeExpertSel"></select></div>
+          <div id="expertsList"></div>
+        </div>
+        <div class="card">
+          <h2>新建自定义 AI 专家</h2>
+          <div class="grid-2">
+            <div class="field"><label>专家名称</label><input type="text" id="newExpertName" placeholder="医学文献专家" /></div>
+            <div class="field"><label>匹配域名（逗号分隔）</label><input type="text" id="newExpertMatches" placeholder="pubmed.ncbi.nlm.nih.gov" /></div>
+          </div>
+          <div class="field"><label>专家 System Prompt（支持 {{to}}）</label><textarea id="newExpertPrompt"></textarea></div>
+          <button id="addExpertBtn" class="btn" type="button">添加自定义专家</button>
+        </div>
+      </section>
+
+      <!-- 10. AI 术语库 -->
+      <section class="section" id="sec-glossary" data-keywords="AI 术语库 Glossary CSV">
+        <div class="card">
+          <h2>内置领域术语库（仅对 AI 大模型生效）</h2>
+          <div id="builtinGlossaryList"></div>
+        </div>
+        <div class="card">
+          <h2>我的自定义术语库</h2>
+          <div id="customGlossaryList"></div>
+          <div class="grid-2" style="margin-top:12px;">
+            <div class="field"><label>新建术语库名称</label><input type="text" id="newGlossaryName" /></div>
+            <div class="field"><label>生效域名（留空全局）</label><input type="text" id="newGlossaryMatches" /></div>
+          </div>
+          <div class="field"><label>词条内容（每行：原文,译文，支持 CSV）</label><textarea id="newGlossaryCsv"></textarea></div>
+          <div class="actions">
+            <button id="addGlossaryBtn" class="btn" type="button">保存新建术语库</button>
+            <button id="importGlossaryCsvBtn" class="btn" type="button">从 CSV 文件导入</button>
+            <input type="file" id="glossaryCsvFile" accept=".csv,.txt" style="display:none;" />
+          </div>
+        </div>
+      </section>
+
+      <!-- 11. AI 精翻 -->
+      <section class="section" id="sec-aiRefined" data-keywords="AI 精翻 上下文 智能提取术语 高亮">
+        <div class="card">
+          <h2>AI 精翻（两阶段上下文感知与真实 DOM 高亮）</h2>
+          <p class="desc">先对网页标题与首屏段落抽取文章主题、文风与核心专有名词表，等待提取完成再分发首屏翻译，并在译文中用虚线高亮术语（支持双击/悬停查看原文对照）。</p>
+          <div class="row">
+            <div class="row-info"><div class="row-title">开启 AI 精翻两阶段预分析</div></div>
+            <input type="checkbox" id="aiRefinedEnabled" />
+          </div>
+          <div class="row">
+            <div class="row-info"><div class="row-title">自动提取文章临时术语表并跨批次一致注入</div></div>
+            <input type="checkbox" id="aiRefinedTerms" />
+          </div>
+          <div class="row">
+            <div class="row-info"><div class="row-title">在译文中真实标注并高亮展示提取出的术语</div></div>
+            <input type="checkbox" id="aiRefinedHighlights" />
+          </div>
+        </div>
+      </section>
+
+      <!-- 12. 翻译规则 -->
+      <section class="section" id="sec-rules" data-keywords="翻译规则 白名单 黑名单 语言策略 远程规则 订阅 JSON 校验">
+        <div class="card">
+          <h2>域名与语言行为规则</h2>
+          <div class="grid-2">
+            <div class="field"><label>自动翻译网站白名单（每行一个模式）</label><textarea id="autoDomains" placeholder="arxiv.org&#10;*.wikipedia.org"></textarea></div>
+            <div class="field"><label>永不翻译黑名单 (Guard 拦截)</label><textarea id="blockUrls" placeholder="bank.example.com"></textarea></div>
+            <div class="field"><label>始终“双语对照”网站</label><textarea id="dualDomains"></textarea></div>
+            <div class="field"><label>始终“仅译文”网站</label><textarea id="onlyDomains"></textarea></div>
+            <div class="field"><label>总是自动翻译以下网页语种 (逗号分隔, 如 ja,ko)</label><input type="text" id="alwaysTranslateLangs" placeholder="ja,ko" /></div>
+            <div class="field"><label>从不自动翻译以下网页语种 (如 zh-CN,en)</label><input type="text" id="neverTranslateLangs" placeholder="zh-CN" /></div>
+            <div class="field"><label>繁简/固定直译语种对 (逗号分隔, 如 zh-CN->zh-TW)</label><input type="text" id="translationLanguagePairs" placeholder="zh-CN->zh-TW" /></div>
+          </div>
+          <div class="grid-2">
+            <div class="field"><label>按网址指定显示模式 JSON</label><textarea id="modeByUrlJson" class="mono" placeholder='{"*://arxiv.org/*":"dual"}'></textarea></div>
+            <div class="field"><label>按语种指定显示模式 JSON</label><textarea id="modeByLangJson" class="mono" placeholder='{"ja":"dual"}'></textarea></div>
+          </div>
+          <div class="field"><label>按网址指定译文主题 JSON</label><textarea id="themePatternsJson" class="mono" placeholder='{"*://github.com/*":"underline"}'></textarea></div>
+        </div>
+
+        <div class="card">
+          <h2>远程规则订阅 (Remote Rules Feed · 每 24 小时自动同步)</h2>
+          <div class="row">
+            <div class="row-info"><div class="row-title">启用远程 JSON 规则订阅源</div></div>
+            <input type="checkbox" id="remoteRulesEnabled" />
+          </div>
+          <div class="grid-2" style="margin-top:8px;">
+            <div class="field"><label>远程规则 JSON URL</label><input type="text" id="remoteRulesUrl" placeholder="https://example.com/rules.json" /></div>
+            <div class="field"><label>同步间隔（小时）</label><input type="number" id="remoteRulesHours" min="1" max="168" /></div>
+          </div>
+          <div class="actions">
+            <button id="refreshRemoteRulesBtn" class="btn" type="button">立即同步远程规则</button>
+            <span id="remoteRulesStatus" style="font-size:12px;color:var(--muted);"></span>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>站点 DOM 适配规则（260+ 内置站点 + 自定义 JSON 覆盖）</h2>
+          <p id="builtinRulesSummary" class="desc"></p>
+          <div class="field">
+            <label>自定义站点适配规则 JSON（支持 additional* 追加语义、selectorMatches、likePreSelectors）</label>
+            <textarea id="customSiteRules" class="mono" placeholder='[{"id":"my-site","matches":["*://example.com/*"],"additionalExcludeSelectors":[".ads"]}]'></textarea>
+          </div>
+          <div class="actions">
+            <button id="validateRulesBtn" class="btn btn-primary" type="button">校验并保存自定义规则</button>
+            <span id="rulesValidationMsg" style="font-size:12.5px;"></span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 13. 快捷键 -->
+      <section class="section" id="sec-shortcuts" data-keywords="快捷键 录制 悬停 圈选 输入框 遮罩 全页">
+        <div class="card">
+          <h2>应用内快捷键（点击输入框后直接按下组合键录制）</h2>
+          <div class="row"><div class="row-info"><div class="row-title">切换双语翻译当前网页</div></div><input type="text" class="recorder" id="scTogglePage" readonly /></div>
+          <div class="row"><div class="row-info"><div class="row-title">切换双语对照 / 仅译文模式</div></div><input type="text" class="recorder" id="scToggleMode" readonly /></div>
+          <div class="row"><div class="row-info"><div class="row-title">切换全网页 / 仅智能正文区</div></div><input type="text" class="recorder" id="scToggleArea" readonly /></div>
+          <div class="row"><div class="row-info"><div class="row-title">切换译文模糊遮罩 (Blur Mask)</div></div><input type="text" class="recorder" id="scToggleMask" readonly /></div>
+          <div class="row"><div class="row-info"><div class="row-title">立即全页并发翻译到底</div></div><input type="text" class="recorder" id="scImmediateEnd" readonly /></div>
+          <div class="row"><div class="row-info"><div class="row-title">开关鼠标无按键直接悬停翻译</div></div><input type="text" class="recorder" id="scHoverDirect" readonly /></div>
+          <div class="row"><div class="row-info"><div class="row-title">触发圈选截图翻译</div></div><input type="text" class="recorder" id="scScreenshot" readonly /></div>
+          <div class="row"><div class="row-info"><div class="row-title">翻译当前聚焦输入框</div></div><input type="text" class="recorder" id="scInputBox" readonly /></div>
+          <div class="row"><div class="row-info"><div class="row-title">触发当前搜索页双语扩展</div></div><input type="text" class="recorder" id="scSearchBilingual" readonly /></div>
+          <div class="row"><div class="row-info"><div class="row-title">打开翻译侧边栏</div></div><input type="text" class="recorder" id="scSidePanel" readonly /></div>
+          <div class="actions">
+            <button id="openChromeShortcutsBtn" class="btn" type="button">在 Chrome 浏览器中修改全局快捷键</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 14. 导入/导出 -->
+      <section class="section" id="sec-importExport" data-keywords="导入 导出 备份 加密 AES 凭据">
+        <div class="card">
+          <h2>本地配置备份与恢复</h2>
+          <p class="desc">默认导出剥离所有 API Key；勾选“包含服务凭据”并填写口令将启用 PBKDF2 600k + AES-256-GCM 客户端加密。</p>
+          <div class="row"><div class="row-info"><div class="row-title">导出时包含自定义术语库</div></div><input type="checkbox" id="exportIncludeTerms" checked /></div>
+          <div class="row"><div class="row-info"><div class="row-title">在备份中包含服务凭据 (API Key / Secret)</div></div><input type="checkbox" id="exportIncludeSecrets" /></div>
+          <div class="field" style="margin-top:10px;"><label>加密/解密口令（可选）</label><input type="password" id="cryptoPass" /></div>
+          <div class="actions">
+            <button id="exportBtn" class="btn btn-primary" type="button">导出配置文件 (.json)</button>
+            <button id="importBtn" class="btn" type="button">选择文件并导入</button>
+            <input type="file" id="importFile" accept=".json" style="display:none;" />
+          </div>
+        </div>
+      </section>
+
+      <!-- 15. 关于 -->
+      <section class="section" id="sec-about" data-keywords="关于 版本 缓存">
+        <div class="card">
+          <h2>Open Translate v2.0.0</h2>
+          <p class="desc">零构建纯 ES Module MV3 双语翻译扩展：融合原位无损节点替换、嵌套 span HTML 透传、260+ 站点规则与 remote feed、38+ 翻译引擎（含 ChatGPT Codex OAuth 与 14 项 OpenAI 预设）、AI 精翻两阶段高亮、局部 PII 防火墙及 PBKDF2/AES-GCM 备份，零商业化/遥测/非网页阅读器冗余代码。</p>
+          <p id="cacheStats" style="font-size:13px;color:var(--text);margin-bottom:10px;">正在统计 IndexedDB 缓存…</p>
+          <div class="actions">
+            <button id="clearCacheBtn" class="btn btn-danger" type="button">清除全部本地翻译缓存</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 16. 开发者设置 -->
+      <section class="section" id="sec-developer" data-keywords="开发者 隐私脱敏 PII CSS 并发闸门 调试 重置">
+        <div class="card">
+          <h2>隐私防火墙与开发者选项</h2>
+          <div class="row"><div class="row-info"><div class="row-title">扩展总开关</div></div><input type="checkbox" id="masterEnabled" /></div>
+          <div class="row"><div class="row-info"><div class="row-title">本地 PII 隐私脱敏防火墙 (OneAIFW 机制)</div><div class="row-sub">发送至云端翻译前本地遮蔽邮箱、密钥、手机号、卡号、身份证、IP，译后还原</div></div><input type="checkbox" id="enablePiiMasking" /></div>
+          <div class="row"><div class="row-info"><div class="row-title">开启调试日志</div></div><input type="checkbox" id="debugMode" /></div>
+          <div class="field" style="margin-top:10px;"><label>自定义全局译文注入 CSS</label><textarea id="customGlobalCss" class="mono"></textarea></div>
+          <div class="field"><label>并发信号量闸门快照 (Permit Gate)</label><pre id="permitSnapshot" class="mono" style="background:#f1f5f9;padding:10px;border-radius:8px;overflow:auto;">[]</pre></div>
+          <div class="actions">
+            <button id="refreshPermitBtn" class="btn" type="button">刷新闸门状态</button>
+            <button id="resetAllBtn" class="btn btn-danger" type="button">恢复出厂默认设置</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <script type="module" src="./options.js"></script>
+</body>
+</html>

@@ -1,0 +1,821 @@
+/**
+ * Multi-provider translation engine supporting:
+ * - Google Translate Free (POST /translate_a/t?format=html + GET /translate_a/single fallback)
+ * - Bing Free (Edge Auth v3 HTML + translatetext fallback)
+ * - Chrome Built-in On-Device AI (Translator API)
+ * - ChatGPT Codex OAuth (device-code auth + SSE Responses API)
+ * - OpenAI & 14 OpenAI-compatible presets (DeepSeek, OpenRouter, SiliconFlow, Zhipu, Moonshot, Groq, Ollama, LM Studio, etc.)
+ * - Azure OpenAI, Anthropic Claude, Google Gemini
+ * - 14 Cloud & Self-Hosted MT Providers + Custom HTTP JSON + Mock
+ * - Refusal pattern check, language-pair check, automatic fallbackService failover
+ * - Single-word Dictionary lookup & SidePanel AI Chat streaming
+ */
+
+import {
+  DEFAULT_BATCH_PROMPT,
+  DEFAULT_SYSTEM_PROMPT,
+  LANGUAGES,
+  resolveSceneProviderId,
+} from "../shared/constants.js";
+import { matchUrlPattern } from "../shared/site-rules.js";
+import { collectActiveGlossaryEntries, resolveActiveExpert } from "../shared/ai-experts.js";
+import { maskPiiBatch, restorePiiBatch } from "../shared/pii-guard.js";
+import { translateWithChromeAI } from "./browser-translator.js";
+import { callChatgptCodex } from "./chatgpt-oauth.js";
+import {
+  buildAzureOpenAiUrl,
+  supportsLanguagePair,
+  translateWithMtProvider,
+} from "./mt-providers.js";
+
+const BATCH_SEP = "\n%%%\n";
+
+const MT_PROVIDER_TYPES = new Set([
+  "bing-free",
+  "deeplx",
+  "azure-translator",
+  "volcengine",
+  "tencent",
+  "baidu",
+  "youdao",
+  "caiyun",
+  "aliyun",
+  "papago",
+  "yandex-free",
+  "transmart",
+  "niutrans",
+  "openl",
+  "custom-http",
+  "mock",
+]);
+
+function langName(code) {
+  return LANGUAGES.find((l) => l.code === code)?.label || code;
+}
+
+function buildGlossaryAndContextInstruction(glossary, articleContext, texts) {
+  const joined = texts.join("\n").toLowerCase();
+  const lines = [];
+
+  if (articleContext?.theme) lines.push(`Article Theme: ${articleContext.theme}`);
+  if (articleContext?.styleGuide) lines.push(`Style Guide: ${articleContext.styleGuide}`);
+
+  const combined = [...(glossary || [])];
+  if (articleContext?.terms && typeof articleContext.terms === "object") {
+    for (const [source, target] of Object.entries(articleContext.terms)) {
+      if (source && target) combined.push({ source, target });
+    }
+  }
+
+  const seen = new Set();
+  const matched = [];
+  for (const g of combined) {
+    if (!g.source || !g.target) continue;
+    const k = g.source.toLowerCase();
+    if (seen.has(k)) continue;
+    if (joined.includes(k)) {
+      seen.add(k);
+      matched.push(`- "${g.source}" => "${g.target}"`);
+    }
+  }
+  if (matched.length) {
+    lines.push("Strictly follow this terminology glossary when applicable:\n" + matched.join("\n"));
+  }
+  return lines.length ? "\n\n" + lines.join("\n") : "";
+}
+
+/**
+ * Compute a deterministic cache variant string incorporating expert, active site glossary,
+ * and AI Refined context so IndexedDB never serves stale translations across modes.
+ */
+export function computeTranslationVariant(config, pageUrl = "", articleContext = null) {
+  const parts = [];
+  const expert = resolveActiveExpert(config, pageUrl, matchUrlPattern);
+  if (expert?.id && expert.id !== "general") {
+    parts.push(`exp:${expert.id}`);
+  }
+  const glossaryEntries = collectActiveGlossaryEntries(config, pageUrl, matchUrlPattern);
+  if (glossaryEntries.length > 0) {
+    const gSig = glossaryEntries
+      .slice(0, 60)
+      .map((g) => `${g.source}=${g.target}`)
+      .join("|");
+    parts.push(`glo:${gSig.length}:${gSig.slice(0, 120)}`);
+  }
+  if (articleContext && (articleContext.theme || articleContext.styleGuide || Object.keys(articleContext.terms || {}).length)) {
+    const termCount = Object.keys(articleContext.terms || {}).length;
+    parts.push(`ctx:${String(articleContext.theme || "").slice(0, 40)}:${termCount}`);
+  }
+  return parts.join(";");
+}
+
+export function buildLlmPrompts(texts, providerCfg, { to, glossary = [], expertPrompt = "", articleContext = null }) {
+  const targetLabel = `${langName(to)} (${to})`;
+  const ctxNote = buildGlossaryAndContextInstruction(glossary, articleContext, texts);
+  const sysTpl = expertPrompt || providerCfg.systemPrompt || DEFAULT_SYSTEM_PROMPT;
+  const systemPrompt = sysTpl.replaceAll("{{to}}", targetLabel) + ctxNote;
+
+  if (texts.length === 1) {
+    return {
+      systemPrompt,
+      userPrompt: `Translate to ${targetLabel}:\n\n${texts[0]}`,
+      isBatch: false,
+    };
+  }
+
+  const batchTpl = providerCfg.batchPrompt || DEFAULT_BATCH_PROMPT;
+  const userPrompt = batchTpl
+    .replaceAll("{{to}}", targetLabel)
+    .replaceAll("{{text}}", texts.join(BATCH_SEP));
+
+  return { systemPrompt, userPrompt, isBatch: true };
+}
+
+export function splitBatchResult(rawOutput, expectedCount) {
+  const clean = String(rawOutput || "").trim();
+  if (expectedCount <= 1) return [clean];
+  const parts = clean.split(/\n?\s*%%%\s*\n?/).map((s) => s.trim());
+  if (parts.length === expectedCount) return parts;
+  return null;
+}
+
+function compileRefusalPatterns(patterns) {
+  if (!Array.isArray(patterns)) return [];
+  const compiled = [];
+  for (const raw of patterns) {
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    try {
+      compiled.push(new RegExp(raw, "i"));
+    } catch {
+      // Skip malformed user pattern
+    }
+  }
+  return compiled;
+}
+
+function assertNotRefused(text, providerCfg) {
+  const patterns = compileRefusalPatterns(providerCfg?.ignoreResRegexs);
+  if (!patterns.length) return;
+  for (const re of patterns) {
+    if (re.test(text)) {
+      throw new Error(`Translation response rejected by refusal pattern (${re.source}).`);
+    }
+  }
+}
+
+async function fetchJsonWithRetry(url, init, { retries = 2, timeoutMs = 45000, signal } = {}) {
+  let lastErr;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(new Error("Request timeout")), timeoutMs);
+    const onAbort = () => ctrl.abort(signal?.reason);
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      const res = await fetch(url, { ...init, signal: ctrl.signal });
+      if (!res.ok) {
+        const body = await res.text().catch(() => "");
+        const err = new Error(`HTTP ${res.status}: ${body.slice(0, 240)}`);
+        err.status = res.status;
+        if (res.status >= 500 || res.status === 429) throw err;
+        throw Object.assign(err, { noRetry: true });
+      }
+      return await res.json();
+    } catch (err) {
+      lastErr = err;
+      if (err?.noRetry || signal?.aborted || attempt === retries) throw err;
+      await new Promise((r) => setTimeout(r, 400 * Math.pow(2, attempt)));
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+  throw lastErr;
+}
+
+function decodeHtmlEntities(str) {
+  return String(str || "")
+    .replace(/％3C/gi, "<")
+    .replace(/％3E/gi, ">")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&#x27;/gi, "'")
+    .replace(/&#34;/gi, '"')
+    .replace(/&#60;/gi, "<")
+    .replace(/&#62;/gi, ">")
+    .replace(/&#160;|&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&");
+}
+
+function escapePlainForHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+async function translateGoogleFree(texts, { from = "auto", to = "zh-CN", signal }) {
+  if (!texts.length) return [];
+  const spanTagRe = /<span\b[^>]*\bid="\d+"[^>]*>/i;
+  const hasHtmlTags = texts.some((t) => spanTagRe.test(t));
+
+  const query = new URLSearchParams({
+    client: "gtx",
+    dt: "t",
+    sl: from || "auto",
+    tl: to,
+  });
+  if (hasHtmlTags) query.set("format", "html");
+
+  const formBody = new URLSearchParams();
+  for (const text of texts) {
+    const payloadText = hasHtmlTags && !spanTagRe.test(text) ? escapePlainForHtml(text) : text;
+    formBody.append("q", payloadText);
+  }
+
+  try {
+    const data = await fetchJsonWithRetry(
+      `https://translate.googleapis.com/translate_a/t?${query.toString()}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+        body: formBody.toString(),
+      },
+      { signal, retries: 2, timeoutMs: 15000 },
+    );
+
+    if (Array.isArray(data) && data.length === texts.length) {
+      return data.map((item, idx) => {
+        const raw = Array.isArray(item) ? item[0] : item;
+        return typeof raw === "string" ? decodeHtmlEntities(raw) : texts[idx];
+      });
+    }
+    if (texts.length === 1 && Array.isArray(data) && typeof data[0] === "string") {
+      return [decodeHtmlEntities(data[0])];
+    }
+  } catch (err) {
+    if (signal?.aborted) throw err;
+  }
+
+  return Promise.all(
+    texts.map(async (text) => {
+      const url = new URL("https://translate.googleapis.com/translate_a/single");
+      url.searchParams.set("client", "gtx");
+      url.searchParams.set("sl", from || "auto");
+      url.searchParams.set("tl", to);
+      url.searchParams.set("dt", "t");
+      url.searchParams.set(
+        "q",
+        decodeHtmlEntities(text.replace(/<span\b[^>]*\bid=["']?\d+["']?[^>]*>|<\/span\s*>/gi, "")),
+      );
+      const data = await fetchJsonWithRetry(url.toString(), { method: "GET" }, { signal, retries: 1, timeoutMs: 12000 });
+      const translated = Array.isArray(data?.[0]) ? data[0].map((seg) => seg?.[0] || "").join("") : "";
+      return translated || text;
+    }),
+  );
+}
+
+async function translateDeepL(texts, providerCfg, { from, to, signal }) {
+  if (!providerCfg.apiKey) throw new Error("请先在设置页配置 DeepL API Key");
+  const targetLang = to === "zh-CN" ? "ZH-HANS" : to === "zh-TW" ? "ZH-HANT" : to.toUpperCase();
+  const payload = { text: texts, target_lang: targetLang, tag_handling: "html" };
+  if (from && from !== "auto") payload.source_lang = from.split("-")[0].toUpperCase();
+
+  const data = await fetchJsonWithRetry(
+    providerCfg.apiUrl || "https://api-free.deepl.com/v2/translate",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `DeepL-Auth-Key ${providerCfg.apiKey}`,
+      },
+      body: JSON.stringify(payload),
+    },
+    { signal, timeoutMs: Number(providerCfg.timeoutMs) || 30000 },
+  );
+  return (data.translations || []).map((t) => t.text);
+}
+
+async function callOpenAiCompatible(providerCfg, messages, { signal, onDelta } = {}) {
+  const isAzure = providerCfg.type === "azure-openai";
+  const url = isAzure
+    ? buildAzureOpenAiUrl(providerCfg.endpoint || providerCfg.apiUrl, providerCfg.deployment, providerCfg.apiVersion)
+    : providerCfg.apiUrl;
+  if (!url) throw new Error(`Missing API endpoint for ${providerCfg.name || "OpenAI Compatible"}`);
+
+  const headers = { "Content-Type": "application/json" };
+  if (providerCfg.apiKey) {
+    if (isAzure) headers["api-key"] = providerCfg.apiKey;
+    else headers.Authorization = `Bearer ${providerCfg.apiKey}`;
+  }
+
+  const useStream = Boolean(onDelta && providerCfg.stream !== false);
+  const maxTokens = Number(providerCfg.maxTokens);
+  const timeoutMs = Number(providerCfg.timeoutMs) || 45000;
+
+  const body = JSON.stringify({
+    ...(isAzure ? {} : { model: providerCfg.model }),
+    temperature: Number(providerCfg.temperature ?? 0),
+    ...(Number.isFinite(maxTokens) && maxTokens > 0 ? { max_tokens: maxTokens } : {}),
+    stream: useStream,
+    messages,
+  });
+
+  if (!useStream) {
+    const data = await fetchJsonWithRetry(url, { method: "POST", headers, body }, { signal, timeoutMs });
+    return data?.choices?.[0]?.message?.content?.trim() || "";
+  }
+
+  const res = await fetch(url, { method: "POST", headers, body, signal });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`HTTP ${res.status}: ${errText.slice(0, 240)}`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let full = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() || "";
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) continue;
+      const payload = trimmed.slice(5).trim();
+      if (payload === "[DONE]") continue;
+      try {
+        const json = JSON.parse(payload);
+        const delta = json?.choices?.[0]?.delta?.content || "";
+        if (delta) {
+          full += delta;
+          onDelta(delta, full);
+        }
+      } catch {
+        // Ignore partial non-JSON lines
+      }
+    }
+  }
+  return full.trim();
+}
+
+async function callClaude(providerCfg, systemPrompt, userContent, { signal }) {
+  if (!providerCfg.apiKey) throw new Error("请先在设置页配置 Anthropic Claude API Key");
+  const data = await fetchJsonWithRetry(
+    providerCfg.apiUrl || "https://api.anthropic.com/v1/messages",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": providerCfg.apiKey,
+        "anthropic-version": "2023-06-01",
+        "anthropic-dangerous-direct-browser-access": "true",
+      },
+      body: JSON.stringify({
+        model: providerCfg.model || "claude-3-5-haiku-latest",
+        max_tokens: Number(providerCfg.maxTokens) || 4096,
+        temperature: Number(providerCfg.temperature ?? 0),
+        system: systemPrompt,
+        messages: [{ role: "user", content: userContent }],
+      }),
+    },
+    { signal, timeoutMs: Number(providerCfg.timeoutMs) || 45000 },
+  );
+  return (data.content || [])
+    .filter((b) => b.type === "text")
+    .map((b) => b.text)
+    .join("")
+    .trim();
+}
+
+async function callGemini(providerCfg, systemPrompt, parts, { signal }) {
+  if (!providerCfg.apiKey) throw new Error("请先在设置页配置 Google Gemini API Key");
+  const base = (providerCfg.apiUrl || "https://generativelanguage.googleapis.com/v1beta/models").replace(/\/$/, "");
+  const url = `${base}/${encodeURIComponent(providerCfg.model || "gemini-2.5-flash")}:generateContent?key=${encodeURIComponent(providerCfg.apiKey)}`;
+  const maxTokens = Number(providerCfg.maxTokens);
+  const data = await fetchJsonWithRetry(
+    url,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: "user", parts }],
+        generationConfig: {
+          temperature: Number(providerCfg.temperature ?? 0),
+          ...(Number.isFinite(maxTokens) && maxTokens > 0 ? { maxOutputTokens: maxTokens } : {}),
+        },
+      }),
+    },
+    { signal, timeoutMs: Number(providerCfg.timeoutMs) || 45000 },
+  );
+  return data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("").trim() || "";
+}
+
+async function translateViaLlm(texts, providerCfg, opts) {
+  const { systemPrompt, userPrompt, isBatch } = buildLlmPrompts(texts, providerCfg, opts);
+
+  const runSingle = async (sys, user, onDelta) => {
+    let output = "";
+    if (providerCfg.type === "claude") {
+      output = await callClaude(providerCfg, sys, user, { signal: opts.signal });
+    } else if (providerCfg.type === "gemini") {
+      output = await callGemini(providerCfg, sys, [{ text: user }], { signal: opts.signal });
+    } else if (providerCfg.type === "chatgpt-oauth") {
+      output = await callChatgptCodex({
+        systemPrompt: sys,
+        messages: [{ role: "user", content: user }],
+        model: providerCfg.model,
+        reasoningEffort: providerCfg.reasoningEffort || "low",
+        signal: opts.signal,
+        onPartial: onDelta ? (full, delta) => onDelta(delta, full) : undefined,
+      });
+    } else {
+      output = await callOpenAiCompatible(
+        providerCfg,
+        [
+          { role: "system", content: sys },
+          { role: "user", content: user },
+        ],
+        { signal: opts.signal, onDelta },
+      );
+    }
+    assertNotRefused(output, providerCfg);
+    return output;
+  };
+
+  const raw = await runSingle(systemPrompt, userPrompt, isBatch ? undefined : opts.onDelta);
+  if (!isBatch) return [raw];
+
+  const split = splitBatchResult(raw, texts.length);
+  if (split) return split;
+
+  // Fallback: if LLM dropped delimiters, translate each segment cleanly one by one
+  const fallbackResults = [];
+  for (const single of texts) {
+    const p = buildLlmPrompts([single], providerCfg, opts);
+    fallbackResults.push(await runSingle(p.systemPrompt, p.userPrompt));
+  }
+  return fallbackResults;
+}
+
+async function executeProviderTranslate(activeId, providerCfg, workingTexts, opts) {
+  const { sourceLang, targetLang, pageUrl, config, articleContext, signal, onDelta } = opts;
+  const type = providerCfg.type || activeId;
+
+  if (type === "google-free") {
+    return translateGoogleFree(workingTexts, { from: sourceLang, to: targetLang, signal });
+  }
+  if (type === "chrome-ai") {
+    return translateWithChromeAI(workingTexts, { from: sourceLang, to: targetLang });
+  }
+  if (type === "deepl") {
+    return translateDeepL(workingTexts, providerCfg, { from: sourceLang, to: targetLang, signal });
+  }
+  if (MT_PROVIDER_TYPES.has(type)) {
+    return translateWithMtProvider(activeId, providerCfg, workingTexts, {
+      from: sourceLang,
+      to: targetLang,
+      signal,
+    });
+  }
+  if (["openai-compatible", "azure-openai", "claude", "gemini", "chatgpt-oauth"].includes(type)) {
+    const expert = resolveActiveExpert(config, pageUrl, matchUrlPattern);
+    const glossaryEntries = collectActiveGlossaryEntries(config, pageUrl, matchUrlPattern);
+    return translateViaLlm(workingTexts, providerCfg, {
+      to: targetLang,
+      glossary: glossaryEntries,
+      expertPrompt: expert?.systemPrompt || "",
+      articleContext,
+      signal,
+      onDelta,
+    });
+  }
+  throw new Error(`不支持的服务类型: ${type}`);
+}
+
+export async function translateTextsWithMeta(
+  texts,
+  config,
+  { providerId, scene = "webpage", pageUrl = "", articleContext = null, from, to, signal, onDelta } = {},
+) {
+  const activeId = providerId || resolveSceneProviderId(config, scene);
+  const providerCfg = config.providers?.[activeId];
+  if (!providerCfg) throw new Error(`未知的翻译服务: ${activeId}`);
+
+  const targetLang = to || config.targetLanguage || "zh-CN";
+  const sourceLang = from || config.sourceLanguage || "auto";
+
+  let workingTexts = texts;
+  let piiTokens = null;
+  if (config.enablePiiMasking) {
+    const masked = maskPiiBatch(texts);
+    workingTexts = masked.maskedTexts;
+    piiTokens = masked.tokenLists;
+  }
+
+  let usedProviderId = activeId;
+  let translated;
+  try {
+    if (!supportsLanguagePair(providerCfg.type || activeId, sourceLang, targetLang)) {
+      throw new Error(`Service "${providerCfg.name || activeId}" does not support ${sourceLang} -> ${targetLang}`);
+    }
+    translated = await executeProviderTranslate(activeId, providerCfg, workingTexts, {
+      sourceLang,
+      targetLang,
+      pageUrl,
+      config,
+      articleContext,
+      signal,
+      onDelta,
+    });
+  } catch (primaryErr) {
+    const fallbackId = providerCfg.fallbackService;
+    if (
+      !signal?.aborted &&
+      fallbackId &&
+      fallbackId !== activeId &&
+      config.providers?.[fallbackId]
+    ) {
+      usedProviderId = fallbackId;
+      translated = await executeProviderTranslate(fallbackId, config.providers[fallbackId], workingTexts, {
+        sourceLang,
+        targetLang,
+        pageUrl,
+        config,
+        articleContext,
+        signal,
+        onDelta,
+      });
+    } else {
+      throw primaryErr;
+    }
+  }
+
+  if (piiTokens) {
+    translated = restorePiiBatch(translated, piiTokens);
+  }
+  return { translations: translated, providerId: usedProviderId };
+}
+
+export async function translateTexts(texts, config, opts = {}) {
+  const { translations, providerId } = await translateTextsWithMeta(texts, config, opts);
+  if (typeof opts?.onProviderUsed === "function") opts.onProviderUsed(providerId);
+  return translations;
+}
+
+/**
+ * AI Refined Stage-1 Article Context & Terminology Extraction.
+ */
+export async function analyzeArticleContext({ title = "", excerpts = [], to = "zh-CN", pageUrl = "" }, config) {
+  const activeId = resolveSceneProviderId(config, "webpage");
+  const providerCfg = config.providers?.[activeId];
+  if (
+    !providerCfg ||
+    !["openai-compatible", "azure-openai", "claude", "gemini", "chatgpt-oauth"].includes(providerCfg.type)
+  ) {
+    return null;
+  }
+  if (
+    !providerCfg.apiKey &&
+    activeId !== "ollama" &&
+    activeId !== "lmstudio" &&
+    providerCfg.type !== "chatgpt-oauth"
+  ) {
+    return null;
+  }
+
+  const targetLabel = `${langName(to || config.targetLanguage)} (${to || config.targetLanguage})`;
+  const sample = [title, ...excerpts].filter(Boolean).join("\n\n").slice(0, 3200);
+  const sysPrompt =
+    "You are an expert terminology extractor. Analyze the webpage title and excerpts, identify the article theme, desired translation tone/style guide, and key domain-specific proper nouns / technical terms with their concise translations in " +
+    targetLabel +
+    '. Respond ONLY with valid JSON: {"theme":"...","styleGuide":"...","terms":{"SourceTerm":"TranslatedTerm"}}';
+
+  try {
+    let raw = "";
+    if (providerCfg.type === "claude") {
+      raw = await callClaude(providerCfg, sysPrompt, sample, {});
+    } else if (providerCfg.type === "gemini") {
+      raw = await callGemini(providerCfg, sysPrompt, [{ text: sample }], {});
+    } else if (providerCfg.type === "chatgpt-oauth") {
+      raw = await callChatgptCodex({
+        systemPrompt: sysPrompt,
+        messages: [{ role: "user", content: sample }],
+        model: providerCfg.model,
+        reasoningEffort: "low",
+      });
+    } else {
+      raw = await callOpenAiCompatible(
+        { ...providerCfg, stream: false },
+        [
+          { role: "system", content: sysPrompt },
+          { role: "user", content: sample },
+        ],
+        {},
+      );
+    }
+    const jsonMatch = raw.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) return null;
+    const parsed = JSON.parse(jsonMatch[0]);
+    return {
+      theme: typeof parsed.theme === "string" ? parsed.theme.slice(0, 200) : "",
+      styleGuide: typeof parsed.styleGuide === "string" ? parsed.styleGuide.slice(0, 200) : "",
+      terms: parsed.terms && typeof parsed.terms === "object" ? parsed.terms : {},
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Dictionary lookup for single selected word (+ translation fallback).
+ */
+export async function lookupDictionaryWord(word, config, { to, from = "auto", signal } = {}) {
+  const clean = String(word || "").trim();
+  if (!clean) throw new Error("Empty word");
+  const targetLang = to || config.targetLanguage || "zh-CN";
+
+  const transPromise = translateTexts([clean], config, {
+    scene: "selection",
+    from,
+    to: targetLang,
+    signal,
+  }).catch(() => [""]);
+
+  let dictPromise = Promise.resolve(null);
+  if (/^[a-zA-Z][a-zA-Z'-]{0,36}$/.test(clean)) {
+    dictPromise = fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(clean)}`, { signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .catch(() => null);
+  }
+
+  const [[translation], dictJson] = await Promise.all([transPromise, dictPromise]);
+  const entry = Array.isArray(dictJson) ? dictJson[0] : null;
+  const phonetic =
+    entry?.phonetic ||
+    (entry?.phonetics || []).find((p) => typeof p?.text === "string" && p.text)?.text ||
+    "";
+  const parts = (entry?.meanings || []).slice(0, 4).map((m) => ({
+    partOfSpeech: m.partOfSpeech || "",
+    definitions: (m.definitions || []).slice(0, 3).map((d) => ({
+      definition: d.definition || "",
+      example: d.example || "",
+    })),
+  }));
+
+  return {
+    word: entry?.word || clean,
+    phonetic,
+    translation: translation || clean,
+    parts,
+  };
+}
+
+/**
+ * Multi-turn streaming AI Assistant for Side Panel chat / explain-selection.
+ */
+export async function completeAssistantChat({ messages = [], systemPrompt = "", pageContext = "", config, signal, onDelta }) {
+  const activeId = resolveSceneProviderId(config, "selection");
+  let providerCfg = config.providers?.[activeId];
+  const isLlm = (cfg) =>
+    cfg && ["openai-compatible", "azure-openai", "claude", "gemini", "chatgpt-oauth"].includes(cfg.type);
+
+  if (!isLlm(providerCfg)) {
+    const candidate = Object.entries(config.providers || {}).find(
+      ([id, p]) => isLlm(p) && (p.apiKey || id === "ollama" || id === "lmstudio"),
+    );
+    if (!candidate) {
+      throw new Error("AI 对话功能需要配置至少一个大模型服务（如 OpenAI、DeepSeek、Claude、Gemini、ChatGPT OAuth 或本地 Ollama）。");
+    }
+    providerCfg = candidate[1];
+  }
+
+  const baseSys =
+    systemPrompt ||
+    `You are a concise, accurate bilingual reading assistant inside Open Translate. Respond primarily in ${langName(config.targetLanguage || "zh-CN")}.`;
+  const sys = pageContext ? `${baseSys}\n\nCurrent Page Context:\n${String(pageContext).slice(0, 3000)}` : baseSys;
+  const normMsgs = messages.map((m) => ({ role: m.role === "assistant" ? "assistant" : "user", content: String(m.content || "") }));
+
+  if (providerCfg.type === "chatgpt-oauth") {
+    return callChatgptCodex({
+      systemPrompt: sys,
+      messages: normMsgs,
+      model: providerCfg.model,
+      reasoningEffort: providerCfg.reasoningEffort || "medium",
+      signal,
+      onPartial: onDelta ? (full, delta) => onDelta(delta, full) : undefined,
+    });
+  }
+  if (providerCfg.type === "claude") {
+    const lastUser = normMsgs.map((m) => `${m.role.toUpperCase()}: ${m.content}`).join("\n\n");
+    const out = await callClaude(providerCfg, sys, lastUser, { signal });
+    if (onDelta) onDelta(out, out);
+    return out;
+  }
+  if (providerCfg.type === "gemini") {
+    const joined = normMsgs.map((m) => `${m.role.toUpperCase()}: ${m.content}`).join("\n\n");
+    const out = await callGemini(providerCfg, sys, [{ text: joined }], { signal });
+    if (onDelta) onDelta(out, out);
+    return out;
+  }
+  return callOpenAiCompatible(
+    providerCfg,
+    [{ role: "system", content: sys }, ...normMsgs],
+    { signal, onDelta },
+  );
+}
+
+/**
+ * Live latency & health verification for any configured translation provider.
+ */
+export async function testTranslationService(providerId, config) {
+  const start = Date.now();
+  try {
+    const [sample] = await translateTexts(["Hello, world!"], config, {
+      providerId,
+      from: "en",
+      to: config.targetLanguage || "zh-CN",
+    });
+    return { ok: true, latencyMs: Date.now() - start, sample: sample || "" };
+  } catch (err) {
+    return { ok: false, latencyMs: Date.now() - start, error: err?.message || String(err) };
+  }
+}
+
+/**
+ * Vision LLM OCR + Translation for screenshot area selection.
+ */
+export async function translateImageWithVision(dataUrl, config, { providerId, to, signal } = {}) {
+  const activeId = providerId || config.activeProvider;
+  let providerCfg = config.providers?.[activeId];
+  if (!providerCfg?.supportsVision || (!providerCfg.apiKey && activeId !== "ollama" && activeId !== "lmstudio")) {
+    const candidate = Object.entries(config.providers || {}).find(
+      ([id, p]) => p.supportsVision && (p.apiKey || id === "ollama" || id === "lmstudio"),
+    );
+    if (!candidate) {
+      throw new Error("圈选截图 OCR 翻译需要配置支持视觉的大模型（OpenAI / Gemini / Claude / Ollama 视觉模型）。");
+    }
+    providerCfg = candidate[1];
+  }
+
+  const targetLabel = `${langName(to || config.targetLanguage)} (${to || config.targetLanguage})`;
+  const match = /^data:([^;]+);base64,(.+)$/.exec(dataUrl);
+  if (!match) throw new Error("无效的图片 Data URL");
+  const [, mimeType, base64Data] = match;
+
+  const sysPrompt =
+    "You are an OCR and visual text translation engine. Extract every visible text region in reading order, translate it naturally into " +
+    targetLabel +
+    ', and return ONLY a valid JSON array of objects: [{"original":"...","translated":"...","box":[x_pct,y_pct,w_pct,h_pct]}] where box coordinates are percentages 0-100 of image width/height.';
+
+  let raw = "";
+  if (providerCfg.type === "gemini") {
+    raw = await callGemini(
+      providerCfg,
+      sysPrompt,
+      [
+        { text: `Extract and translate all text in this image into ${targetLabel} as JSON.` },
+        { inline_data: { mime_type: mimeType, data: base64Data } },
+      ],
+      { signal },
+    );
+  } else if (providerCfg.type === "claude") {
+    raw = await callClaude(
+      providerCfg,
+      sysPrompt,
+      [
+        { type: "image", source: { type: "base64", media_type: mimeType, data: base64Data } },
+        { type: "text", text: `Extract and translate all text in this image into ${targetLabel} as JSON.` },
+      ],
+      { signal },
+    );
+  } else {
+    raw = await callOpenAiCompatible(
+      { ...providerCfg, stream: false },
+      [
+        { role: "system", content: sysPrompt },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: `Extract and translate all text in this image into ${targetLabel} as JSON.` },
+            { type: "image_url", image_url: { url: dataUrl } },
+          ],
+        },
+      ],
+      { signal },
+    );
+  }
+
+  const jsonMatch = raw.match(/\[[\s\S]*\]/);
+  if (!jsonMatch) {
+    return [{ original: "", translated: raw.trim(), box: [5, 5, 90, 20] }];
+  }
+  const parsed = JSON.parse(jsonMatch[0]);
+  return Array.isArray(parsed) ? parsed : [];
+}
