@@ -55,6 +55,8 @@ const permitGate = new PermitGate();
 
 // Track active translation AbortControllers per tab / requestId for instant cancellation
 const activeControllers = new Map(); // key: `${tabId}:${requestId}` -> { tabId, controller }
+// Top-frame -> nested iframe state bridge per tab
+const tabFrameStates = new Map(); // tabId -> { active, mode, area, mask, articleContext, generation, updatedAt }
 
 function registerController(tabId, requestId) {
   const controller = new AbortController();
@@ -117,7 +119,7 @@ async function sendToActiveTab(message) {
   return chrome.tabs.sendMessage(tab.id, message).catch(() => null);
 }
 
-async function handleTranslateBatch(data, sender, externalSignal = null) {
+async function handleTranslateBatch(data, sender, externalSignal = null, onPartial = null) {
   const config = await getConfig();
   const texts = Array.isArray(data?.texts) ? data.texts : [];
   if (!texts.length) return { translations: [] };
@@ -142,6 +144,9 @@ async function handleTranslateBatch(data, sender, externalSignal = null) {
     for (let i = 0; i < texts.length; i++) {
       if (hits[i]?.translatedText) {
         results[i] = hits[i].translatedText;
+        if (typeof onPartial === "function") {
+          onPartial(i, hits[i].translatedText, providerId);
+        }
       } else {
         missIndices.push(i);
         missTexts.push(texts[i]);
@@ -180,6 +185,14 @@ async function handleTranslateBatch(data, sender, externalSignal = null) {
         from,
         to,
         signal: controller.signal,
+        onItem: typeof onPartial === "function"
+          ? (missPos, text) => {
+              const origIdx = missIndices[missPos];
+              if (origIdx !== undefined && text) {
+                onPartial(origIdx, text, providerId);
+              }
+            }
+          : undefined,
       },
     );
 
@@ -364,15 +377,46 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         return true;
       }
+      case "syncTopFrameState": {
+        const tabId = sender?.tab?.id;
+        if (!tabId || (sender?.frameId !== undefined && sender.frameId !== 0)) return false;
+        const prev = tabFrameStates.get(tabId) || {};
+        tabFrameStates.set(tabId, {
+          ...prev,
+          ...(data || {}),
+          generation: Number(prev.generation || 0) + 1,
+          updatedAt: Date.now(),
+        });
+        return true;
+      }
+      case "queryTabFrameState": {
+        const tabId = sender?.tab?.id;
+        if (!tabId) return null;
+        return tabFrameStates.get(tabId) || null;
+      }
       case "broadcastToTabFrames": {
         const tabId = sender?.tab?.id ?? data?.tabId;
         if (!tabId) return false;
+        const prev = tabFrameStates.get(tabId) || {};
+        if (data?.payload && typeof data.payload === "object") {
+          tabFrameStates.set(tabId, {
+            ...prev,
+            ...(data.payload.active !== undefined ? { active: data.payload.active } : {}),
+            ...(data.payload.mode !== undefined ? { mode: data.payload.mode } : {}),
+            ...(data.payload.area !== undefined ? { area: data.payload.area } : {}),
+            ...(data.payload.mask !== undefined ? { mask: data.payload.mask } : {}),
+            ...(data.payload.articleContext !== undefined ? { articleContext: data.payload.articleContext } : {}),
+            generation: Number(prev.generation || 0) + 1,
+            updatedAt: Date.now(),
+          });
+        }
         return chrome.tabs
           .sendMessage(tabId, {
             namespace: "bilingualFlow",
             action: data?.action,
             ...(data?.payload || {}),
             _fromFrameBroadcast: true,
+            _senderFrameToken: data?.senderFrameToken || null,
           })
           .catch(() => false);
       }
@@ -440,7 +484,18 @@ chrome.runtime.onConnect.addListener((port) => {
       }
       if (msg?.type !== "start") return;
       try {
-        const res = await handleTranslateBatch(msg.data || {}, port.sender, controller.signal);
+        const res = await handleTranslateBatch(
+          msg.data || {},
+          port.sender,
+          controller.signal,
+          (index, text, providerId) => {
+            if (!controller.signal.aborted) {
+              try {
+                port.postMessage({ type: "partial", requestId: msg.requestId, index, text, providerId });
+              } catch {}
+            }
+          },
+        );
         if (!controller.signal.aborted) {
           port.postMessage({ type: "done", requestId: msg.requestId, value: res });
         }
@@ -457,12 +512,14 @@ chrome.runtime.onConnect.addListener((port) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   abortControllersForTab(tabId);
   permitGate.releaseTab(tabId);
+  tabFrameStates.delete(tabId);
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === "loading") {
     abortControllersForTab(tabId);
     permitGate.releaseTab(tabId);
+    tabFrameStates.delete(tabId);
     applyTabBadge(tabId, { status: "idle" });
   }
 });

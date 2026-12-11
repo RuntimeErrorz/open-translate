@@ -111,7 +111,106 @@ export function computeTranslationVariant(config, pageUrl = "", articleContext =
   return parts.join(";");
 }
 
-export function buildLlmPrompts(texts, providerCfg, { to, glossary = [], expertPrompt = "", articleContext = null }) {
+const MARKER_LINE_RE = /^[ \t]*\[\[(p(\d+)|end)\]\][ \t]*$/gm;
+
+function stripEnclosingCodeFence(text) {
+  const s = String(text || "").trim();
+  const m = /^```[a-zA-Z0-9_-]*\r?\n([\s\S]*?)\r?\n```$/.exec(s);
+  return m ? m[1] : s;
+}
+
+export function createIncrementalBatchParser(expectedCount, { mode = "markers", onItem } = {}) {
+  const emitted = new Set();
+  const items = new Array(expectedCount).fill(null);
+
+  const emitSlot = (idx, rawText) => {
+    if (idx < 0 || idx >= expectedCount || emitted.has(idx)) return;
+    const text = String(rawText || "").trim();
+    if (!text) return;
+    emitted.add(idx);
+    items[idx] = text;
+    if (typeof onItem === "function") onItem(idx, text);
+  };
+
+  const scanMarkers = (full, isFinal = false) => {
+    const clean = stripEnclosingCodeFence(full);
+    MARKER_LINE_RE.lastIndex = 0;
+    const marks = [];
+    let m;
+    while ((m = MARKER_LINE_RE.exec(clean))) {
+      const afterPos = clean.indexOf("\n", m.index);
+      marks.push({
+        kind: m[1] === "end" ? "end" : "item",
+        index: m[2] !== undefined ? Number.parseInt(m[2], 10) : -1,
+        start: m.index,
+        contentStart: afterPos >= 0 ? afterPos + 1 : m.index + m[0].length,
+      });
+    }
+    for (let i = 0; i < marks.length; i++) {
+      const cur = marks[i];
+      if (cur.kind !== "item") continue;
+      const next = marks[i + 1];
+      if (next) {
+        emitSlot(cur.index, clean.slice(cur.contentStart, next.start));
+      } else if (isFinal) {
+        emitSlot(cur.index, clean.slice(cur.contentStart));
+      }
+    }
+  };
+
+  const scanSep = (full, isFinal = false) => {
+    const clean = stripEnclosingCodeFence(full);
+    const sepRe = /\r?\n[ \t]*%%%\r?\n/g;
+    let lastStart = 0;
+    let slot = 0;
+    let m;
+    while ((m = sepRe.exec(clean))) {
+      emitSlot(slot, clean.slice(lastStart, m.index));
+      lastStart = m.index + m[0].length;
+      slot += 1;
+    }
+    if (isFinal && slot < expectedCount && lastStart < clean.length) {
+      // Only finalize trailing segment on final pass if exact count matches
+      if (slot === expectedCount - 1) {
+        emitSlot(slot, clean.slice(lastStart));
+      }
+    }
+  };
+
+  return {
+    push(full) {
+      if (expectedCount <= 1) return;
+      if (mode === "markers") scanMarkers(full, false);
+      else scanSep(full, false);
+    },
+    finalize(full) {
+      if (expectedCount <= 1) {
+        const single = stripEnclosingCodeFence(full).trim();
+        if (single) emitSlot(0, single);
+        return items;
+      }
+      if (mode === "markers") scanMarkers(full, true);
+      else scanSep(full, true);
+      return items;
+    },
+    getItems() {
+      return items;
+    },
+    getMissingIndices() {
+      const missing = [];
+      for (let i = 0; i < expectedCount; i++) {
+        if (!emitted.has(i)) missing.push(i);
+      }
+      return missing;
+    },
+  };
+}
+
+export function buildLlmPrompts(
+  texts,
+  providerCfg,
+  { to, glossary = [], expertPrompt = "", articleContext = null, useBatchMarkers = false } = {},
+) {
   const targetLabel = `${langName(to)} (${to})`;
   const ctxNote = buildGlossaryAndContextInstruction(glossary, articleContext, texts);
   const sysTpl = expertPrompt || providerCfg.systemPrompt || DEFAULT_SYSTEM_PROMPT;
@@ -122,7 +221,20 @@ export function buildLlmPrompts(texts, providerCfg, { to, glossary = [], expertP
       systemPrompt,
       userPrompt: `Translate to ${targetLabel}:\n\n${texts[0]}`,
       isBatch: false,
+      batchProtocol: "single",
     };
+  }
+
+  if (useBatchMarkers) {
+    const wrappedItems = texts.map((t, idx) => `[[p${idx}]]\n${t}`).join("\n\n") + "\n[[source_end]]";
+    const markerPrompt = [
+      `Translate every [[pN]] block below independently into ${targetLabel}.`,
+      "Return each [[pN]] header on its own line followed immediately by only its translated text, preserving all inline tags (<span id=\"N\">...</span>) and line breaks inside each block.",
+      "End the whole response with a single [[end]] line and do not wrap in Markdown fences:",
+      "",
+      wrappedItems,
+    ].join("\n");
+    return { systemPrompt, userPrompt: markerPrompt, isBatch: true, batchProtocol: "markers" };
   }
 
   const batchTpl = providerCfg.batchPrompt || DEFAULT_BATCH_PROMPT;
@@ -130,12 +242,24 @@ export function buildLlmPrompts(texts, providerCfg, { to, glossary = [], expertP
     .replaceAll("{{to}}", targetLabel)
     .replaceAll("{{text}}", texts.join(BATCH_SEP));
 
-  return { systemPrompt, userPrompt, isBatch: true };
+  return { systemPrompt, userPrompt, isBatch: true, batchProtocol: "sep" };
 }
 
 export function splitBatchResult(rawOutput, expectedCount) {
-  const clean = String(rawOutput || "").trim();
-  if (expectedCount <= 1) return [clean];
+  const clean = stripEnclosingCodeFence(rawOutput);
+  if (expectedCount <= 1) return [clean.trim()];
+
+  // 1. Prefer structured [[pN]] markers if present
+  MARKER_LINE_RE.lastIndex = 0;
+  if (MARKER_LINE_RE.test(clean)) {
+    const parser = createIncrementalBatchParser(expectedCount, { mode: "markers" });
+    parser.finalize(clean);
+    if (parser.getMissingIndices().length === 0) {
+      return parser.getItems();
+    }
+  }
+
+  // 2. Fallback to legacy %%% separator
   const parts = clean.split(/\n?\s*%%%\s*\n?/).map((s) => s.trim());
   if (parts.length === expectedCount) return parts;
   return null;
@@ -302,6 +426,49 @@ async function translateDeepL(texts, providerCfg, { from, to, signal }) {
   return (data.translations || []).map((t) => decodeHtmlNewlines(t.text));
 }
 
+async function consumeSseDeltaStream(res, extractDelta, onDelta, extractNonStreamFallback) {
+  const ctype = String(res.headers?.get?.("content-type") || "").toLowerCase();
+  if (!res.body?.getReader || (ctype && ctype.includes("application/json") && !ctype.includes("text/event-stream"))) {
+    const data = await res.json();
+    const out = extractNonStreamFallback ? extractNonStreamFallback(data) : "";
+    if (out && typeof onDelta === "function") onDelta(out, out);
+    return String(out || "").trim();
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let full = "";
+
+  const processLine = (line) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("data:")) return;
+    const payload = trimmed.slice(5).trim();
+    if (!payload || payload === "[DONE]") return;
+    try {
+      const json = JSON.parse(payload);
+      const delta = extractDelta(json);
+      if (delta) {
+        full += delta;
+        if (typeof onDelta === "function") onDelta(delta, full);
+      }
+    } catch {
+      // Ignore partial / heartbeat SSE payloads
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() || "";
+    for (const line of lines) processLine(line);
+  }
+  if (buffer.trim()) processLine(buffer);
+  return full.trim();
+}
+
 async function callOpenAiCompatible(providerCfg, messages, { signal, onDelta } = {}) {
   const isAzure = providerCfg.type === "azure-openai";
   const url = isAzure
@@ -338,99 +505,115 @@ async function callOpenAiCompatible(providerCfg, messages, { signal, onDelta } =
     throw new Error(`HTTP ${res.status}: ${errText.slice(0, 240)}`);
   }
 
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let full = "";
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("data:")) continue;
-      const payload = trimmed.slice(5).trim();
-      if (payload === "[DONE]") continue;
-      try {
-        const json = JSON.parse(payload);
-        const delta = json?.choices?.[0]?.delta?.content || "";
-        if (delta) {
-          full += delta;
-          onDelta(delta, full);
-        }
-      } catch {
-        // Ignore partial non-JSON lines
-      }
-    }
-  }
-  return full.trim();
-}
-
-async function callClaude(providerCfg, systemPrompt, userContent, { signal }) {
-  if (!providerCfg.apiKey) throw new Error("请先在设置页配置 Anthropic Claude API Key");
-  const data = await fetchJsonWithRetry(
-    providerCfg.apiUrl || "https://api.anthropic.com/v1/messages",
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": providerCfg.apiKey,
-        "anthropic-version": "2023-06-01",
-        "anthropic-dangerous-direct-browser-access": "true",
-      },
-      body: JSON.stringify({
-        model: providerCfg.model || "claude-3-5-haiku-latest",
-        max_tokens: Number(providerCfg.maxTokens) || 4096,
-        temperature: Number(providerCfg.temperature ?? 0),
-        system: systemPrompt,
-        messages: [{ role: "user", content: userContent }],
-      }),
-    },
-    { signal, timeoutMs: Number(providerCfg.timeoutMs) || 45000 },
+  return consumeSseDeltaStream(
+    res,
+    (json) => json?.choices?.[0]?.delta?.content || "",
+    onDelta,
+    (data) => data?.choices?.[0]?.message?.content || "",
   );
-  return (data.content || [])
-    .filter((b) => b.type === "text")
-    .map((b) => b.text)
-    .join("")
-    .trim();
 }
 
-async function callGemini(providerCfg, systemPrompt, parts, { signal }) {
+async function callClaude(providerCfg, systemPrompt, userContent, { signal, onDelta } = {}) {
+  if (!providerCfg.apiKey) throw new Error("请先在设置页配置 Anthropic Claude API Key");
+  const url = providerCfg.apiUrl || "https://api.anthropic.com/v1/messages";
+  const headers = {
+    "Content-Type": "application/json",
+    "x-api-key": providerCfg.apiKey,
+    "anthropic-version": "2023-06-01",
+    "anthropic-dangerous-direct-browser-access": "true",
+  };
+  const useStream = Boolean(onDelta && providerCfg.stream !== false);
+  const timeoutMs = Number(providerCfg.timeoutMs) || 45000;
+  const extractClaudeFull = (data) =>
+    (data?.content || [])
+      .filter((b) => b.type === "text")
+      .map((b) => b.text)
+      .join("")
+      .trim();
+
+  const body = JSON.stringify({
+    model: providerCfg.model || "claude-3-5-haiku-latest",
+    max_tokens: Number(providerCfg.maxTokens) || 4096,
+    temperature: Number(providerCfg.temperature ?? 0),
+    ...(useStream ? { stream: true } : {}),
+    system: systemPrompt,
+    messages: [{ role: "user", content: userContent }],
+  });
+
+  if (!useStream) {
+    const data = await fetchJsonWithRetry(url, { method: "POST", headers, body }, { signal, timeoutMs });
+    return extractClaudeFull(data);
+  }
+
+  const res = await fetch(url, { method: "POST", headers, body, signal });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`HTTP ${res.status}: ${errText.slice(0, 240)}`);
+  }
+  return consumeSseDeltaStream(
+    res,
+    (json) => (json?.type === "content_block_delta" && json?.delta?.type === "text_delta" ? json.delta.text || "" : ""),
+    onDelta,
+    extractClaudeFull,
+  );
+}
+
+async function callGemini(providerCfg, systemPrompt, parts, { signal, onDelta } = {}) {
   if (!providerCfg.apiKey) throw new Error("请先在设置页配置 Google Gemini API Key");
   const base = (providerCfg.apiUrl || "https://generativelanguage.googleapis.com/v1beta/models").replace(/\/$/, "");
-  const url = `${base}/${encodeURIComponent(providerCfg.model || "gemini-2.5-flash")}:generateContent?key=${encodeURIComponent(providerCfg.apiKey)}`;
+  const modelId = encodeURIComponent(providerCfg.model || "gemini-2.5-flash");
+  const useStream = Boolean(onDelta && providerCfg.stream !== false);
+  const url = useStream
+    ? `${base}/${modelId}:streamGenerateContent?alt=sse&key=${encodeURIComponent(providerCfg.apiKey)}`
+    : `${base}/${modelId}:generateContent?key=${encodeURIComponent(providerCfg.apiKey)}`;
   const maxTokens = Number(providerCfg.maxTokens);
-  const data = await fetchJsonWithRetry(
-    url,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: systemPrompt }] },
-        contents: [{ role: "user", parts }],
-        generationConfig: {
-          temperature: Number(providerCfg.temperature ?? 0),
-          ...(Number.isFinite(maxTokens) && maxTokens > 0 ? { maxOutputTokens: maxTokens } : {}),
-        },
-      }),
+  const timeoutMs = Number(providerCfg.timeoutMs) || 45000;
+  const extractGeminiDelta = (data) =>
+    data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+  const extractGeminiFull = (data) => extractGeminiDelta(data).trim();
+
+  const body = JSON.stringify({
+    system_instruction: { parts: [{ text: systemPrompt }] },
+    contents: [{ role: "user", parts }],
+    generationConfig: {
+      temperature: Number(providerCfg.temperature ?? 0),
+      ...(Number.isFinite(maxTokens) && maxTokens > 0 ? { maxOutputTokens: maxTokens } : {}),
     },
-    { signal, timeoutMs: Number(providerCfg.timeoutMs) || 45000 },
-  );
-  return data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("").trim() || "";
+  });
+
+  if (!useStream) {
+    const data = await fetchJsonWithRetry(
+      url,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body },
+      { signal, timeoutMs },
+    );
+    return extractGeminiFull(data);
+  }
+
+  const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body, signal });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`HTTP ${res.status}: ${errText.slice(0, 240)}`);
+  }
+  return consumeSseDeltaStream(res, extractGeminiDelta, onDelta, extractGeminiFull);
 }
 
 async function translateViaLlm(texts, providerCfg, opts) {
-  const { systemPrompt, userPrompt, isBatch } = buildLlmPrompts(texts, providerCfg, opts);
+  const isDefaultBatchTpl = !providerCfg.batchPrompt || providerCfg.batchPrompt.trim() === DEFAULT_BATCH_PROMPT.trim();
+  const wantIncrementalMarkers = Boolean(
+    texts.length > 1 && opts.onItem && isDefaultBatchTpl && providerCfg.stream !== false,
+  );
+  const { systemPrompt, userPrompt, isBatch, batchProtocol } = buildLlmPrompts(texts, providerCfg, {
+    ...opts,
+    useBatchMarkers: wantIncrementalMarkers,
+  });
 
   const runSingle = async (sys, user, onDelta) => {
     let output = "";
     if (providerCfg.type === "claude") {
-      output = await callClaude(providerCfg, sys, user, { signal: opts.signal });
+      output = await callClaude(providerCfg, sys, user, { signal: opts.signal, onDelta });
     } else if (providerCfg.type === "gemini") {
-      output = await callGemini(providerCfg, sys, [{ text: user }], { signal: opts.signal });
+      output = await callGemini(providerCfg, sys, [{ text: user }], { signal: opts.signal, onDelta });
     } else if (providerCfg.type === "chatgpt-oauth") {
       output = await callChatgptCodex({
         systemPrompt: sys,
@@ -454,13 +637,43 @@ async function translateViaLlm(texts, providerCfg, opts) {
     return output;
   };
 
-  const raw = await runSingle(systemPrompt, userPrompt, isBatch ? undefined : opts.onDelta);
-  if (!isBatch) return [raw];
+  if (!isBatch) {
+    const raw = await runSingle(systemPrompt, userPrompt, opts.onDelta);
+    if (typeof opts.onItem === "function") opts.onItem(0, raw);
+    return [raw];
+  }
+
+  const parser =
+    typeof opts.onItem === "function"
+      ? createIncrementalBatchParser(texts.length, { mode: batchProtocol, onItem: opts.onItem })
+      : null;
+
+  const raw = await runSingle(
+    systemPrompt,
+    userPrompt,
+    parser ? (_delta, full) => parser.push(full) : undefined,
+  );
+
+  if (parser) {
+    parser.finalize(raw);
+    const missing = parser.getMissingIndices();
+    if (missing.length === 0) return parser.getItems();
+
+    // Recover ONLY missing slots cleanly instead of re-translating already streamed items!
+    const items = [...parser.getItems()];
+    for (const idx of missing) {
+      const p = buildLlmPrompts([texts[idx]], providerCfg, opts);
+      const val = await runSingle(p.systemPrompt, p.userPrompt);
+      items[idx] = val;
+      opts.onItem(idx, val);
+    }
+    return items;
+  }
 
   const split = splitBatchResult(raw, texts.length);
   if (split) return split;
 
-  // Fallback: if LLM dropped delimiters, translate each segment cleanly one by one
+  // Fallback: if LLM dropped delimiters cleanly translate each segment one by one
   const fallbackResults = [];
   for (const single of texts) {
     const p = buildLlmPrompts([single], providerCfg, opts);
@@ -470,7 +683,7 @@ async function translateViaLlm(texts, providerCfg, opts) {
 }
 
 async function executeProviderTranslate(activeId, providerCfg, workingTexts, opts) {
-  const { sourceLang, targetLang, pageUrl, config, articleContext, signal, onDelta } = opts;
+  const { sourceLang, targetLang, pageUrl, config, articleContext, signal, onDelta, onItem } = opts;
   const type = providerCfg.type || activeId;
 
   if (type === "google-free") {
@@ -499,6 +712,7 @@ async function executeProviderTranslate(activeId, providerCfg, workingTexts, opt
       articleContext,
       signal,
       onDelta,
+      onItem,
     });
   }
   throw new Error(`不支持的服务类型: ${type}`);
@@ -507,7 +721,7 @@ async function executeProviderTranslate(activeId, providerCfg, workingTexts, opt
 export async function translateTextsWithMeta(
   texts,
   config,
-  { providerId, scene = "webpage", pageUrl = "", articleContext = null, from, to, signal, onDelta } = {},
+  { providerId, scene = "webpage", pageUrl = "", articleContext = null, from, to, signal, onDelta, onItem } = {},
 ) {
   const activeId = providerId || resolveSceneProviderId(config, scene);
   const providerCfg = config.providers?.[activeId];
@@ -538,6 +752,14 @@ export async function translateTextsWithMeta(
       articleContext,
       signal,
       onDelta,
+      onItem: piiTokens
+        ? (idx, txt) => {
+            if (typeof onItem === "function") {
+              const [restored] = restorePiiBatch([txt], [piiTokens[idx]]);
+              onItem(idx, restored);
+            }
+          }
+        : onItem,
     });
   } catch (primaryErr) {
     const fallbackId = providerCfg.fallbackService;
@@ -556,6 +778,14 @@ export async function translateTextsWithMeta(
         articleContext,
         signal,
         onDelta,
+        onItem: piiTokens
+          ? (idx, txt) => {
+              if (typeof onItem === "function") {
+                const [restored] = restorePiiBatch([txt], [piiTokens[idx]]);
+                onItem(idx, restored);
+              }
+            }
+          : onItem,
       });
     } else {
       throw primaryErr;

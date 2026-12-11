@@ -1,7 +1,8 @@
 /**
- * Unified Site Rules Engine (260+ Built-in Rules + 1.35.4_0 General Defaults)
- * Supports `matches`, `excludeMatches`, `selectorMatches`, `additional*` merge semantics,
- * `likePreSelectors`, `excludeSelectorsRegexes`, `mutationExcludeSelectors`, and remote/user layers.
+ * Unified Site Rules Engine (650+ Built-in Rules: Full 1.35.4_0 Web Corpus + Hand-Tuned Layers)
+ * Supports `matches`, `excludeMatches`, `selectorMatches` (including selector-only rules), `additional*`,
+ * `remove*` merge semantics, `likePreSelectors`, `mixedMode`, `globalAttributes`, `excludeTags`/`stayOriginalTags`,
+ * `ignoreRichSelectors`, `mouseHoverExcludeSelectors`, `noTranslateRegexp`, and remote/user overrides.
  */
 
 import { EXTRACTED_GENERAL_DEFAULTS, GENERATED_SITE_RULES } from "./builtin-rules-generated.js";
@@ -15,11 +16,25 @@ const ADDITIONAL_FIELD_MAP = Object.freeze({
   additionalInlineSelectors: "extraInlineSelectors",
   additionalShadowRootSelectors: "shadowRootSelectors",
   additionalMutationExcludeSelectors: "mutationExcludeSelectors",
+  additionalMouseHoverExcludeSelectors: "mouseHoverExcludeSelectors",
+  additionalLikePreSelectors: "likePreSelectors",
+  additionalIgnoreRichSelectors: "ignoreRichSelectors",
+  additionalExcludeSelectorsRegexes: "excludeSelectorsRegexes",
   additionalInjectedCss: "injectedCss",
   additionalGlobalStyles: "globalStyles",
   additionalInitialGlobalAttributes: "initialGlobalAttributes",
   additionalGlossaries: "glossaries",
   additionalSelectors: "selectors",
+});
+
+const REMOVE_FIELD_MAP = Object.freeze({
+  removeExcludeSelectors: "excludeSelectors",
+  removeStayOriginalSelectors: "stayOriginalSelectors",
+  removeAtomicBlockSelectors: "atomicBlockSelectors",
+  removeExtraBlockSelectors: "extraBlockSelectors",
+  removeExcludeTags: "excludeTags",
+  removeStayOriginalTags: "stayOriginalTags",
+  removeInjectedCss: "injectedCss",
 });
 
 const DEFAULT_EXCLUDE_TAGS = [
@@ -37,13 +52,13 @@ export const CURATED_HAND_TUNED_RULES = [
     id: "github",
     matches: ["github.com", "gist.github.com"],
     mainFrameSelector: "main, .repository-content",
-    excludeSelectors: [
+    additionalExcludeSelectors: [
       "pre", "code", ".blob-code", ".react-code-text", ".CodeMirror",
       ".commit-tease-sha", ".js-navigation-open[data-pjax]", ".author", ".user-mention",
       "[data-testid='breadcrumbs']", ".file-info",
     ],
-    stayOriginalSelectors: [".user-mention", ".commit-link", "relative-time"],
-    globalStyles: {
+    additionalStayOriginalSelectors: [".user-mention", ".commit-link", "relative-time"],
+    additionalGlobalStyles: {
       ".TimelineItem-body .Link--primary": "-webkit-line-clamp: unset;",
     },
   },
@@ -51,7 +66,7 @@ export const CURATED_HAND_TUNED_RULES = [
     id: "gitlab",
     matches: ["gitlab.com", "*.gitlab.io"],
     mainFrameSelector: "main, #content-body",
-    excludeSelectors: ["pre", "code", ".code", ".file-holder", ".commit-sha-group"],
+    additionalExcludeSelectors: ["pre", "code", ".code", ".file-holder", ".commit-sha-group"],
   },
   {
     id: "reddit",
@@ -166,40 +181,40 @@ export const CURATED_HAND_TUNED_RULES = [
     id: "wikipedia",
     matches: ["*.wikipedia.org", "*.wiktionary.org", "*.wikibooks.org"],
     mainFrameSelector: "#content, #bodyContent",
-    excludeSelectors: [
+    additionalExcludeSelectors: [
       ".mw-editsection", ".mw-cite-backlink", "#p-lang-btn", "#right-navigation",
       "#p-associated-pages", ".vector-header", ".lazy-image-placeholder",
       ".interlanguage-link", ".mw-interlanguage-selector", ".vector-dropdown-content",
       "math", "code", "pre",
     ],
-    stayOriginalSelectors: [".chemf", ".mwe-math-element", "[role='math']", ".nowrap", ".reference"],
+    additionalStayOriginalSelectors: [".chemf", ".mwe-math-element", "[role='math']", ".nowrap", ".reference"],
   },
   {
     id: "liquipedia",
     matches: ["liquipedia.net", "*.liquipedia.net"],
     mainFrameSelector: "#bodyContent, .mw-body",
-    excludeSelectors: [".carousel-item", ".mw-editsection", "code", "pre"],
-    stayOriginalSelectors: [".flag"],
+    additionalExcludeSelectors: [".carousel-item", ".mw-editsection", "code", "pre"],
+    additionalStayOriginalSelectors: [".flag"],
   },
   {
     id: "arxiv",
     matches: ["arxiv.org", "ar5iv.labs.arxiv.org"],
     mainFrameSelector: "#abs, article, main",
-    excludeSelectors: ["math", ".ltx_Math", ".ltx_equation", ".ltx_equationgroup", ".MathJax", "mjx-container", "pre", "code"],
+    additionalExcludeSelectors: ["math", ".ltx_Math", ".ltx_equation", ".ltx_equationgroup", ".MathJax", "mjx-container", "pre", "code"],
   },
   {
     id: "hackernews",
     matches: ["news.ycombinator.com"],
     mainFrameSelector: "#hnmain",
-    selectors: [".titleline > a", ".commtext", ".toptext"],
-    excludeSelectors: [".sitebit", ".hnuser", ".age", ".score", "code", "pre"],
+    additionalSelectors: [".titleline > a", ".commtext", ".toptext"],
+    additionalExcludeSelectors: [".sitebit", ".hnuser", ".age", ".score", "code", "pre"],
   },
   {
     id: "stackoverflow",
     matches: ["stackoverflow.com", "*.stackexchange.com", "superuser.com", "serverfault.com", "askubuntu.com"],
     mainFrameSelector: "#mainbar",
-    excludeSelectors: ["pre", "code", ".post-tag", ".user-details", ".relativetime"],
-    globalStyles: {
+    additionalExcludeSelectors: ["pre", "code", ".post-tag", ".user-details", ".relativetime"],
+    additionalGlobalStyles: {
       ".s-post-summary--content-excerpt": "-webkit-line-clamp: unset;",
     },
   },
@@ -207,20 +222,20 @@ export const CURATED_HAND_TUNED_RULES = [
     id: "mdn",
     matches: ["developer.mozilla.org"],
     mainFrameSelector: "main#content",
-    excludeSelectors: ["pre", "code", ".code-example", ".bc-table"],
+    additionalExcludeSelectors: ["pre", "code", ".code-example", ".bc-table"],
   },
   {
     id: "medium",
     matches: ["medium.com", "*.medium.com", "towardsdatascience.com"],
     mainFrameSelector: "article, main",
-    excludeSelectors: ["pre", "code"],
+    additionalExcludeSelectors: ["pre", "code"],
   },
   {
     id: "substack",
     matches: ["*.substack.com", "substack.com"],
     mainFrameSelector: "article, .post, main",
-    excludeSelectors: ["pre", "code"],
-    globalStyles: {
+    additionalExcludeSelectors: ["pre", "code"],
+    additionalGlobalStyles: {
       ".reader2-clamp-lines": "max-height: unset; -webkit-line-clamp: unset;",
       "[class*='clamp-']": "max-height: unset; -webkit-line-clamp: unset;",
     },
@@ -229,61 +244,61 @@ export const CURATED_HAND_TUNED_RULES = [
     id: "devto",
     matches: ["dev.to"],
     mainFrameSelector: "article, #main-content",
-    excludeSelectors: ["pre", "code", ".crayons-tag"],
+    additionalExcludeSelectors: ["pre", "code", ".crayons-tag"],
   },
   {
     id: "lobsters",
     matches: ["lobste.rs"],
     mainFrameSelector: "#inside",
-    excludeSelectors: [".domain", ".byline", ".tag", "code", "pre"],
+    additionalExcludeSelectors: [".domain", ".byline", ".tag", "code", "pre"],
   },
   {
     id: "huggingface",
     matches: ["huggingface.co"],
     mainFrameSelector: "main",
-    excludeSelectors: ["pre", "code", ".font-mono"],
+    additionalExcludeSelectors: ["pre", "code", ".font-mono"],
   },
   {
     id: "npm-pypi",
     matches: ["www.npmjs.com", "npmjs.com", "pypi.org"],
     mainFrameSelector: "main, #readme, .project-description",
-    excludeSelectors: ["pre", "code", ".package-name"],
+    additionalExcludeSelectors: ["pre", "code", ".package-name"],
   },
   {
     id: "notion",
     matches: ["www.notion.so", "notion.so", "*.notion.site"],
     mainFrameSelector: ".notion-page-content, main",
-    excludeSelectors: [".notion-code-block", "code", "pre"],
+    additionalExcludeSelectors: [".notion-code-block", "code", "pre"],
   },
   {
     id: "discord",
     matches: ["discord.com"],
     mainFrameSelector: "main, [class*='chatContent']",
-    selectors: ["[id^='message-content-']"],
-    excludeSelectors: ["pre", "code", "[class*='username']"],
-    likePreSelectors: ["[id^='message-content-']"],
+    additionalSelectors: ["[id^='message-content-']"],
+    additionalExcludeSelectors: ["pre", "code", "[class*='username']"],
+    additionalLikePreSelectors: ["[id^='message-content-']"],
     isTransformPreTagNewLine: true,
   },
   {
     id: "slack",
     matches: ["app.slack.com"],
     mainFrameSelector: ".c-virtual_list__scroll_container",
-    selectors: [".p-rich_text_section"],
-    excludeSelectors: ["pre", "code", ".c-mrkdwn__code"],
+    additionalSelectors: [".p-rich_text_section"],
+    additionalExcludeSelectors: ["pre", "code", ".c-mrkdwn__code"],
   },
   {
     id: "telegram",
     matches: ["web.telegram.org"],
     mainFrameSelector: ".messages-container, .MessageList",
-    selectors: [".text-content", ".translatable-message"],
-    excludeSelectors: ["pre", "code", ".message-time"],
+    additionalSelectors: [".text-content", ".translatable-message"],
+    additionalExcludeSelectors: ["pre", "code", ".message-time"],
   },
   {
     id: "gmail",
     matches: ["mail.google.com"],
     mainFrameSelector: "div[role='main']",
-    excludeSelectors: ["pre", "code", ".gD", ".g3"],
-    globalStyles: {
+    additionalExcludeSelectors: ["pre", "code", ".gD", ".g3"],
+    additionalGlobalStyles: {
       "[role='listitem'] > div": "height: auto !important; white-space: unset !important;",
     },
   },
@@ -291,44 +306,44 @@ export const CURATED_HAND_TUNED_RULES = [
     id: "bbc",
     matches: ["www.bbc.com", "www.bbc.co.uk"],
     mainFrameSelector: "article, main",
-    excludeSelectors: ["time"],
+    additionalExcludeSelectors: ["time"],
   },
   {
     id: "nytimes",
     matches: ["www.nytimes.com", "nytimes.com"],
     mainFrameSelector: "article, main",
-    excludeSelectors: ["time"],
+    additionalExcludeSelectors: ["time"],
   },
   {
     id: "reuters",
     matches: ["www.reuters.com", "reuters.com"],
     mainFrameSelector: "article, main",
-    excludeSelectors: ["time"],
+    additionalExcludeSelectors: ["time"],
   },
   {
     id: "guardian",
     matches: ["www.theguardian.com"],
     mainFrameSelector: "article, main",
-    excludeSelectors: ["time"],
+    additionalExcludeSelectors: ["time"],
   },
   {
     id: "verge-techcrunch",
     matches: ["www.theverge.com", "techcrunch.com", "arstechnica.com", "www.wired.com"],
     mainFrameSelector: "article, main",
-    excludeSelectors: ["time", "pre", "code"],
+    additionalExcludeSelectors: ["time", "pre", "code"],
   },
   {
     id: "bloomberg-wsj",
     matches: ["www.bloomberg.com", "www.wsj.com", "www.ft.com", "www.economist.com"],
     mainFrameSelector: "article, main",
-    excludeSelectors: ["time"],
+    additionalExcludeSelectors: ["time"],
   },
   {
     id: "quora",
     matches: ["www.quora.com", "*.quora.com"],
     mainFrameSelector: "main, .q-box",
-    excludeSelectors: ["pre", "code"],
-    globalStyles: {
+    additionalExcludeSelectors: ["pre", "code"],
+    additionalGlobalStyles: {
       ".qu-truncateLines--3": "-webkit-line-clamp: unset;",
     },
   },
@@ -336,8 +351,8 @@ export const CURATED_HAND_TUNED_RULES = [
     id: "producthunt",
     matches: ["www.producthunt.com"],
     mainFrameSelector: "main",
-    excludeSelectors: ["code", "pre"],
-    globalStyles: {
+    additionalExcludeSelectors: ["code", "pre"],
+    additionalGlobalStyles: {
       "h5 + p": "height: unset;",
       ".noOfLines-1, .noOfLines-2, .noOfLines-3": "-webkit-line-clamp: unset;",
     },
@@ -346,13 +361,13 @@ export const CURATED_HAND_TUNED_RULES = [
     id: "docs-frameworks",
     matches: ["*.readthedocs.io", "*.gitbook.io", "docs.python.org", "doc.rust-lang.org", "go.dev"],
     mainFrameSelector: "main, article, .document, .markdown-section",
-    excludeSelectors: ["pre", "code", ".highlight", ".headerlink"],
+    additionalExcludeSelectors: ["pre", "code", ".highlight", ".headerlink"],
   },
   {
     id: "linear-jira-confluence",
     matches: ["linear.app", "*.atlassian.net"],
     mainFrameSelector: "main, #main-content, [data-testid='issue.views.issue-base.foundation.summary.heading']",
-    excludeSelectors: ["pre", "code", ".code-block"],
+    additionalExcludeSelectors: ["pre", "code", ".code-block"],
   },
 ];
 
@@ -513,7 +528,7 @@ export function mergeSiteRules(base, ...overrides) {
     if (!rule || typeof rule !== "object") continue;
 
     for (const [key, value] of Object.entries(rule)) {
-      if (value === undefined || key in ADDITIONAL_FIELD_MAP) continue;
+      if (value === undefined || key in ADDITIONAL_FIELD_MAP || key in REMOVE_FIELD_MAP || key === "additionalMainFrameSelector") continue;
       const existing = result[key];
       if (isPlainObject(existing) && isPlainObject(value)) {
         result[key] = { ...existing, ...value };
@@ -524,6 +539,11 @@ export function mergeSiteRules(base, ...overrides) {
       } else {
         result[key] = value;
       }
+    }
+
+    if (Array.isArray(rule.additionalMainFrameSelector) && rule.additionalMainFrameSelector.length) {
+      const addStr = rule.additionalMainFrameSelector.join(", ");
+      result.mainFrameSelector = result.mainFrameSelector ? `${result.mainFrameSelector}, ${addStr}` : addStr;
     }
 
     for (const [key, value] of Object.entries(rule)) {
@@ -546,16 +566,29 @@ export function mergeSiteRules(base, ...overrides) {
       }
       result[target] = next;
     }
+
+    for (const [key, value] of Object.entries(rule)) {
+      const target = REMOVE_FIELD_MAP[key];
+      if (!target || !Array.isArray(value) || !Array.isArray(result[target])) continue;
+      const removeSet = new Set(value.map((item) => (typeof item === "string" ? item : JSON.stringify(item))));
+      result[target] = result[target].filter((item) => {
+        const sig = typeof item === "string" ? item : JSON.stringify(item);
+        return !removeSet.has(sig);
+      });
+    }
   }
   return result;
 }
 
 function matchesRuleEntry(url, rule, doc = null) {
-  if (!rule || !rule.matches?.length) return false;
-  if (!matchUrlPattern(url, rule.matches)) return false;
+  if (!rule) return false;
+  const hasMatches = Array.isArray(rule.matches) && rule.matches.length > 0;
+  const hasSelectorMatches = Array.isArray(rule.selectorMatches) && rule.selectorMatches.length > 0;
+  if (!hasMatches && !hasSelectorMatches) return false;
+  if (hasMatches && !matchUrlPattern(url, rule.matches)) return false;
   if (rule.excludeMatches?.length && matchUrlPattern(url, rule.excludeMatches)) return false;
 
-  if (Array.isArray(rule.selectorMatches) && rule.selectorMatches.length > 0) {
+  if (hasSelectorMatches) {
     if (!doc || typeof doc.querySelector !== "function") return false;
     return rule.selectorMatches.some((sel) => {
       try {
@@ -605,15 +638,21 @@ export function findSiteRule(url, customRules = [], remoteRules = [], doc = null
 }
 
 const KNOWN_VALID_RULE_ARRAY_FIELDS = [
-  "matches", "excludeMatches", "selectorMatches", "selectors", "containerSelectors",
-  "excludeSelectors", "additionalExcludeSelectors", "excludeSelectorsRegexes",
-  "stayOriginalSelectors", "additionalStayOriginalSelectors",
-  "atomicBlockSelectors", "additionalAtomicBlockSelectors",
+  "matches", "excludeMatches", "selectorMatches", "selectors", "additionalSelectors", "containerSelectors",
+  "additionalMainFrameSelector",
+  "excludeSelectors", "additionalExcludeSelectors", "removeExcludeSelectors",
+  "excludeSelectorsRegexes", "additionalExcludeSelectorsRegexes",
+  "stayOriginalSelectors", "additionalStayOriginalSelectors", "removeStayOriginalSelectors",
+  "atomicBlockSelectors", "additionalAtomicBlockSelectors", "removeAtomicBlockSelectors",
   "extraInlineSelectors", "additionalExtraInlineSelectors",
-  "extraBlockSelectors", "additionalExtraBlockSelectors",
-  "likePreSelectors", "shadowRootSelectors", "additionalShadowRootSelectors",
+  "extraBlockSelectors", "additionalExtraBlockSelectors", "removeExtraBlockSelectors",
+  "ignoreRichSelectors", "additionalIgnoreRichSelectors",
+  "likePreSelectors", "additionalLikePreSelectors",
+  "shadowRootSelectors", "additionalShadowRootSelectors",
   "mutationExcludeSelectors", "additionalMutationExcludeSelectors",
-  "injectedCss", "additionalInjectedCss", "excludeTags", "stayOriginalTags",
+  "mouseHoverExcludeSelectors", "additionalMouseHoverExcludeSelectors",
+  "injectedCss", "additionalInjectedCss", "removeInjectedCss", "immediatelyInjectedCss",
+  "excludeTags", "removeExcludeTags", "stayOriginalTags", "removeStayOriginalTags",
   "inlineTags", "allBlockTags", "excludeRegexps", "noTranslateRegexp",
 ];
 
@@ -642,8 +681,10 @@ export function validateSiteRules(input) {
       errors.push(`${prefix}: expected JSON object.`);
       return;
     }
-    if (!Array.isArray(rule.matches) || rule.matches.length === 0 || rule.matches.some((m) => typeof m !== "string" || !m.trim())) {
-      errors.push(`${prefix}.matches: must be a non-empty array of URL pattern strings.`);
+    const hasMatches = Array.isArray(rule.matches) && rule.matches.length > 0 && rule.matches.every((m) => typeof m === "string" && m.trim());
+    const hasSelectorMatches = Array.isArray(rule.selectorMatches) && rule.selectorMatches.length > 0 && rule.selectorMatches.every((m) => typeof m === "string" && m.trim());
+    if (!hasMatches && !hasSelectorMatches) {
+      errors.push(`${prefix}.matches: must be a non-empty array of URL pattern strings (or selectorMatches).`);
     }
     for (const field of KNOWN_VALID_RULE_ARRAY_FIELDS) {
       if (rule[field] === undefined) continue;
@@ -651,7 +692,7 @@ export function validateSiteRules(input) {
         errors.push(`${prefix}.${field}: must be an array of strings.`);
       }
     }
-    for (const regexField of ["excludeSelectorsRegexes", "excludeRegexps", "noTranslateRegexp"]) {
+    for (const regexField of ["excludeSelectorsRegexes", "additionalExcludeSelectorsRegexes", "excludeRegexps", "noTranslateRegexp"]) {
       if (!Array.isArray(rule[regexField])) continue;
       for (const pat of rule[regexField]) {
         try {
@@ -661,7 +702,7 @@ export function validateSiteRules(input) {
         }
       }
     }
-    for (const objField of ["globalStyles", "additionalGlobalStyles", "initialGlobalAttributes", "additionalInitialGlobalAttributes"]) {
+    for (const objField of ["globalStyles", "additionalGlobalStyles", "initialGlobalAttributes", "additionalInitialGlobalAttributes", "globalAttributes", "mixedMode"]) {
       if (rule[objField] !== undefined && !isPlainObject(rule[objField])) {
         errors.push(`${prefix}.${objField}: must be a plain object.`);
       }

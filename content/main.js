@@ -20,6 +20,7 @@ import { setUiLocaleOverride } from "../shared/i18n.js";
 import { detectPageLanguage, isSameLang } from "../shared/lang.js";
 import { matchUrlPattern } from "../shared/site-rules.js";
 import { PageTranslator } from "./translator.js";
+import { resolveHoverTranslatableElement } from "./dom-walker.js";
 import { UiOverlay } from "./ui-overlay.js";
 import { SelectionTranslator } from "./selection-translator.js";
 import { ScreenshotAreaTranslator } from "./screenshot-area.js";
@@ -168,24 +169,70 @@ export async function runContentMain() {
     }
   };
 
+  const frameToken = Math.random().toString(36).slice(2);
   let manualDisabledKey = null;
   let lastAutoCheckKey = routeKey(location.href);
   let autoStartInFlight = false;
   let toggleQueue = Promise.resolve();
 
+  const syncTopFrameBridge = (partialState) => {
+    if (window !== window.top) return;
+    rpcCall("syncTopFrameState", partialState).catch(() => {});
+  };
+
+  const canTranslateInFrame = () => {
+    if (window === window.top) return true;
+    const rule = resolveMergedSiteRule(location.href, {
+      customRules: config.customSiteRules || [],
+      remoteRules,
+      doc: document,
+    });
+    if (rule?.useIframePostMessage === false || rule?.enableDeepFrameTranslatePage === false) {
+      return false;
+    }
+    return true;
+  };
+
   const checkAutoTranslate = async () => {
     if (translator.active || autoStartInFlight) return;
     const key = routeKey(location.href);
     if (manualDisabledKey === key) return;
-    if (!shouldAutoTranslatePage(location.href, config, document, remoteRules)) return;
+
+    const topFrameState =
+      window !== window.top && canTranslateInFrame()
+        ? await rpcCall("queryTabFrameState").catch(() => null)
+        : null;
+    const inheritTopActive = Boolean(topFrameState?.active === true);
+    if (!inheritTopActive && !shouldAutoTranslatePage(location.href, config, document, remoteRules)) {
+      return;
+    }
 
     autoStartInFlight = true;
     try {
       config = await rpcCall("getConfig").catch(() => config);
       if (translator.active || manualDisabledKey === routeKey(location.href)) return;
-      if (!shouldAutoTranslatePage(location.href, config, document, remoteRules)) return;
-      await translator.start(config);
+      if (!inheritTopActive && !shouldAutoTranslatePage(location.href, config, document, remoteRules)) {
+        return;
+      }
+      const startCfg = inheritTopActive
+        ? {
+            ...config,
+            ...(topFrameState.mode ? { translationMode: topFrameState.mode } : {}),
+            ...(topFrameState.area ? { translationArea: topFrameState.area } : {}),
+            ...(topFrameState.mask !== undefined ? { translationMask: topFrameState.mask } : {}),
+          }
+        : config;
+      await translator.start(startCfg, {
+        articleContext: topFrameState?.articleContext || null,
+      });
       syncUi(translator);
+      syncTopFrameBridge({
+        active: true,
+        mode: config.translationMode,
+        area: config.translationArea,
+        mask: Boolean(config.translationMask),
+        articleContext: translator.articleContext || null,
+      });
     } finally {
       autoStartInFlight = false;
     }
@@ -193,6 +240,10 @@ export async function runContentMain() {
 
   const translator = new PageTranslator(rpcCall, {
     onLoadingChange: (loading) => ui.setLoading(loading),
+    onContextReady: (ctx) => {
+      syncTopFrameBridge({ articleContext: ctx });
+      broadcastToFrames("syncFrameState", { articleContext: ctx });
+    },
     onUrlChange: (newHref, reason) => {
       const nextKey = routeKey(newHref);
       if (nextKey !== lastAutoCheckKey) {
@@ -242,8 +293,7 @@ export async function runContentMain() {
   }
 
   function broadcastToFrames(action, payload = {}) {
-    if (window !== window.top) return;
-    rpcCall("broadcastToTabFrames", { action, payload }).catch(() => {});
+    rpcCall("broadcastToTabFrames", { action, payload, senderFrameToken: frameToken }).catch(() => {});
   }
 
   function handleTogglePage(syncFrames = true) {
@@ -252,7 +302,22 @@ export async function runContentMain() {
       const active = await translator.toggle(config);
       manualDisabledKey = active ? null : routeKey(location.href);
       syncUi(translator);
-      if (syncFrames) broadcastToFrames("syncFrameState", { active });
+      syncTopFrameBridge({
+        active,
+        mode: config.translationMode,
+        area: config.translationArea,
+        mask: Boolean(config.translationMask),
+        articleContext: translator.articleContext || null,
+      });
+      if (syncFrames) {
+        broadcastToFrames("syncFrameState", {
+          active,
+          mode: config.translationMode,
+          area: config.translationArea,
+          mask: Boolean(config.translationMask),
+          articleContext: translator.articleContext || null,
+        });
+      }
       return active;
     };
     const next = toggleQueue.then(run, run);
@@ -268,6 +333,7 @@ export async function runContentMain() {
     }));
     translator.setMode(nextMode);
     syncUi(translator);
+    syncTopFrameBridge({ mode: nextMode });
     if (syncFrames) broadcastToFrames("syncFrameState", { mode: nextMode });
   }
 
@@ -279,6 +345,7 @@ export async function runContentMain() {
     }));
     translator.setArea(nextArea);
     syncUi(translator);
+    syncTopFrameBridge({ area: nextArea });
     if (syncFrames) broadcastToFrames("syncFrameState", { area: nextArea });
   }
 
@@ -290,6 +357,7 @@ export async function runContentMain() {
     }));
     translator.setMask(nextMask);
     syncUi(translator);
+    syncTopFrameBridge({ mask: nextMask });
     if (syncFrames) broadcastToFrames("syncFrameState", { mask: nextMask });
   }
 
@@ -379,17 +447,40 @@ export async function runContentMain() {
     }
   });
 
-  // Mouse Hover Paragraph Translation (modifier tap OR direct-hover mode)
-  let lastHovered = null;
+  // Mouse Hover Paragraph Translation (modifier tap OR direct-hover mode across arbitrary DOM & Shadow DOM)
+  let lastHoverLeaf = null;
   let directHoverTimer = null;
   let lastDirectBlock = null;
+
+  const extractPointerLeaf = (ev) => {
+    const path = typeof ev?.composedPath === "function" ? ev.composedPath() : null;
+    if (path?.length && path[0] instanceof Element) return path[0];
+    return ev?.target instanceof Element ? ev.target : null;
+  };
+
+  const resolveHoverBlock = (leafEl) => {
+    if (!leafEl) return null;
+    const activeRule =
+      translator.siteRule ||
+      resolveMergedSiteRule(location.href, {
+        customRules: config.customSiteRules || [],
+        remoteRules,
+        doc: document,
+      });
+    return resolveHoverTranslatableElement(leafEl, activeRule, {
+      targetLanguage: config.targetLanguage || "zh-CN",
+      configuredPairs: config.translationLanguagePairs || [],
+      enablePreLineTranslation: config.enablePreLineTranslation !== false,
+    });
+  };
 
   document.addEventListener(
     "mousemove",
     (ev) => {
-      lastHovered = ev.target;
-      if (!directHoverActive || !(ev.target instanceof Element)) return;
-      const block = ev.target.closest("p, li, h1, h2, h3, h4, h5, h6, blockquote, td, th, dd, dt");
+      const leaf = extractPointerLeaf(ev);
+      if (leaf) lastHoverLeaf = leaf;
+      if (!directHoverActive || !leaf) return;
+      const block = resolveHoverBlock(leaf);
       if (!block || block === lastDirectBlock) return;
       lastDirectBlock = block;
       clearTimeout(directHoverTimer);
@@ -409,10 +500,10 @@ export async function runContentMain() {
       modifierChordUsed = false;
       return;
     }
-    if (!lastHovered || !(lastHovered instanceof Element)) return;
+    if (!lastHoverLeaf || !lastHoverLeaf.isConnected) return;
 
     if (!config.enableHoverTranslate) return;
-    const block = lastHovered.closest("p, li, h1, h2, h3, h4, h5, h6, blockquote, td, th, dd, dt");
+    const block = resolveHoverBlock(lastHoverLeaf);
     if (block) {
       translator.translateSingleElement(block, config, "mouseHover");
     }
@@ -481,12 +572,40 @@ export async function runContentMain() {
           return true;
         }
         case "syncFrameState": {
-          if (window === window.top) return true;
-          if (msg.active === true && !translator.active) await translator.start(config);
-          else if (msg.active === false && translator.active) translator.restore();
+          if (msg._senderFrameToken && msg._senderFrameToken === frameToken) return true;
+          if (!canTranslateInFrame()) return true;
+          if (msg.articleContext !== undefined && translator.active && !translator.articleContext) {
+            translator.articleContext = msg.articleContext;
+          }
+          if (msg.mode && config.translationMode !== msg.mode) {
+            config = { ...config, translationMode: msg.mode };
+          }
+          if (msg.area && config.translationArea !== msg.area) {
+            config = { ...config, translationArea: msg.area };
+          }
+          if (msg.mask !== undefined && Boolean(config.translationMask) !== Boolean(msg.mask)) {
+            config = { ...config, translationMask: Boolean(msg.mask) };
+          }
+          if (msg.active === true && !translator.active) {
+            manualDisabledKey = null;
+            await translator.start(config, { articleContext: msg.articleContext || null });
+          } else if (msg.active === false && translator.active) {
+            manualDisabledKey = routeKey(location.href);
+            translator.restore();
+          }
           if (msg.mode) translator.setMode(msg.mode);
           if (msg.area) translator.setArea(msg.area);
           if (msg.mask !== undefined) translator.setMask(msg.mask);
+          syncUi(translator);
+          if (window === window.top) {
+            syncTopFrameBridge({
+              active: translator.active,
+              mode: config.translationMode,
+              area: config.translationArea,
+              mask: Boolean(config.translationMask),
+              articleContext: translator.articleContext || null,
+            });
+          }
           return true;
         }
         default:

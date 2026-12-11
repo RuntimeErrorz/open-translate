@@ -946,4 +946,432 @@ console.log("18. Multi-paragraph HTML newline preservation & X/Twitter rich twee
   console.log("   OK");
 }
 
+console.log("19. Universal computed-display inline DIVs & mixed block/inline-run splitting...");
+{
+  const {
+    INLINE_RUN_CLASS,
+    isInlineLayoutDiv,
+    serializeInlineHtml,
+    shouldDescendIntoChildren,
+    splitMixedBlockInlineRuns,
+    unwrapInlineRuns,
+  } = await import("../content/dom-walker.js");
+
+  const mkNode = (tag, extra = {}) => {
+    const classes = new Set();
+    const attrs = {};
+    const node = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      isConnected: true,
+      style: {},
+      _ws: extra._ws || "normal",
+      _display: extra._display || (tag.toUpperCase() === "SPAN" || tag.toUpperCase() === "A" || tag.toUpperCase() === "CODE" ? "inline" : "block"),
+      children: [],
+      childNodes: [],
+      parentElement: null,
+      parentNode: null,
+      ownerDocument: null,
+      classList: {
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        contains: (c) => classes.has(c),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+      },
+      set className(v) {
+        classes.clear();
+        String(v || "").split(/\s+/).filter(Boolean).forEach((c) => classes.add(c));
+      },
+      get className() {
+        return Array.from(classes).join(" ");
+      },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return k in attrs ? attrs[k] : (extra.attrs?.[k] ?? null); },
+      hasAttribute(k) { return k in attrs; },
+      removeAttribute(k) { delete attrs[k]; },
+      matches: () => false,
+      closest: () => null,
+      querySelectorAll(sel) {
+        if (sel === `.${INLINE_RUN_CLASS}`) {
+          const found = [];
+          const scan = (n) => {
+            for (const c of n.children || []) {
+              if (c.classList?.contains(INLINE_RUN_CLASS)) found.push(c);
+              scan(c);
+            }
+          };
+          scan(this);
+          return found;
+        }
+        return [];
+      },
+      appendChild(ch) {
+        if (ch.parentNode && ch.parentNode !== this) {
+          ch.parentNode.childNodes = ch.parentNode.childNodes.filter((x) => x !== ch);
+          if (ch.nodeType === 1) ch.parentNode.children = ch.parentNode.children.filter((x) => x !== ch);
+        }
+        ch.parentElement = this;
+        ch.parentNode = this;
+        this.childNodes.push(ch);
+        if (ch.nodeType === 1) this.children.push(ch);
+        return ch;
+      },
+      insertBefore(newNode, refNode) {
+        if (newNode.parentNode) {
+          newNode.parentNode.childNodes = newNode.parentNode.childNodes.filter((x) => x !== newNode);
+          if (newNode.nodeType === 1) newNode.parentNode.children = newNode.parentNode.children.filter((x) => x !== newNode);
+        }
+        newNode.parentElement = this;
+        newNode.parentNode = this;
+        const idx = this.childNodes.indexOf(refNode);
+        if (idx >= 0) this.childNodes.splice(idx, 0, newNode);
+        else this.childNodes.push(newNode);
+        if (newNode.nodeType === 1) {
+          const eIdx = this.children.indexOf(refNode);
+          if (eIdx >= 0) this.children.splice(eIdx, 0, newNode);
+          else this.children.push(newNode);
+        }
+        return newNode;
+      },
+      remove() {
+        if (!this.parentNode) return;
+        this.parentNode.childNodes = this.parentNode.childNodes.filter((x) => x !== this);
+        this.parentNode.children = this.parentNode.children.filter((x) => x !== this);
+        this.parentNode = null;
+        this.parentElement = null;
+      },
+      get firstChild() { return this.childNodes[0] || null; },
+      normalize() {},
+      cloneNode() { return { nodeType: 1, tagName: this.tagName, cloneNode: () => ({}) }; },
+      get textContent() { return this.childNodes.map((c) => c.nodeType === 3 ? c.nodeValue : c.textContent).join(""); },
+      ...extra,
+    };
+    return node;
+  };
+  const mkTxt = (v) => ({ nodeType: 3, isConnected: true, nodeValue: v, textContent: v, parentElement: null, parentNode: null });
+  const mockDoc = {
+    createElement: (tag) => mkNode(tag, { ownerDocument: mockDoc, _display: tag.toUpperCase() === "SPAN" ? "inline" : "block" }),
+  };
+
+  const prevCS = globalThis.getComputedStyle;
+  try {
+    globalThis.getComputedStyle = (el) => ({
+      display: el?._display || "block",
+      whiteSpace: el?._ws || "normal",
+      float: "none",
+      position: "static",
+      visibility: "visible",
+      opacity: "1",
+    });
+
+    // 1. Inline-block DIV inside prose with zero site rule is treated as inline!
+    const tweetNoRule = mkNode("DIV", { _ws: "pre-wrap", ownerDocument: mockDoc });
+    const sp1 = mkNode("SPAN", { ownerDocument: mockDoc });
+    const a1 = mkNode("A", { attrs: { href: "/alice" }, ownerDocument: mockDoc });
+    a1.appendChild(mkTxt("@Alice"));
+    sp1.appendChild(a1);
+    const inlineDiv = mkNode("DIV", { _display: "inline-block", ownerDocument: mockDoc });
+    const a2 = mkNode("A", { attrs: { href: "/bob" }, ownerDocument: mockDoc });
+    a2.appendChild(mkTxt("@Bob"));
+    inlineDiv.appendChild(a2);
+    const sp2 = mkNode("SPAN", { ownerDocument: mockDoc });
+    sp2.appendChild(mkTxt(" First sentence.\n\nSecond paragraph."));
+    tweetNoRule.appendChild(sp1);
+    tweetNoRule.appendChild(inlineDiv);
+    tweetNoRule.appendChild(sp2);
+
+    assert.equal(isInlineLayoutDiv(inlineDiv, tweetNoRule), true);
+    assert.equal(shouldDescendIntoChildren(tweetNoRule, []), false);
+    const ser = serializeInlineHtml(tweetNoRule, { preserveNewlines: true });
+    assert.equal(ser.tagMap.length, 2);
+    assert.ok(ser.serializedText.includes('<span id="0">@Alice</span>'));
+    assert.ok(ser.serializedText.includes('<span id="1">@Bob</span>'));
+    assert.ok(ser.serializedText.includes("First sentence.\n\nSecond paragraph."));
+
+    // 2. Inline-block toolbar buttons WITHOUT prose context still descend independently!
+    const toolbar = mkNode("DIV", { ownerDocument: mockDoc });
+    const btn1 = mkNode("DIV", { _display: "inline-block", ownerDocument: mockDoc });
+    btn1.appendChild(mkTxt("Save"));
+    const btn2 = mkNode("DIV", { _display: "inline-block", ownerDocument: mockDoc });
+    btn2.appendChild(mkTxt("Cancel"));
+    toolbar.appendChild(btn1);
+    toolbar.appendChild(btn2);
+    assert.equal(isInlineLayoutDiv(btn1, toolbar), false);
+    assert.equal(shouldDescendIntoChildren(toolbar, []), true);
+
+    // 3. Mixed block + bare text + inline <code>/<a> wraps runs cleanly and unwraps on restore
+    const li = mkNode("LI", { ownerDocument: mockDoc });
+    const codeEl = mkNode("CODE", { ownerDocument: mockDoc });
+    codeEl.appendChild(mkTxt("flag"));
+    const ulChild = mkNode("UL", { ownerDocument: mockDoc });
+    const subLi = mkNode("LI", { ownerDocument: mockDoc });
+    subLi.appendChild(mkTxt("Nested bullet"));
+    ulChild.appendChild(subLi);
+    li.appendChild(mkTxt("Parent list text with "));
+    li.appendChild(codeEl);
+    li.appendChild(mkTxt(" continues"));
+    li.appendChild(ulChild);
+    li.appendChild(mkTxt(" and trailing conclusion."));
+
+    assert.equal(shouldDescendIntoChildren(li, []), true);
+    assert.equal(splitMixedBlockInlineRuns(li, { minTextCount: 2 }), true);
+    const runs = li.children.filter((c) => c.classList.contains(INLINE_RUN_CLASS));
+    assert.equal(runs.length, 2);
+    assert.equal(runs[0].textContent, "Parent list text with flag continues");
+    assert.equal(runs[1].textContent, " and trailing conclusion.");
+
+    unwrapInlineRuns(li);
+    assert.equal(li.children.filter((c) => c.classList.contains(INLINE_RUN_CLASS)).length, 0);
+    assert.equal(li.textContent, "Parent list text with flag continuesNested bullet and trailing conclusion.");
+  } finally {
+    globalThis.getComputedStyle = prevCS;
+  }
+  console.log("   OK");
+}
+
+console.log("20. 650+ 1.35.4_0 web rule parity, universal hover resolver, & incremental LLM SSE streaming...");
+{
+  const { BUILTIN_SITE_RULES, resolveMergedSiteRule, validateSiteRules } = await import("../shared/site-rules.js");
+  const {
+    isExcludedElement,
+    isTranslatableText,
+    resolveHoverTranslatableElement,
+    serializeInlineHtml,
+  } = await import("../content/dom-walker.js");
+  const {
+    buildLlmPrompts,
+    createIncrementalBatchParser,
+    splitBatchResult,
+    translateTextsWithMeta,
+  } = await import("../background/providers.js");
+  const { mergeConfig } = await import("../shared/constants.js");
+
+  // 1. Validate entire 650+ builtin web rules corpus & special 1.35.4_0 rule semantics
+  assert.ok(BUILTIN_SITE_RULES.length >= 600, `Expected 600+ builtin rules, got ${BUILTIN_SITE_RULES.length}`);
+  const corpusValidation = validateSiteRules(BUILTIN_SITE_RULES);
+  assert.equal(corpusValidation.ok, true, `Corpus errors: ${corpusValidation.errors.join("; ")}`);
+
+  const simpreadRule = resolveMergedSiteRule("https://example.org/post/1", {
+    doc: { querySelector: (sel) => (String(sel).includes("simpread") ? {} : null) },
+  });
+  assert.equal(simpreadRule.id, "simpread");
+
+  const shopeeRule = resolveMergedSiteRule("https://shopee.tw/item/1");
+  assert.equal(shopeeRule.excludeTags.includes("PRE"), false);
+
+  const mastodonRule = resolveMergedSiteRule("https://mastodon.social/@dev", {
+    doc: { querySelector: (sel) => (sel === "div#mastodon" ? {} : null) },
+  });
+  assert.ok(mastodonRule.globalAttributes?.["[class='notranslate app-holder']"]);
+
+  const githubRule = resolveMergedSiteRule("https://github.com/org/repo");
+  assert.ok(githubRule.excludeSelectors.length >= 40);
+
+  // 2. ignoreRichSelectors & noTranslateRegexp & allowNotranslate
+  assert.equal(isTranslatableText("•••", 2, [/•••/]), false);
+  const fakePre = {
+    nodeType: 1,
+    tagName: "DIV",
+    isContentEditable: false,
+    classList: { contains: (c) => c === "notranslate" },
+    getAttribute: () => null,
+    closest: () => null,
+    matches: () => false,
+  };
+  assert.equal(isExcludedElement(fakePre, [], [], { allowNotranslate: false }), true);
+  assert.equal(isExcludedElement(fakePre, [], [], { allowNotranslate: true }), false);
+
+  const hashA = {
+    nodeType: 1,
+    tagName: "A",
+    attrs: { href: "/hashtag/ai" },
+    hasAttribute: () => false,
+    getAttribute(k) { return this.attrs[k] ?? null; },
+    matches: (sel) => String(sel).includes("hashtag"),
+    closest: () => null,
+    childNodes: [{ nodeType: 3, nodeValue: "#AI" }],
+  };
+  const igWrap = {
+    nodeType: 1,
+    tagName: "DIV",
+    hasAttribute: () => false,
+    getAttribute: () => null,
+    matches: () => false,
+    childNodes: [{ nodeType: 3, nodeValue: "Discussion about " }, hashA],
+  };
+  const igSer = serializeInlineHtml(igWrap, { ignoreRichSelectors: ["a[href^='/hashtag/']"] });
+  assert.equal(igSer.tagMap.length, 0);
+  assert.equal(igSer.serializedText, "Discussion about #AI");
+
+  // 3. Universal resolveHoverTranslatableElement (custom DIV + Shadow DOM + mouseHoverExcludeSelectors)
+  const mkDom = (tag, extra = {}) => ({
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    isConnected: true,
+    children: [],
+    childNodes: [],
+    parentElement: null,
+    attrs: extra.attrs || {},
+    classList: { contains: (c) => (extra.classes || []).includes(c) },
+    hasAttribute: (k) => k in (extra.attrs || {}),
+    getAttribute: (k) => extra.attrs?.[k] ?? null,
+    matches: (sel) => {
+      if (extra.id && sel === `#${extra.id}`) return true;
+      if (extra.matchesFn) return extra.matchesFn(sel);
+      return false;
+    },
+    closest: extra.closestFn || function (sel) {
+      let c = this;
+      while (c) {
+        if (c.matches?.(sel)) return c;
+        c = c.parentElement;
+      }
+      return null;
+    },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getRootNode() { return extra.rootNode || null; },
+    get textContent() { return this.childNodes.map((n) => (n.nodeType === 3 ? n.nodeValue : n.textContent)).join(""); },
+    appendChild(n) {
+      n.parentElement = this;
+      this.childNodes.push(n);
+      if (n.nodeType === 1) this.children.push(n);
+      return n;
+    },
+  });
+  const mkT = (v) => ({ nodeType: 3, nodeValue: v, textContent: v });
+  const prevHoverCS = globalThis.getComputedStyle;
+  try {
+    globalThis.getComputedStyle = (el) => ({
+      display: el.tagName === "SPAN" ? "inline" : "block",
+      whiteSpace: "normal",
+      float: "none",
+      position: "static",
+      visibility: "visible",
+      opacity: "1",
+    });
+    const bodyBox = mkDom("BODY");
+    const feedCard = mkDom("DIV", { id: "cardFeed" });
+    const tweetDiv = mkDom("DIV", { id: "tweetCard" });
+    const innerSpan = mkDom("SPAN");
+    innerSpan.appendChild(mkT("Custom div paragraph translatable via hover!"));
+    const excludedBadge = mkDom("SPAN", { matchesFn: (s) => s === "#user-name" });
+    excludedBadge.appendChild(mkT("Author Name"));
+    tweetDiv.appendChild(innerSpan);
+    feedCard.appendChild(tweetDiv);
+    feedCard.appendChild(excludedBadge);
+    bodyBox.appendChild(feedCard);
+
+    assert.equal(resolveHoverTranslatableElement(innerSpan, null), tweetDiv);
+    assert.equal(
+      resolveHoverTranslatableElement(excludedBadge, { mouseHoverExcludeSelectors: ["#user-name"] }),
+      null,
+    );
+  } finally {
+    globalThis.getComputedStyle = prevHoverCS;
+  }
+
+  // 4. IncrementalBatchParser + buildLlmPrompts markers + OpenAI/Claude/Gemini SSE streaming + partial recovery
+  const streamedEvents = [];
+  const parser = createIncrementalBatchParser(2, {
+    mode: "markers",
+    onItem: (idx, txt) => streamedEvents.push([idx, txt]),
+  });
+  parser.push("[[p0]]\n第一段完整内容\n");
+  assert.deepEqual(streamedEvents, []);
+  parser.push("[[p0]]\n第一段完整内容\n[[p1]]\n第二");
+  assert.deepEqual(streamedEvents, [[0, "第一段完整内容"]]);
+  parser.finalize("[[p0]]\n第一段完整内容\n[[p1]]\n第二段结束\n[[end]]");
+  assert.deepEqual(streamedEvents, [
+    [0, "第一段完整内容"],
+    [1, "第二段结束"],
+  ]);
+  assert.deepEqual(splitBatchResult("[[p0]]\nA\n[[p1]]\nB\n[[end]]", 2), ["A", "B"]);
+  assert.ok(buildLlmPrompts(["A", "B"], {}, { to: "zh-CN", useBatchMarkers: true }).userPrompt.includes("[[p0]]"));
+
+  const mkSseStream = (chunks) =>
+    new ReadableStream({
+      start(controller) {
+        const enc = new TextEncoder();
+        for (const c of chunks) controller.enqueue(enc.encode(c));
+        controller.close();
+      },
+    });
+
+  const prevLlmFetch = globalThis.fetch;
+  try {
+    // OpenAI SSE partial emission + missing slot single fallback recovery
+    let openaiCalls = 0;
+    const partialOpenai = [];
+    globalThis.fetch = async () => {
+      openaiCalls += 1;
+      if (openaiCalls === 1) {
+        return new Response(
+          mkSseStream([
+            'data: {"choices":[{"delta":{"content":"[[p0]]\\n首段已流式到达\\n[[p1]]\\n"}}]}\n\n',
+            "data: [DONE]\n\n",
+          ]),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        );
+      }
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: "补全的第二段" } }] }) };
+    };
+    const oaiCfg = mergeConfig({
+      providers: {
+        openai: { apiKey: "test-key", apiUrl: "https://api.example.com/v1/chat/completions", stream: true },
+      },
+    });
+    // Wait: when slot 1 was started as empty `[[p1]]\n` without content, finalize sees slot 1 missing and recovers ONLY slot 1!
+    const oaiRes = await translateTextsWithMeta(["First paragraph", "Second paragraph"], oaiCfg, {
+      providerId: "openai",
+      to: "zh-CN",
+      onItem: (idx, text) => partialOpenai.push({ idx, text }),
+    });
+    assert.equal(openaiCalls, 2);
+    assert.deepEqual(oaiRes.translations, ["首段已流式到达", "补全的第二段"]);
+    assert.equal(partialOpenai[0].idx, 0);
+    assert.equal(partialOpenai[0].text, "首段已流式到达");
+
+    // Claude SSE streaming
+    const partialClaude = [];
+    globalThis.fetch = async () =>
+      new Response(
+        mkSseStream([
+          'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"[[p0]]\\n克劳德首段\\n[[p1]]\\n"}}\n\n',
+          'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"克劳德次段\\n[[end]]"}}\n\n',
+        ]),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      );
+    const claudeCfg = mergeConfig({ providers: { claude: { apiKey: "test-key", stream: true } } });
+    const claudeRes = await translateTextsWithMeta(["First", "Second"], claudeCfg, {
+      providerId: "claude",
+      to: "zh-CN",
+      onItem: (idx, text) => partialClaude.push({ idx, text }),
+    });
+    assert.deepEqual(claudeRes.translations, ["克劳德首段", "克劳德次段"]);
+    assert.equal(partialClaude.length, 2);
+
+    // Gemini SSE streaming
+    const partialGemini = [];
+    globalThis.fetch = async () =>
+      new Response(
+        mkSseStream([
+          'data: {"candidates":[{"content":{"parts":[{"text":"[[p0]]\\n双子首段\\n[[p1]]\\n"}]}}]}\n\n',
+          'data: {"candidates":[{"content":{"parts":[{"text":"双子次段\\n[[end]]"}]}}]}\n\n',
+        ]),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      );
+    const gemCfg = mergeConfig({ providers: { gemini: { apiKey: "test-key", stream: true } } });
+    const gemRes = await translateTextsWithMeta(["First", "Second"], gemCfg, {
+      providerId: "gemini",
+      to: "zh-CN",
+      onItem: (idx, text) => partialGemini.push({ idx, text }),
+    });
+    assert.deepEqual(gemRes.translations, ["双子首段", "双子次段"]);
+    assert.equal(partialGemini.length, 2);
+  } finally {
+    globalThis.fetch = prevLlmFetch;
+  }
+  console.log("   OK");
+}
+
 console.log("\nALL TESTS PASSED!");

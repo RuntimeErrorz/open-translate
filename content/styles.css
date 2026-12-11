@@ -86,10 +86,21 @@ html[data-bf-position="before"] .bf-translate-block-wrapper {
   white-space: pre-wrap !important;
 }
 
-html[data-bf-state="dual"] [data-bf-clamp-unlocked="1"] {
+[data-bf-clamp-unlocked="1"] {
   -webkit-line-clamp: unset !important;
   line-clamp: unset !important;
+  text-overflow: unset !important;
   max-height: unset !important;
+}
+
+[data-bf-height-unlocked="1"] {
+  height: auto !important;
+  max-height: unset !important;
+}
+
+[data-bf-nowrap-unlocked="1"] {
+  white-space: normal !important;
+  text-overflow: unset !important;
 }
 
 /* Loading spinner */

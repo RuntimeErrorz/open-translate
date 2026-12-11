@@ -12,11 +12,15 @@
 
 import { detectLang, isSameLang, normalizeLang } from "../shared/lang.js";
 
+const CORE_EXCLUDE_TAGS = new Set([
+  "SCRIPT", "STYLE", "NOSCRIPT", "SVG", "G", "PATH", "MATH", "CANVAS",
+  "IFRAME", "VIDEO", "AUDIO", "IMG", "PICTURE", "INPUT", "TEXTAREA",
+  "SELECT", "OPTION", "OBJECT", "EMBED", "TITLE", "LINK", "META", "BASE",
+]);
+
 const EXCLUDE_TAGS = new Set([
-  "SCRIPT", "STYLE", "NOSCRIPT", "CODE", "PRE", "KBD", "SAMP", "VAR",
-  "SVG", "G", "PATH", "MATH", "CANVAS", "IFRAME", "VIDEO", "AUDIO",
-  "IMG", "PICTURE", "INPUT", "TEXTAREA", "SELECT", "OPTION",
-  "OBJECT", "EMBED", "TITLE", "LINK", "META", "BASE", "RT", "RP", "WBR",
+  ...CORE_EXCLUDE_TAGS,
+  "CODE", "PRE", "KBD", "SAMP", "VAR", "RT", "RP", "WBR",
 ]);
 
 const MEDIA_OR_CONTROL_TAGS = new Set([
@@ -29,6 +33,18 @@ const CONTAINER_BLOCK_TAGS = new Set([
   "UL", "OL", "DL", "TABLE", "THEAD", "TBODY", "TFOOT", "TR", "FORM", "FIELDSET",
   "P", "H1", "H2", "H3", "H4", "H5", "H6", "LI", "BLOCKQUOTE", "TD", "TH", "DT", "DD",
   "FIGCAPTION", "DETAILS", "SUMMARY", "FIGURE",
+]);
+
+const NON_SPLITTING_DIV_DISPLAYS = new Set([
+  "inline", "inline-block", "inline-flex", "inline-grid", "contents", "ruby", "ruby-text",
+]);
+
+const BLOCK_FLOW_DISPLAYS = new Set([
+  "block", "flex", "grid", "table", "table-row", "table-cell", "list-item",
+]);
+
+const BLOCK_RUN_EXCLUDE_TAGS = new Set([
+  "IFRAME", "VIDEO", "AUDIO", "CANVAS", "INPUT", "TEXTAREA", "SELECT", "OPTION", "OBJECT", "EMBED", "PRE", "SCRIPT", "STYLE", "NOSCRIPT",
 ]);
 
 const PRESERVED_INLINE_TAGS = new Set([
@@ -47,6 +63,7 @@ export const WALKED_ATTR = "data-bf-walked";
 export const QUEUED_ATTR = "data-bf-queued";
 export const TRANSLATED_ATTR = "data-bf-translated";
 export const WRAPPER_CLASS = "bf-translate-wrapper";
+export const INLINE_RUN_CLASS = "bf-inline-run";
 
 export function hasTranslationBoundaryAncestor(el, seen = null) {
   let cur = el;
@@ -102,13 +119,29 @@ function collectUniqueSelectorTargets(root, selectors = []) {
   return targets;
 }
 
-export function isTranslatableText(text, minTextCount = 2) {
+function compileRegexList(list) {
+  if (!Array.isArray(list) || !list.length) return [];
+  const compiled = [];
+  for (const pat of list) {
+    try {
+      if (pat) compiled.push(new RegExp(pat));
+    } catch {}
+  }
+  return compiled;
+}
+
+export function isTranslatableText(text, minTextCount = 2, noTranslateRegexes = []) {
   const s = String(text || "").trim();
   if (s.length < Math.max(1, minTextCount)) return false;
   if (/^[\d\s.,:%$€£¥+\-*/=<>()[\]{}!?@#&|^~`'"\\/_—–·•…|]+$/.test(s)) return false;
   if (/^https?:\/\/\S+$/i.test(s)) return false;
   if (/^@\w+$/.test(s)) return false;
   if (/^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$/.test(s)) return false;
+  for (const re of noTranslateRegexes) {
+    try {
+      if (re.test(s)) return false;
+    } catch {}
+  }
   return true;
 }
 
@@ -233,8 +266,8 @@ export function isPreLikeElement(el, siteRule = null) {
   if (!likePre?.length || !matchesSelectorDirect(el, likePre)) return false;
   const raw = el.textContent || "";
   if (!raw.includes("\n")) return false;
-  // Preserve rich interactive markup (e.g. YouTube timestamp links) instead of flattening HTML to plain lines
-  if (el.querySelector?.("a, button, code, input")) return false;
+  // Preserve rich interactive markup (e.g. YouTube timestamp links) unless forceFormatPre is explicitly enabled
+  if (!siteRule?.forceFormatPre && el.querySelector?.("a, button, code, input")) return false;
   return true;
 }
 
@@ -269,21 +302,43 @@ export function joinPreLikeTranslation(lines, translations) {
     .join("");
 }
 
+function resolveRuleExcludeTagSet(siteRule = null) {
+  const tags = new Set(CORE_EXCLUDE_TAGS);
+  const ruleTags = Array.isArray(siteRule?.excludeTags) ? siteRule.excludeTags : Array.from(EXCLUDE_TAGS);
+  for (const t of ruleTags) tags.add(String(t || "").toUpperCase());
+  for (const t of siteRule?.removeExcludeTags || []) tags.delete(String(t || "").toUpperCase());
+  return tags;
+}
+
+function resolveRuleStayOriginalTagSet(siteRule = null) {
+  const base = Array.isArray(siteRule?.stayOriginalTags) ? siteRule.stayOriginalTags : ["CODE", "TT", "SAMP"];
+  const tags = new Set(base.map((t) => String(t || "").toUpperCase()));
+  for (const t of siteRule?.removeStayOriginalTags || []) tags.delete(String(t || "").toUpperCase());
+  return tags;
+}
+
 export function isExcludedElement(
   el,
   excludeSelectors = [],
   stayOriginalSelectors = [],
-  { allowPre = false, excludeSelectorsRegexes = [] } = {},
+  { allowPre = false, excludeSelectorsRegexes = [], excludeTagSet = EXCLUDE_TAGS, allowNotranslate = false } = {},
 ) {
   if (!el || el.nodeType !== 1) return true;
-  if (!(allowPre && el.tagName === "PRE") && EXCLUDE_TAGS.has(el.tagName)) return true;
+  if (!(allowPre && el.tagName === "PRE") && excludeTagSet.has(el.tagName)) return true;
   if (el.isContentEditable) return true;
   if (el.classList?.contains(WRAPPER_CLASS) || el.closest?.(`.${WRAPPER_CLASS}`)) return true;
-  if (el.getAttribute?.("translate") === "no" || el.classList?.contains("notranslate")) return true;
+  if (!allowNotranslate && (el.getAttribute?.("translate") === "no" || el.classList?.contains("notranslate"))) return true;
+  const closestIgnore = allowNotranslate
+    ? "svg, math, [contenteditable='true']"
+    : "svg, math, [translate='no'], .notranslate, [contenteditable='true']";
   if (allowPre && el.tagName === "PRE") {
-    if (el.closest?.("svg, math, [translate='no'], .notranslate, [contenteditable='true']")) return true;
-  } else if (el.closest?.("pre, code, svg, math, [translate='no'], .notranslate, [contenteditable='true']")) {
-    return true;
+    if (el.closest?.(closestIgnore)) return true;
+  } else {
+    const ancestorBlockTags = [];
+    if (excludeTagSet.has("PRE")) ancestorBlockTags.push("pre");
+    if (excludeTagSet.has("CODE")) ancestorBlockTags.push("code");
+    const closestSel = ancestorBlockTags.length ? `${ancestorBlockTags.join(", ")}, ${closestIgnore}` : closestIgnore;
+    if (el.closest?.(closestSel)) return true;
   }
   if (matchesAnySelector(el, excludeSelectors)) return true;
   if (matchesAnySelector(el, stayOriginalSelectors)) return true;
@@ -399,6 +454,80 @@ export function resolveTranslationRoots(doc, siteRule = null, translationArea = 
   return [body];
 }
 
+export function isInlineDisplayStyle(style) {
+  return Boolean(
+    style &&
+      NON_SPLITTING_DIV_DISPLAYS.has(style.display) &&
+      (!style.float || style.float === "none") &&
+      style.position !== "absolute" &&
+      style.position !== "fixed",
+  );
+}
+
+function hasDirectNonEmptyText(el) {
+  if (!el?.childNodes) return false;
+  for (const n of el.childNodes) {
+    if (n.nodeType === 3 && (n.nodeValue || "").trim().length > 0) return true;
+  }
+  return false;
+}
+
+function hasBlockDescendant(el, opts = {}, depth = 0) {
+  if (!el?.children?.length || depth > 4) return false;
+  const { extraInlineSelectors = [], extraBlockSelectors = [] } = opts;
+  for (const child of el.children) {
+    if (!isElementVisible(child)) continue;
+    if (matchesSelectorDirect(child, extraInlineSelectors)) continue;
+    if (matchesSelectorDirect(child, extraBlockSelectors)) return true;
+    if (CONTAINER_BLOCK_TAGS.has(child.tagName) && child.tagName !== "DIV") return true;
+    const cs = getSafeStyle(child);
+    if (child.tagName === "DIV") {
+      if (!isInlineDisplayStyle(cs)) return true;
+    } else if (cs && BLOCK_FLOW_DISPLAYS.has(cs.display)) {
+      return true;
+    }
+    if (hasBlockDescendant(child, opts, depth + 1)) return true;
+  }
+  return false;
+}
+
+const PROSE_SEMANTIC_TAGS = new Set([
+  "P", "H1", "H2", "H3", "H4", "H5", "H6", "LI", "BLOCKQUOTE", "FIGCAPTION", "DT", "DD",
+]);
+const PROSE_PHRASING_TAGS = new Set([
+  "SPAN", "EM", "STRONG", "B", "I", "MARK", "SMALL", "SUB", "SUP",
+]);
+
+function hasInlineProseContext(parent, selfEl, opts = {}) {
+  if (!parent) return false;
+  if (hasDirectNonEmptyText(parent)) return true;
+  if (PROSE_SEMANTIC_TAGS.has(parent.tagName)) return true;
+  for (const sib of parent.children || []) {
+    if (sib === selfEl) continue;
+    if (PROSE_PHRASING_TAGS.has(sib.tagName) && (sib.textContent || "").trim().length > 0 && !hasBlockDescendant(sib, opts)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isInlineLayoutDiv(
+  el,
+  parent = null,
+  { extraInlineSelectors = [], extraBlockSelectors = [], forSerialization = false } = {},
+) {
+  if (!el || el.nodeType !== 1) return false;
+  if (matchesSelectorDirect(el, extraInlineSelectors)) return true;
+  if (matchesSelectorDirect(el, extraBlockSelectors)) return false;
+  if (el.tagName !== "DIV") return false;
+  const cs = getSafeStyle(el);
+  if (!isInlineDisplayStyle(cs)) return false;
+  const opts = { extraInlineSelectors, extraBlockSelectors };
+  if (hasBlockDescendant(el, opts)) return false;
+  if (cs.display === "inline" || forSerialization) return true;
+  return hasInlineProseContext(parent, el, opts);
+}
+
 export function shouldDescendIntoChildren(
   el,
   atomicBlockSelectors = [],
@@ -411,8 +540,12 @@ export function shouldDescendIntoChildren(
   const allChildren = Array.from(el.children || []).filter((c) => !c.classList?.contains(WRAPPER_CLASS));
   if (!allChildren.length) return false;
 
+  const inlineOpts = { extraInlineSelectors, extraBlockSelectors };
   for (const child of allChildren) {
-    if (CONTAINER_BLOCK_TAGS.has(child.tagName) || matchesSelectorDirect(child, extraBlockSelectors)) {
+    if (matchesSelectorDirect(child, extraInlineSelectors)) continue;
+    if (matchesSelectorDirect(child, extraBlockSelectors)) return true;
+    if (CONTAINER_BLOCK_TAGS.has(child.tagName)) {
+      if (child.tagName === "DIV" && isInlineLayoutDiv(child, el, inlineOpts)) continue;
       return true;
     }
   }
@@ -427,20 +560,10 @@ export function shouldDescendIntoChildren(
 
   for (const child of children) {
     if (matchesSelectorDirect(child, extraInlineSelectors)) continue;
+    if (child.tagName === "DIV" && isInlineLayoutDiv(child, el, inlineOpts)) continue;
     const cs = getSafeStyle(child);
     if (cs) {
-      const d = cs.display;
-      if (
-        d === "block" ||
-        d === "flex" ||
-        d === "grid" ||
-        d === "table" ||
-        d === "table-row" ||
-        d === "table-cell" ||
-        d === "list-item"
-      ) {
-        return true;
-      }
+      if (BLOCK_FLOW_DISPLAYS.has(cs.display)) return true;
       if (cs.float && cs.float !== "none") return true;
       if (cs.position === "absolute" || cs.position === "fixed") return true;
     }
@@ -470,7 +593,26 @@ export function shouldDescendIntoChildren(
     if (!hasDirectText && textChildren.length >= 1) return true;
   }
 
-  if (!["P", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6", "FIGCAPTION", "DD", "DT"].includes(el.tagName)) {
+  const isPreWrappedProse = Boolean(
+    selfStyle && (selfStyle.whiteSpace?.startsWith("pre") || selfStyle.whiteSpace === "break-spaces"),
+  );
+  const allInlineFragments = children.every(
+    (c) =>
+      PROSE_PHRASING_TAGS.has(c.tagName) ||
+      c.tagName === "A" ||
+      c.tagName === "CODE" ||
+      (c.tagName === "DIV" && isInlineLayoutDiv(c, el, inlineOpts)),
+  );
+  const hasAdjacentSpaceInChild =
+    allInlineFragments &&
+    !children.every((c) => c.tagName === "A" || c.tagName === "BUTTON") &&
+    children.some((c) => /^ | $/.test(c.textContent || ""));
+
+  if (
+    !isPreWrappedProse &&
+    !hasAdjacentSpaceInChild &&
+    !["P", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6", "FIGCAPTION", "DD", "DT"].includes(el.tagName)
+  ) {
     const directText = Array.from(el.childNodes)
       .filter((n) => n.nodeType === 3)
       .map((n) => (n.nodeValue || "").trim())
@@ -480,6 +622,131 @@ export function shouldDescendIntoChildren(
   }
 
   return false;
+}
+
+function isBlockBoundaryForRun(node, parentEl, opts) {
+  if (!node || node.nodeType !== 1) return true;
+  if (
+    node.classList?.contains(WRAPPER_CLASS) ||
+    node.classList?.contains(INLINE_RUN_CLASS) ||
+    node.classList?.contains("bf-br-segment") ||
+    node.hasAttribute?.(WALKED_ATTR) ||
+    node.hasAttribute?.(QUEUED_ATTR)
+  ) {
+    return true;
+  }
+  if (node.shadowRoot && node.id !== "bilingual-flow-shadow-host") return true;
+  if (BLOCK_RUN_EXCLUDE_TAGS.has(node.tagName)) return true;
+  if (matchesSelectorDirect(node, opts.extraBlockSelectors)) return true;
+  if (matchesSelectorDirect(node, opts.extraInlineSelectors)) return false;
+  if (node.tagName === "DIV" && isInlineLayoutDiv(node, parentEl, opts)) return false;
+  if (CONTAINER_BLOCK_TAGS.has(node.tagName)) return true;
+  const cs = getSafeStyle(node);
+  if (cs && (BLOCK_FLOW_DISPLAYS.has(cs.display) || (cs.float && cs.float !== "none") || cs.position === "absolute" || cs.position === "fixed")) {
+    return true;
+  }
+  if (node.tagName === "SPAN" || node.tagName === "A") {
+    if (hasBlockDescendant(node, opts)) return true;
+  }
+  return false;
+}
+
+/**
+ * Wraps contiguous mixed text + inline nodes alongside block children into <span class="bf-inline-run">
+ * so prose next to nested lists, quotes, or divs is never dropped during child descent.
+ */
+export function splitMixedBlockInlineRuns(el, opts = {}) {
+  if (!el || el.nodeType !== 1 || !el.childNodes?.length) return false;
+  if (
+    el.classList?.contains(INLINE_RUN_CLASS) ||
+    el.classList?.contains("bf-br-segment") ||
+    el.classList?.contains(WRAPPER_CLASS)
+  ) {
+    return false;
+  }
+  if (!hasDirectNonEmptyText(el)) return false;
+
+  const {
+    excludeSelectors = [],
+    stayOriginalSelectors = [],
+    excludeSelectorsRegexes = [],
+    minTextCount = 2,
+  } = opts;
+  const rawNodes = Array.from(el.childNodes);
+  const runs = [];
+  let current = [];
+
+  const flush = () => {
+    if (!current.length) return;
+    const hasDirectText = current.some((n) => n.nodeType === 3 && (n.nodeValue || "").trim().length > 0);
+    if (hasDirectText) {
+      const plain = current
+        .filter((n) => {
+          if (n.nodeType === 3) return true;
+          if (n.nodeType !== 1) return false;
+          if (n.tagName === "BR") return false;
+          return !matchesAnySelector(n, excludeSelectors) && !matchesSelectorRegexes(n, excludeSelectorsRegexes);
+        })
+        .map((n) => (n.nodeType === 3 ? n.nodeValue : n.textContent) || "")
+        .join("")
+        .trim();
+      if (isTranslatableText(plain, minTextCount)) {
+        runs.push(current);
+      }
+    }
+    current = [];
+  };
+
+  for (const child of rawNodes) {
+    if (child.nodeType === 3) {
+      current.push(child);
+      continue;
+    }
+    if (child.nodeType !== 1) {
+      flush();
+      continue;
+    }
+    if (isBlockBoundaryForRun(child, el, opts)) {
+      flush();
+      continue;
+    }
+    const isInlineStayOriginal =
+      child.tagName === "CODE" ||
+      child.tagName === "TT" ||
+      child.tagName === "SAMP" ||
+      child.getAttribute?.("translate") === "no" ||
+      child.classList?.contains("notranslate") ||
+      matchesAnySelector(child, stayOriginalSelectors);
+    if (child.tagName !== "BR" && !isInlineStayOriginal && matchesAnySelector(child, excludeSelectors)) {
+      flush();
+      continue;
+    }
+    current.push(child);
+  }
+  flush();
+
+  if (!runs.length) return false;
+  const doc = el.ownerDocument || document;
+  if (!doc?.createElement || typeof el.insertBefore !== "function") return false;
+
+  for (const nodes of runs) {
+    const span = doc.createElement("span");
+    span.className = INLINE_RUN_CLASS;
+    el.insertBefore(span, nodes[0]);
+    for (const n of nodes) span.appendChild(n);
+  }
+  return true;
+}
+
+export function unwrapInlineRuns(root) {
+  if (!root?.querySelectorAll) return;
+  root.querySelectorAll(`.${INLINE_RUN_CLASS}`).forEach((run) => {
+    const parent = run.parentNode;
+    if (!parent) return;
+    while (run.firstChild) parent.insertBefore(run.firstChild, run);
+    run.remove();
+    try { parent.normalize(); } catch {}
+  });
 }
 
 /**
@@ -546,6 +813,158 @@ export function expandBrSegmentsIfNeeded(el, lineBreakMaxTextCount = 0) {
   return true;
 }
 
+function createRuleWalkerContext(siteRule = null, targetLanguage = "zh-CN", opts = {}) {
+  const {
+    translationArea = "all",
+    configuredPairs = [],
+    enablePreLineTranslation = false,
+    lineBreakMaxTextCount = 0,
+  } = opts;
+  const excludeSelectors = siteRule?.excludeSelectors || [];
+  const stayOriginalSelectors = siteRule?.stayOriginalSelectors || [];
+  const atomicBlockSelectors = siteRule?.atomicBlockSelectors || [];
+  const extraInlineSelectors = siteRule?.extraInlineSelectors || [];
+  const extraBlockSelectors = siteRule?.extraBlockSelectors || [];
+  const excludeSelectorsRegexes = siteRule?.excludeSelectorsRegexes || [];
+  const excludeTagSet = resolveRuleExcludeTagSet(siteRule);
+  const allowNotranslate = Boolean(siteRule?.allowNotranslate);
+  const minTextCount = siteRule?.paragraphMinTextCount ?? 2;
+  const noTranslateRegexes = compileRegexList([
+    ...(siteRule?.noTranslateRegexp || []),
+    ...(siteRule?.excludeRegexps || []),
+  ]);
+  const preLineActive =
+    enablePreLineTranslation &&
+    (siteRule?.isTransformPreTagNewLine === true || siteRule?.advanceTransformPreTagNewLine === true);
+  const brLimit = siteRule?.lineBreakMaxTextCount || lineBreakMaxTextCount || 0;
+
+  return {
+    translationArea,
+    targetLanguage,
+    configuredPairs,
+    excludeSelectors,
+    stayOriginalSelectors,
+    atomicBlockSelectors,
+    extraInlineSelectors,
+    extraBlockSelectors,
+    excludeSelectorsRegexes,
+    excludeTagSet,
+    allowNotranslate,
+    minTextCount,
+    noTranslateRegexes,
+    preLineActive,
+    brLimit,
+    mixedOpts: {
+      excludeSelectors,
+      stayOriginalSelectors,
+      extraInlineSelectors,
+      extraBlockSelectors,
+      excludeSelectorsRegexes,
+      minTextCount,
+    },
+    isExcluded(el, allowPre = false) {
+      return isExcludedElement(el, excludeSelectors, stayOriginalSelectors, {
+        allowPre,
+        excludeSelectorsRegexes,
+        excludeTagSet,
+        allowNotranslate,
+      });
+    },
+    canTranslateElement(el) {
+      const text = (el.innerText ?? el.textContent ?? "").trim();
+      if (!isTranslatableText(text, minTextCount, noTranslateRegexes)) return false;
+      if (isAlreadyTargetLanguage(text, targetLanguage, configuredPairs)) return false;
+      return true;
+    },
+  };
+}
+
+/**
+ * Resolves the best translatable leaf block under the pointer for mouse-hover translation,
+ * working universally across CSS layouts, rule selectors, and Shadow DOM (not just <p>/<li>).
+ */
+export function resolveHoverTranslatableElement(targetEl, siteRule = null, opts = {}) {
+  if (!targetEl || targetEl.nodeType !== 1) return null;
+  if (
+    targetEl.id === "bilingual-flow-shadow-host" ||
+    targetEl.closest?.("#bilingual-flow-shadow-host, #bf-translate-selection, #bf-translate-area-root")
+  ) {
+    return null;
+  }
+  const mouseExclude = siteRule?.mouseHoverExcludeSelectors || [];
+  if (mouseExclude.length && matchesAnySelector(targetEl, mouseExclude)) return null;
+
+  const ctx = createRuleWalkerContext(siteRule, opts.targetLanguage || "zh-CN", opts);
+  const isAcceptableHoverBlock = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.tagName === "BODY" || el.tagName === "HTML") return false;
+    if (hasTranslationBoundaryAncestor(el) || hasTranslationBoundaryDescendant(el)) return false;
+    if (mouseExclude.length && matchesAnySelector(el, mouseExclude)) return false;
+    const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
+    if (ctx.isExcluded(el, isPreLike)) return false;
+    if (!isElementVisible(el)) return false;
+    const text = (el.innerText ?? el.textContent ?? "").trim();
+    if (!text || text.length > 5000) return false;
+    return ctx.canTranslateElement(el);
+  };
+
+  if (siteRule?.selectors?.length) {
+    let bestRuleMatch = null;
+    for (const sel of siteRule.selectors) {
+      try {
+        const hit = targetEl.closest?.(sel);
+        if (hit && isAcceptableHoverBlock(hit)) {
+          if (!bestRuleMatch || bestRuleMatch.contains(hit)) bestRuleMatch = hit;
+        }
+      } catch {}
+    }
+    if (bestRuleMatch) return bestRuleMatch;
+  }
+
+  const INLINE_WALK_UP = new Set([...PROSE_PHRASING_TAGS, "A", "CODE"]);
+  const nextParentOrHost = (node) => {
+    if (node.parentElement) return node.parentElement;
+    const rn = node.getRootNode?.();
+    return rn?.host?.nodeType === 1 ? rn.host : null;
+  };
+
+  let cur = targetEl;
+  for (let depth = 0; depth < 10 && cur && cur.nodeType === 1; depth++) {
+    if (cur.tagName === "BODY" || cur.tagName === "HTML") break;
+    if (cur.classList?.contains(WRAPPER_CLASS)) return null;
+    if (hasTranslationBoundaryAncestor(cur)) return null;
+
+    const parent = nextParentOrHost(cur);
+    const parentIsStop = !parent || parent.tagName === "BODY" || parent.tagName === "HTML";
+    const curIsInlineWalk =
+      INLINE_WALK_UP.has(cur.tagName) ||
+      (cur.tagName === "DIV" && isInlineLayoutDiv(cur, parent, ctx));
+
+    if (
+      curIsInlineWalk &&
+      !parentIsStop &&
+      !shouldDescendIntoChildren(parent, ctx.atomicBlockSelectors, ctx) &&
+      !hasTranslationBoundaryAncestor(parent)
+    ) {
+      cur = parent;
+      continue;
+    }
+
+    if (isAcceptableHoverBlock(cur)) {
+      if (
+        !shouldDescendIntoChildren(cur, ctx.atomicBlockSelectors, ctx) ||
+        PROSE_SEMANTIC_TAGS.has(cur.tagName) ||
+        isPreLikeElement(cur, siteRule)
+      ) {
+        return cur;
+      }
+    }
+
+    cur = parent;
+  }
+  return null;
+}
+
 export function collectTranslatableElements(
   root = document.body,
   siteRule = null,
@@ -553,25 +972,8 @@ export function collectTranslatableElements(
   opts = {},
 ) {
   if (!root) return [];
-  const {
-    translationArea = "all",
-    onShadowRoot = null,
-    configuredPairs = [],
-    enablePreLineTranslation = false,
-    lineBreakMaxTextCount = 0,
-  } = opts;
-
-  const excludeSelectors = siteRule?.excludeSelectors || [];
-  const stayOriginalSelectors = siteRule?.stayOriginalSelectors || [];
-  const atomicBlockSelectors = siteRule?.atomicBlockSelectors || [];
-  const extraInlineSelectors = siteRule?.extraInlineSelectors || [];
-  const extraBlockSelectors = siteRule?.extraBlockSelectors || [];
-  const excludeSelectorsRegexes = siteRule?.excludeSelectorsRegexes || [];
-  const minTextCount = siteRule?.paragraphMinTextCount ?? 2;
-  const preLineActive =
-    enablePreLineTranslation &&
-    (siteRule?.isTransformPreTagNewLine === true || siteRule?.advanceTransformPreTagNewLine === true);
-  const brLimit = siteRule?.lineBreakMaxTextCount || lineBreakMaxTextCount || 0;
+  const { onShadowRoot = null } = opts;
+  const ctx = createRuleWalkerContext(siteRule, targetLanguage, opts);
 
   const results = [];
   const seen = new Set();
@@ -579,13 +981,11 @@ export function collectTranslatableElements(
   const tryAdd = (el) => {
     if (!el || seen.has(el)) return;
     if (hasTranslationBoundaryAncestor(el, seen) || hasTranslationBoundaryDescendant(el, seen)) return;
-    const isPreLike = preLineActive && isPreLikeElement(el, siteRule);
-    if (isExcludedElement(el, excludeSelectors, stayOriginalSelectors, { allowPre: isPreLike, excludeSelectorsRegexes })) return;
+    const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
+    if (ctx.isExcluded(el, isPreLike)) return;
     if (!isElementVisible(el)) return;
     if (shouldSkipRepetitiveWidget(el)) return;
-    const text = (el.innerText ?? el.textContent ?? "").trim();
-    if (!isTranslatableText(text, minTextCount)) return;
-    if (isAlreadyTargetLanguage(text, targetLanguage, configuredPairs)) return;
+    if (!ctx.canTranslateElement(el)) return;
 
     seen.add(el);
     results.push(el);
@@ -594,11 +994,11 @@ export function collectTranslatableElements(
   function walk(el) {
     if (!el || el.nodeType !== 1) return;
     if (hasTranslationBoundaryAncestor(el, seen)) return;
-    const isPreLike = preLineActive && isPreLikeElement(el, siteRule);
-    if (isExcludedElement(el, excludeSelectors, stayOriginalSelectors, { allowPre: isPreLike, excludeSelectorsRegexes })) return;
+    const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
+    if (ctx.isExcluded(el, isPreLike)) return;
     if (!isElementVisible(el)) return;
 
-    if (translationArea === "main" && el !== root && el.matches?.(MAIN_AREA_CHROME_SELECTOR)) {
+    if (ctx.translationArea === "main" && el !== root && el.matches?.(MAIN_AREA_CHROME_SELECTOR)) {
       return;
     }
 
@@ -617,12 +1017,13 @@ export function collectTranslatableElements(
     const text = (el.textContent || "").trim();
     if (!text) return;
 
-    if (shouldDescendIntoChildren(el, atomicBlockSelectors, { extraInlineSelectors, extraBlockSelectors })) {
+    if (shouldDescendIntoChildren(el, ctx.atomicBlockSelectors, ctx)) {
+      splitMixedBlockInlineRuns(el, ctx.mixedOpts);
       for (const child of Array.from(el.children)) walk(child);
       return;
     }
 
-    if (brLimit > 0 && expandBrSegmentsIfNeeded(el, brLimit)) {
+    if (ctx.brLimit > 0 && expandBrSegmentsIfNeeded(el, ctx.brLimit)) {
       for (const seg of el.querySelectorAll(":scope > .bf-br-segment")) {
         tryAdd(seg);
       }
@@ -653,26 +1054,11 @@ export async function collectTranslatableElementsAsync(
 ) {
   if (!root) return [];
   const {
-    translationArea = "all",
     onShadowRoot = null,
-    configuredPairs = [],
-    enablePreLineTranslation = false,
-    lineBreakMaxTextCount = 0,
     sliceBudgetMs = 14,
     schedulerPriority = "user-visible",
   } = opts;
-
-  const excludeSelectors = siteRule?.excludeSelectors || [];
-  const stayOriginalSelectors = siteRule?.stayOriginalSelectors || [];
-  const atomicBlockSelectors = siteRule?.atomicBlockSelectors || [];
-  const extraInlineSelectors = siteRule?.extraInlineSelectors || [];
-  const extraBlockSelectors = siteRule?.extraBlockSelectors || [];
-  const excludeSelectorsRegexes = siteRule?.excludeSelectorsRegexes || [];
-  const minTextCount = siteRule?.paragraphMinTextCount ?? 2;
-  const preLineActive =
-    enablePreLineTranslation &&
-    (siteRule?.isTransformPreTagNewLine === true || siteRule?.advanceTransformPreTagNewLine === true);
-  const brLimit = siteRule?.lineBreakMaxTextCount || lineBreakMaxTextCount || 0;
+  const ctx = createRuleWalkerContext(siteRule, targetLanguage, opts);
 
   const results = [];
   const seen = new Set();
@@ -695,13 +1081,11 @@ export async function collectTranslatableElementsAsync(
   const tryAdd = (el) => {
     if (!el || seen.has(el)) return;
     if (hasTranslationBoundaryAncestor(el, seen) || hasTranslationBoundaryDescendant(el, seen)) return;
-    const isPreLike = preLineActive && isPreLikeElement(el, siteRule);
-    if (isExcludedElement(el, excludeSelectors, stayOriginalSelectors, { allowPre: isPreLike, excludeSelectorsRegexes })) return;
+    const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
+    if (ctx.isExcluded(el, isPreLike)) return;
     if (!isElementVisible(el)) return;
     if (shouldSkipRepetitiveWidget(el)) return;
-    const text = (el.innerText ?? el.textContent ?? "").trim();
-    if (!isTranslatableText(text, minTextCount)) return;
-    if (isAlreadyTargetLanguage(text, targetLanguage, configuredPairs)) return;
+    if (!ctx.canTranslateElement(el)) return;
 
     seen.add(el);
     results.push(el);
@@ -711,11 +1095,11 @@ export async function collectTranslatableElementsAsync(
   while (stack.length > 0) {
     const el = stack.pop();
     if (!el || el.nodeType !== 1 || hasTranslationBoundaryAncestor(el, seen)) continue;
-    const isPreLike = preLineActive && isPreLikeElement(el, siteRule);
-    if (isExcludedElement(el, excludeSelectors, stayOriginalSelectors, { allowPre: isPreLike, excludeSelectorsRegexes })) continue;
+    const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
+    if (ctx.isExcluded(el, isPreLike)) continue;
     if (!isElementVisible(el)) continue;
 
-    if (translationArea === "main" && el !== root && el.matches?.(MAIN_AREA_CHROME_SELECTOR)) continue;
+    if (ctx.translationArea === "main" && el !== root && el.matches?.(MAIN_AREA_CHROME_SELECTOR)) continue;
 
     if (isPreLike) {
       tryAdd(el);
@@ -727,10 +1111,11 @@ export async function collectTranslatableElementsAsync(
       ];
       for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
     } else if ((el.textContent || "").trim()) {
-      if (shouldDescendIntoChildren(el, atomicBlockSelectors, { extraInlineSelectors, extraBlockSelectors })) {
+      if (shouldDescendIntoChildren(el, ctx.atomicBlockSelectors, ctx)) {
+        splitMixedBlockInlineRuns(el, ctx.mixedOpts);
         const kids = Array.from(el.children || []);
         for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
-      } else if (brLimit > 0 && expandBrSegmentsIfNeeded(el, brLimit)) {
+      } else if (ctx.brLimit > 0 && expandBrSegmentsIfNeeded(el, ctx.brLimit)) {
         for (const seg of el.querySelectorAll(":scope > .bf-br-segment")) tryAdd(seg);
       } else {
         tryAdd(el);
@@ -780,21 +1165,37 @@ function escapeHtmlText(str) {
 
 export function serializeInlineHtml(
   el,
-  { excludeSelectors = [], stayOriginalSelectors = [], extraInlineSelectors = [], preserveNewlines = false } = {},
+  {
+    excludeSelectors = [],
+    stayOriginalSelectors = [],
+    extraInlineSelectors = [],
+    extraBlockSelectors = [],
+    ignoreRichSelectors = [],
+    stayOriginalTags = [],
+    allowNotranslate = false,
+    preserveNewlines = false,
+  } = {},
 ) {
   const tagMap = [];
+  const stayTagSet = stayOriginalTags?.length
+    ? new Set(stayOriginalTags.map((t) => String(t || "").toUpperCase()))
+    : new Set(["CODE"]);
 
   function walk(node) {
     if (node.nodeType === 3) return escapeHtmlText(node.nodeValue || "");
     if (node.nodeType !== 1) return "";
     if (node.classList?.contains(WRAPPER_CLASS)) return "";
     if (!isElementVisible(node)) return "";
-    if (CONTAINER_BLOCK_TAGS.has(node.tagName) && !matchesSelectorDirect(node, extraInlineSelectors)) return "";
+    if (
+      CONTAINER_BLOCK_TAGS.has(node.tagName) &&
+      !isInlineLayoutDiv(node, node.parentElement, { extraInlineSelectors, extraBlockSelectors, forSerialization: true })
+    ) {
+      return "";
+    }
 
     const isStayOriginal =
-      node.tagName === "CODE" ||
-      node.getAttribute?.("translate") === "no" ||
-      node.classList?.contains("notranslate") ||
+      stayTagSet.has(node.tagName) ||
+      (!allowNotranslate && (node.getAttribute?.("translate") === "no" || node.classList?.contains("notranslate"))) ||
       matchesAnySelector(node, stayOriginalSelectors);
 
     if (isStayOriginal) {
@@ -812,6 +1213,10 @@ export function serializeInlineHtml(
 
     const tag = node.tagName;
     if (tag === "BR") return "\n";
+
+    if (ignoreRichSelectors?.length && matchesAnySelector(node, ignoreRichSelectors)) {
+      return Array.from(node.childNodes).map(walk).join("");
+    }
 
     const shouldWrap =
       tagMap.length < MAX_INLINE_TAGS &&
