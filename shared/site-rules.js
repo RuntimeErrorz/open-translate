@@ -16,6 +16,8 @@ const ADDITIONAL_FIELD_MAP = Object.freeze({
   additionalShadowRootSelectors: "shadowRootSelectors",
   additionalMutationExcludeSelectors: "mutationExcludeSelectors",
   additionalInjectedCss: "injectedCss",
+  additionalGlobalStyles: "globalStyles",
+  additionalInitialGlobalAttributes: "initialGlobalAttributes",
   additionalGlossaries: "glossaries",
   additionalSelectors: "selectors",
 });
@@ -41,6 +43,9 @@ export const CURATED_HAND_TUNED_RULES = [
       "[data-testid='breadcrumbs']", ".file-info",
     ],
     stayOriginalSelectors: [".user-mention", ".commit-link", "relative-time"],
+    globalStyles: {
+      ".TimelineItem-body .Link--primary": "-webkit-line-clamp: unset;",
+    },
   },
   {
     id: "gitlab",
@@ -74,6 +79,14 @@ export const CURATED_HAND_TUNED_RULES = [
       "code",
     ],
     additionalStayOriginalSelectors: ["[slot='authorName']", "a[href^='/u/']", "a[href^='/user/']"],
+    globalStyles: {
+      "[class*='line-clamp']": "-webkit-line-clamp: unset;",
+      "a.pointer-events-none": "pointer-events: unset;",
+      "a.absolute.inset-0": "inset: unset !important;",
+    },
+    initialGlobalAttributes: {
+      "a.inset-0": { style: "inset: unset;" },
+    },
     observeUrlChange: true,
     urlChangeDelay: 600,
   },
@@ -89,6 +102,13 @@ export const CURATED_HAND_TUNED_RULES = [
     ],
     additionalExcludeSelectors: ["[data-testid='User-Name']", "time"],
     additionalStayOriginalSelectors: ["[data-testid='User-Name']", "a[href^='/']"],
+    likePreSelectors: [
+      "[data-testid='tweetText']",
+      "[data-testid='tweetText'] *",
+      "[data-testid='longformRichTextComponent'] .longform-unstyled span[data-text]",
+    ],
+    isTransformPreTagNewLine: true,
+    advanceTransformPreTagNewLine: true,
   },
   {
     id: "youtube-web",
@@ -122,10 +142,23 @@ export const CURATED_HAND_TUNED_RULES = [
       "code",
     ],
     additionalStayOriginalSelectors: ["#author-text", "ytd-channel-name"],
+    likePreSelectors: [
+      "#description-inline-expander .yt-core-attributed-string span",
+      "#description-inline-expander yt-attributed-string",
+      "#content-text span",
+      "#content-text",
+    ],
+    isTransformPreTagNewLine: true,
     additionalInjectedCss: [
       "#video-title, h1.ytd-watch-metadata, .yt-lockup-metadata-view-model__title, .ytLockupMetadataViewModelTitle, .metadata-snippet-container { -webkit-line-clamp: unset !important; max-height: unset !important; }",
       "ytd-expander.ytd-comment-renderer { --ytd-expander-max-lines: 1000; }",
     ],
+    globalStyles: {
+      "#video-title": "-webkit-line-clamp: unset; max-height: unset;",
+      "h1.ytd-watch-metadata": "-webkit-line-clamp: unset; max-height: unset;",
+      "yt-formatted-string#video-title": "-webkit-line-clamp: unset; max-height: unset;",
+      "ytd-expander.ytd-comment-renderer": "--ytd-expander-max-lines: 1000;",
+    },
     observeUrlChange: true,
     urlChangeDelay: 1200,
   },
@@ -166,6 +199,9 @@ export const CURATED_HAND_TUNED_RULES = [
     matches: ["stackoverflow.com", "*.stackexchange.com", "superuser.com", "serverfault.com", "askubuntu.com"],
     mainFrameSelector: "#mainbar",
     excludeSelectors: ["pre", "code", ".post-tag", ".user-details", ".relativetime"],
+    globalStyles: {
+      ".s-post-summary--content-excerpt": "-webkit-line-clamp: unset;",
+    },
   },
   {
     id: "mdn",
@@ -184,6 +220,10 @@ export const CURATED_HAND_TUNED_RULES = [
     matches: ["*.substack.com", "substack.com"],
     mainFrameSelector: "article, .post, main",
     excludeSelectors: ["pre", "code"],
+    globalStyles: {
+      ".reader2-clamp-lines": "max-height: unset; -webkit-line-clamp: unset;",
+      "[class*='clamp-']": "max-height: unset; -webkit-line-clamp: unset;",
+    },
   },
   {
     id: "devto",
@@ -221,6 +261,8 @@ export const CURATED_HAND_TUNED_RULES = [
     mainFrameSelector: "main, [class*='chatContent']",
     selectors: ["[id^='message-content-']"],
     excludeSelectors: ["pre", "code", "[class*='username']"],
+    likePreSelectors: ["[id^='message-content-']"],
+    isTransformPreTagNewLine: true,
   },
   {
     id: "slack",
@@ -241,6 +283,9 @@ export const CURATED_HAND_TUNED_RULES = [
     matches: ["mail.google.com"],
     mainFrameSelector: "div[role='main']",
     excludeSelectors: ["pre", "code", ".gD", ".g3"],
+    globalStyles: {
+      "[role='listitem'] > div": "height: auto !important; white-space: unset !important;",
+    },
   },
   {
     id: "bbc",
@@ -283,12 +328,19 @@ export const CURATED_HAND_TUNED_RULES = [
     matches: ["www.quora.com", "*.quora.com"],
     mainFrameSelector: "main, .q-box",
     excludeSelectors: ["pre", "code"],
+    globalStyles: {
+      ".qu-truncateLines--3": "-webkit-line-clamp: unset;",
+    },
   },
   {
     id: "producthunt",
     matches: ["www.producthunt.com"],
     mainFrameSelector: "main",
     excludeSelectors: ["code", "pre"],
+    globalStyles: {
+      "h5 + p": "height: unset;",
+      ".noOfLines-1, .noOfLines-2, .noOfLines-3": "-webkit-line-clamp: unset;",
+    },
   },
   {
     id: "docs-frameworks",
@@ -323,6 +375,8 @@ export const GENERAL_RULE = mergeSiteRules(
     extraBlockSelectors: [],
     shadowRootSelectors: [],
     likePreSelectors: ["pre"],
+    globalStyles: {},
+    initialGlobalAttributes: {},
     mutationExcludeSelectors: [
       "[data-bf-translated]",
       ".bf-translate-wrapper",
@@ -474,7 +528,12 @@ export function mergeSiteRules(base, ...overrides) {
 
     for (const [key, value] of Object.entries(rule)) {
       const target = ADDITIONAL_FIELD_MAP[key];
-      if (!target || !Array.isArray(value)) continue;
+      if (!target) continue;
+      if (isPlainObject(value)) {
+        result[target] = { ...(isPlainObject(result[target]) ? result[target] : {}), ...value };
+        continue;
+      }
+      if (!Array.isArray(value)) continue;
       const existing = Array.isArray(result[target]) ? result[target] : [];
       const seen = new Set(existing.map((item) => (typeof item === "string" ? item : JSON.stringify(item))));
       const next = [...existing];
@@ -600,6 +659,11 @@ export function validateSiteRules(input) {
         } catch (err) {
           errors.push(`${prefix}.${regexField}: invalid RegExp "${pat}" (${err.message})`);
         }
+      }
+    }
+    for (const objField of ["globalStyles", "additionalGlobalStyles", "initialGlobalAttributes", "additionalInitialGlobalAttributes"]) {
+      if (rule[objField] !== undefined && !isPlainObject(rule[objField])) {
+        errors.push(`${prefix}.${objField}: must be a plain object.`);
       }
     }
     if (rule.translationMode !== undefined && rule.translationMode !== "dual" && rule.translationMode !== "translation") {

@@ -715,6 +715,235 @@ assert.equal(pickedOverlap.length, 1);
 commentParent.setAttribute("data-bf-walked", "1");
 const nestedWalkedPicked = await collectTranslatableElementsAsync(childSpan, overlapRule, "zh-CN");
 assert.equal(nestedWalkedPicked.length, 0);
+
+// Global styles / initialGlobalAttributes / likePreSelectors / idle scheduler / InputBox master toggle
+const { isPreLikeElement, yieldToHostScheduler } = await import("../content/dom-walker.js");
+const { InputBoxTranslator } = await import("../content/input-translator.js");
+assert.equal(typeof yieldToHostScheduler, "function");
+await yieldToHostScheduler("background", 50);
+
+assert.equal(ytRule.isTransformPreTagNewLine, true);
+assert.ok(ytRule.likePreSelectors.includes("#content-text span"));
+assert.equal(ytRule.globalStyles["ytd-expander.ytd-comment-renderer"], "--ytd-expander-max-lines: 1000;");
+assert.equal(redditRule.initialGlobalAttributes["a.inset-0"].style, "inset: unset;");
+assert.ok(redditRule.globalStyles["[class*='line-clamp']"].includes("unset"));
+
+const ytMergedWithExtra = resolveMergedSiteRule("https://www.reddit.com/r/dev/", {
+  customRules: [{ matches: ["reddit.com"], additionalGlobalStyles: { ".custom-box": "max-height: none;" } }],
+});
+assert.equal(ytMergedWithExtra.globalStyles[".custom-box"], "max-height: none;");
+assert.equal(ytMergedWithExtra.initialGlobalAttributes["a.inset-0"].style, "inset: unset;");
+
+const plainMultiComment = mkEl("span", [mkText("First line\nSecond line")]);
+const linkedMultiComment = mkEl("span", [mkText("00:15 "), mkEl("a", [mkText("Intro")], { href: "/t" }), mkText("\nPart 2")]);
+assert.equal(isPreLikeElement(plainMultiComment, { likePreSelectors: ["span"] }), true);
+assert.equal(isPreLikeElement(linkedMultiComment, { likePreSelectors: ["span"] }), false);
+
+const legacyDisabledInputCfg = mergeConfig({ enableTripleSpaceInput: false });
+assert.equal(legacyDisabledInputCfg.enableInputTranslation, false);
+const prevLoc = globalThis.location;
+globalThis.location = { href: "https://github.com/org/repo" };
+const inputTester = new InputBoxTranslator(() => {}, () => legacyDisabledInputCfg);
+assert.equal(inputTester.isEnabled(legacyDisabledInputCfg), false);
+assert.equal(inputTester.isEnabled(mergeConfig({ enableInputTranslation: true })), true);
+globalThis.location = prevLoc;
 console.log("   OK");
+
+console.log("18. Multi-paragraph HTML newline preservation & X/Twitter rich tweet structure...");
+{
+  const { encodeHtmlNewlines, decodeHtmlNewlines } = await import("../background/mt-providers.js");
+  const { shouldPreserveElementNewlines, serializeInlineHtml } = await import("../content/dom-walker.js");
+  const { applyInPlaceTextReplacement, revertInPlaceTextReplacement } = await import("../content/inplace-mapper.js");
+  const { translateTexts } = await import("../background/providers.js");
+  const { resolveMergedSiteRule } = await import("../shared/site-rules.js");
+
+  assert.equal(encodeHtmlNewlines("A\n\nB\r\nC"), "A<br><br>B<br>C");
+  assert.equal(
+    decodeHtmlNewlines('<span id="0">@Steve</span>第一段。<br><br>第二段。<br />第三段。 &lt;br&gt;'),
+    '<span id="0">@Steve</span>第一段。\n\n第二段。\n第三段。 &lt;br&gt;',
+  );
+
+  const prevGetComputedStyle = globalThis.getComputedStyle;
+  try {
+    globalThis.getComputedStyle = (el) => ({ whiteSpace: el?._ws || "normal" });
+    const preWrapEl = {
+      nodeType: 1,
+      tagName: "DIV",
+      _ws: "pre-wrap",
+      matches: () => false,
+      closest: () => null,
+      querySelector: () => null,
+    };
+    assert.equal(shouldPreserveElementNewlines(preWrapEl, null), true);
+
+    const brEl = {
+      nodeType: 1,
+      tagName: "P",
+      _ws: "normal",
+      matches: () => false,
+      closest: () => null,
+      querySelector: (sel) => (sel === "br" ? { tagName: "BR" } : null),
+    };
+    assert.equal(shouldPreserveElementNewlines(brEl, null), true);
+
+    const xRule = resolveMergedSiteRule("https://x.com/RoyPixelAI/status/2131284524415750473");
+    assert.equal(xRule.isTransformPreTagNewLine, true);
+    assert.equal(xRule.advanceTransformPreTagNewLine, true);
+    const tweetMock = {
+      nodeType: 1,
+      tagName: "DIV",
+      _ws: "normal",
+      matches: (sel) => sel === "[data-testid='tweetText']" || sel === "[data-testid='tweetText'] *",
+      closest: () => null,
+      querySelector: () => null,
+    };
+    assert.equal(shouldPreserveElementNewlines(tweetMock, xRule), true);
+  } finally {
+    globalThis.getComputedStyle = prevGetComputedStyle;
+  }
+
+  // Mock DOM nodes for X-style tweetText with @mention + div.r-xoduu5 + \n\n paragraphs
+  const mkText = (v) => ({ nodeType: 3, nodeValue: v, textContent: v });
+  const mkEl = (tag, extra = {}) => ({
+    nodeType: 1,
+    tagName: tag,
+    attrs: {},
+    hasAttribute: () => false,
+    getAttribute(k) { return this.attrs?.[k] ?? null; },
+    matches: () => false,
+    cloneNode: () => ({ nodeType: 1, tagName: tag, cloneNode: () => ({}) }),
+    childNodes: [],
+    ...extra,
+  });
+  const linkA = mkEl("A", {
+    attrs: { href: "https://x.com/SteveCortes" },
+    childNodes: [mkText("@SteveCortes")],
+  });
+  const extraDivLink = mkEl("A", {
+    attrs: { href: "https://x.com/zerohedge" },
+    childNodes: [mkText("@zerohedge")],
+  });
+  const extraDiv = mkEl("DIV", {
+    attrs: { class: "r-xoduu5" },
+    matches: (sel) => String(sel).includes("r-xoduu5"),
+    childNodes: [extraDivLink],
+  });
+  const outerSpan = mkEl("SPAN", {
+    childNodes: [
+      linkA,
+      mkText(" "),
+      extraDiv,
+      mkText(" He is close to Macron.\n\nTogether in June.\n\nDario is waiting."),
+    ],
+  });
+  const tweetRoot = mkEl("DIV", {
+    childNodes: [outerSpan],
+  });
+  const { serializedText, tagMap } = serializeInlineHtml(tweetRoot, {
+    preserveNewlines: true,
+    extraInlineSelectors: ['[data-testid="tweetText"] div.r-xoduu5'],
+  });
+  assert.equal(tagMap.length, 2);
+  assert.ok(serializedText.includes('<span id="0">@SteveCortes</span>'));
+  assert.ok(serializedText.includes('<span id="1">'));
+  assert.ok(serializedText.includes("Macron.\n\nTogether in June.\n\nDario is waiting."));
+
+  // Verify Google format=html pipeline encodes \n as <br> on request and restores \n\n on response
+  const prevFetch = globalThis.fetch;
+  let capturedBody = "";
+  try {
+    globalThis.fetch = async (url, init) => {
+      capturedBody = String(init?.body || "");
+      const params = new URLSearchParams(capturedBody);
+      assert.equal(new URL(url).searchParams.get("format"), "html");
+      const q = params.get("q") || "";
+      assert.ok(q.includes("<br><br>"), `Expected <br><br> sent to Google HTML API, got: ${q}`);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ['<span id="0">@SteveCortes</span>他与马克龙关系密切。<br><br>六月一起。<br><br>达里奥在等。 &lt;br&gt;'],
+      };
+    };
+    const out = await translateTexts(
+      ['<span id="0">@SteveCortes</span> He is close.\n\nTogether in June.\n\nDario waits.'],
+      mergeConfig({ enablePiiMasking: false }),
+      { providerId: "google-free", from: "en", to: "zh-CN" },
+    );
+    assert.equal(
+      out[0],
+      '<span id="0">@SteveCortes</span>他与马克龙关系密切。\n\n六月一起。\n\n达里奥在等。 <br>',
+    );
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+
+  // Verify fallbackWrapper in inplace-mapper adds bf-preserve-whitespace when translation has \n
+  const fakeDoc = {
+    createElement(tag) {
+      const classes = new Set();
+      const el = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        isConnected: true,
+        style: {},
+        attrs: {},
+        children: [],
+        childNodes: [],
+        className: "",
+        parentElement: null,
+        classList: {
+          add: (...c) => c.forEach((x) => classes.add(x)),
+          contains: (c) => classes.has(c),
+        },
+        setAttribute(k, v) { this.attrs[k] = v; },
+        getAttribute(k) { return this.attrs[k] ?? null; },
+        hasAttribute(k) { return k in this.attrs; },
+        removeAttribute(k) { delete this.attrs[k]; },
+        matches: () => false,
+        appendChild(ch) {
+          if (ch.nodeType === 11) {
+            for (const c of ch.children) this.appendChild(c);
+            return ch;
+          }
+          ch.parentElement = this;
+          this.children.push(ch);
+          this.childNodes.push(ch);
+          return ch;
+        },
+        remove() {},
+      };
+      return el;
+    },
+    createDocumentFragment() {
+      return {
+        nodeType: 11,
+        children: [],
+        appendChild(c) { this.children.push(c); return c; },
+      };
+    },
+    createTextNode(t) { return { nodeType: 3, isConnected: true, nodeValue: t, textContent: t, parentElement: null }; },
+  };
+  const fakeEl = fakeDoc.createElement("DIV");
+  const origA = fakeDoc.createElement("A");
+  origA.attrs.href = "https://x.com/SteveCortes";
+  const t1 = fakeDoc.createTextNode("@SteveCortes");
+  const t2 = fakeDoc.createTextNode(" First.\n\nSecond.");
+  origA.appendChild(t1);
+  fakeEl.appendChild(origA);
+  fakeEl.appendChild(t2);
+  const backup = applyInPlaceTextReplacement(
+    fakeEl,
+    '查看 <span id="0">@SteveCortes</span> 说的：\n\n第二段。\n\n第三段。',
+    [{ tag: "a", attrs: { href: "https://x.com/SteveCortes" }, originalEl: origA }],
+    "zh-CN",
+    fakeDoc,
+  );
+  assert.equal(backup.mode, "fallback-inline");
+  const innerNode = backup.fallbackWrapper?.children?.[0];
+  assert.ok(innerNode?.classList?.contains("bf-preserve-whitespace"));
+  revertInPlaceTextReplacement(fakeEl, backup);
+  assert.equal(t2.nodeValue, " First.\n\nSecond.");
+  console.log("   OK");
+}
 
 console.log("\nALL TESTS PASSED!");

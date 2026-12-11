@@ -217,6 +217,14 @@ async function getBingEdgeToken(signal, forceRefresh = false) {
   return token;
 }
 
+export function encodeHtmlNewlines(text) {
+  return String(text || "").replace(/\r?\n/g, "<br>");
+}
+
+export function decodeHtmlNewlines(text) {
+  return String(text || "").replace(/<br\s*\/?>/gi, "\n");
+}
+
 async function translateBingFreeV3(texts, from, to, signal) {
   const params = new URLSearchParams({
     "api-version": "3.0",
@@ -226,12 +234,13 @@ async function translateBingFreeV3(texts, from, to, signal) {
   const mappedFrom = from && from !== "auto" ? LANGUAGE_MAPS.bing[from] || from : "";
   if (mappedFrom) params.set("from", mappedFrom);
   const url = `https://api-edge.cognitive.microsofttranslator.com/translate?${params}`;
+  const htmlTexts = texts.map((Text) => ({ Text: encodeHtmlNewlines(Text) }));
 
   let token = await getBingEdgeToken(signal, false);
   let res = await fetch(url, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify(texts.map((Text) => ({ Text }))),
+    body: JSON.stringify(htmlTexts),
     signal,
   });
   if (res.status === 401 || res.status === 403) {
@@ -239,14 +248,17 @@ async function translateBingFreeV3(texts, from, to, signal) {
     res = await fetch(url, {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify(texts.map((Text) => ({ Text }))),
+      body: JSON.stringify(htmlTexts),
       signal,
     });
   }
   if (res.ok) {
     const data = await res.json();
     if (Array.isArray(data) && data.length === texts.length) {
-      return data.map((item, idx) => item?.translations?.[0]?.text ?? texts[idx]);
+      return data.map((item, idx) => {
+        const raw = item?.translations?.[0]?.text;
+        return typeof raw === "string" ? decodeHtmlNewlines(raw) : texts[idx];
+      });
     }
   }
 

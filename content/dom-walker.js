@@ -199,11 +199,43 @@ function matchesSelectorRegexes(el, regexList) {
   return false;
 }
 
+export function yieldToHostScheduler(priority = "background", idleTimeoutMs = 120) {
+  if (typeof globalThis.scheduler?.postTask === "function") {
+    return globalThis.scheduler.postTask(() => {}, { priority });
+  }
+  if (typeof globalThis.requestIdleCallback === "function") {
+    if (priority === "user-blocking" || priority === "user-visible") {
+      return new Promise((r) => setTimeout(r, 0));
+    }
+    return new Promise((r) => globalThis.requestIdleCallback(() => r(), { timeout: idleTimeoutMs }));
+  }
+  return new Promise((r) => setTimeout(r, 0));
+}
+
+export function shouldPreserveElementNewlines(el, siteRule = null) {
+  if (!el || el.nodeType !== 1) return false;
+  if (el.tagName === "PRE") return true;
+  if (siteRule?.likePreSelectors?.some((s) => { try { return el.matches?.(s) || el.closest?.(s); } catch { return false; } })) {
+    return true;
+  }
+  const cs = getSafeStyle(el);
+  if (cs && (cs.whiteSpace?.startsWith("pre") || cs.whiteSpace === "break-spaces")) {
+    return true;
+  }
+  if (el.querySelector?.("br")) return true;
+  return false;
+}
+
 export function isPreLikeElement(el, siteRule = null) {
   if (!el || el.nodeType !== 1) return false;
-  const likePre = siteRule?.likePreSelectors?.length ? siteRule.likePreSelectors : ["pre"];
   if (el.tagName === "PRE") return true;
-  return matchesSelectorDirect(el, likePre);
+  const likePre = siteRule?.likePreSelectors;
+  if (!likePre?.length || !matchesSelectorDirect(el, likePre)) return false;
+  const raw = el.textContent || "";
+  if (!raw.includes("\n")) return false;
+  // Preserve rich interactive markup (e.g. YouTube timestamp links) instead of flattening HTML to plain lines
+  if (el.querySelector?.("a, button, code, input")) return false;
+  return true;
 }
 
 export function splitPreLikeText(text) {
@@ -627,6 +659,7 @@ export async function collectTranslatableElementsAsync(
     enablePreLineTranslation = false,
     lineBreakMaxTextCount = 0,
     sliceBudgetMs = 14,
+    schedulerPriority = "user-visible",
   } = opts;
 
   const excludeSelectors = siteRule?.excludeSelectors || [];
@@ -706,7 +739,7 @@ export async function collectTranslatableElementsAsync(
 
     const now = typeof performance !== "undefined" ? performance.now() : Date.now();
     if (now - sliceStart >= sliceBudgetMs && stack.length > 0) {
-      await new Promise((r) => setTimeout(r, 0));
+      await yieldToHostScheduler(schedulerPriority);
       sliceStart = typeof performance !== "undefined" ? performance.now() : Date.now();
     }
   }
@@ -745,7 +778,10 @@ function escapeHtmlText(str) {
     .replace(/>/g, "&gt;");
 }
 
-export function serializeInlineHtml(el, { excludeSelectors = [], stayOriginalSelectors = [] } = {}) {
+export function serializeInlineHtml(
+  el,
+  { excludeSelectors = [], stayOriginalSelectors = [], extraInlineSelectors = [], preserveNewlines = false } = {},
+) {
   const tagMap = [];
 
   function walk(node) {
@@ -753,7 +789,7 @@ export function serializeInlineHtml(el, { excludeSelectors = [], stayOriginalSel
     if (node.nodeType !== 1) return "";
     if (node.classList?.contains(WRAPPER_CLASS)) return "";
     if (!isElementVisible(node)) return "";
-    if (CONTAINER_BLOCK_TAGS.has(node.tagName)) return "";
+    if (CONTAINER_BLOCK_TAGS.has(node.tagName) && !matchesSelectorDirect(node, extraInlineSelectors)) return "";
 
     const isStayOriginal =
       node.tagName === "CODE" ||
@@ -807,7 +843,14 @@ export function serializeInlineHtml(el, { excludeSelectors = [], stayOriginalSel
     return Array.from(node.childNodes).map(walk).join("");
   }
 
-  const serializedText = Array.from(el.childNodes).map(walk).join("").replace(/\s+/g, " ").trim();
+  const rawJoined = Array.from(el.childNodes).map(walk).join("");
+  const serializedText = preserveNewlines
+    ? rawJoined
+        .replace(/\r\n?/g, "\n")
+        .replace(/[^\S\n]+/g, " ")
+        .replace(/ *\n */g, "\n")
+        .trim()
+    : rawJoined.replace(/\s+/g, " ").trim();
   const finalSerialized =
     tagMap.length === 0
       ? serializedText.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")

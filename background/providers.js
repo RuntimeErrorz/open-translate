@@ -24,6 +24,8 @@ import { translateWithChromeAI } from "./browser-translator.js";
 import { callChatgptCodex } from "./chatgpt-oauth.js";
 import {
   buildAzureOpenAiUrl,
+  decodeHtmlNewlines,
+  encodeHtmlNewlines,
   supportsLanguagePair,
   translateWithMtProvider,
 } from "./mt-providers.js";
@@ -230,7 +232,9 @@ async function translateGoogleFree(texts, { from = "auto", to = "zh-CN", signal 
 
   const formBody = new URLSearchParams();
   for (const text of texts) {
-    const payloadText = hasHtmlTags && !spanTagRe.test(text) ? escapePlainForHtml(text) : text;
+    const payloadText = hasHtmlTags
+      ? encodeHtmlNewlines(spanTagRe.test(text) ? text : escapePlainForHtml(text))
+      : text;
     formBody.append("q", payloadText);
   }
 
@@ -248,11 +252,12 @@ async function translateGoogleFree(texts, { from = "auto", to = "zh-CN", signal 
     if (Array.isArray(data) && data.length === texts.length) {
       return data.map((item, idx) => {
         const raw = Array.isArray(item) ? item[0] : item;
-        return typeof raw === "string" ? decodeHtmlEntities(raw) : texts[idx];
+        if (typeof raw !== "string") return texts[idx];
+        return decodeHtmlEntities(hasHtmlTags ? decodeHtmlNewlines(raw) : raw);
       });
     }
     if (texts.length === 1 && Array.isArray(data) && typeof data[0] === "string") {
-      return [decodeHtmlEntities(data[0])];
+      return [decodeHtmlEntities(hasHtmlTags ? decodeHtmlNewlines(data[0]) : data[0])];
     }
   } catch (err) {
     if (signal?.aborted) throw err;
@@ -279,7 +284,7 @@ async function translateGoogleFree(texts, { from = "auto", to = "zh-CN", signal 
 async function translateDeepL(texts, providerCfg, { from, to, signal }) {
   if (!providerCfg.apiKey) throw new Error("请先在设置页配置 DeepL API Key");
   const targetLang = to === "zh-CN" ? "ZH-HANS" : to === "zh-TW" ? "ZH-HANT" : to.toUpperCase();
-  const payload = { text: texts, target_lang: targetLang, tag_handling: "html" };
+  const payload = { text: texts.map(encodeHtmlNewlines), target_lang: targetLang, tag_handling: "html" };
   if (from && from !== "auto") payload.source_lang = from.split("-")[0].toUpperCase();
 
   const data = await fetchJsonWithRetry(
@@ -294,7 +299,7 @@ async function translateDeepL(texts, providerCfg, { from, to, signal }) {
     },
     { signal, timeoutMs: Number(providerCfg.timeoutMs) || 30000 },
   );
-  return (data.translations || []).map((t) => t.text);
+  return (data.translations || []).map((t) => decodeHtmlNewlines(t.text));
 }
 
 async function callOpenAiCompatible(providerCfg, messages, { signal, onDelta } = {}) {

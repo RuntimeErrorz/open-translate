@@ -178,7 +178,7 @@
         <span class="nav-icon"><svg viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="2"/><path d="M6.5 9.5h.01M10.5 9.5h.01M14.5 9.5h.01M17.5 9.5h.01M7 14h10"/></svg></span>
         <span class="nav-label">输入框翻译</span>
         <label class="nav-switch" title="开启 / 关闭输入框翻译">
-          <input type="checkbox" id="enableTripleSpaceInput" />
+          <input type="checkbox" id="enableInputTranslation" />
           <span class="nav-slider"></span>
         </label>
       </div>
@@ -507,6 +507,10 @@
             <div class="field"><label>前导触发符号</label><input type="text" id="inputStartingKey" placeholder="//" /></div>
             <div class="field"><label>连按空格次数 (2-5)</label><input type="number" id="inputTrailingTimes" min="2" max="5" /></div>
             <div class="field"><label>长文本二次确认阈值 (字符数)</label><input type="number" id="inputConfirmLength" min="20" max="5000" /></div>
+          </div>
+          <div class="row">
+            <div class="row-info"><div class="row-title">连按空格触发输入框翻译</div></div>
+            <input type="checkbox" id="enableTripleSpaceInput" />
           </div>
           <div class="row">
             <div class="row-info"><div class="row-title">在聚焦输入框右上角显示目标语种快捷切换栏</div></div>

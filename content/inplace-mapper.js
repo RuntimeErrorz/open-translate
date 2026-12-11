@@ -273,6 +273,9 @@ export function applyInPlaceTextReplacement(
     if (targetLang) wrapper.setAttribute("lang", targetLang);
     const inner = doc.createElement("font");
     inner.className = "bf-translate-inner";
+    if (plainTranslated.includes("\n") || String(translatedText || "").includes("\n")) {
+      inner.classList.add("bf-preserve-whitespace");
+    }
     inner.appendChild(renderTranslatedIntoFragment(translatedText, tagMap, doc));
     wrapper.appendChild(inner);
     el.appendChild(wrapper);

@@ -432,6 +432,7 @@ export async function runContentMain() {
       config.floatBallPosition || "right",
     );
     syncUi(translator);
+    inputTool.syncConfig();
     searchTool.syncConfig();
     if (JSON.stringify(config.autoTranslateDomains || []) !== prevDomains) {
       manualDisabledKey = null;

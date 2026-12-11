@@ -33,8 +33,10 @@ import {
   renderTranslatedIntoFragment,
   resolveTranslationRoots,
   serializeInlineHtml,
+  shouldPreserveElementNewlines,
   splitPreLikeText,
   stripPlaceholderTags,
+  yieldToHostScheduler,
 } from "./dom-walker.js";
 import { applyInPlaceTextReplacement, revertInPlaceTextReplacement } from "./inplace-mapper.js";
 
@@ -189,6 +191,10 @@ export class PageTranslator {
     this.stylesInjected = false;
     this.siteCssEl = null;
     this.customGlobalCssEl = null;
+    this.globalStyleBackups = [];
+    this.globalAttrBackups = [];
+    this.appliedGlobalStyleSelectors = new WeakMap();
+    this.appliedGlobalAttrKeys = new WeakMap();
     this.generation = 0;
     this.inFlightBatches = 0;
     this.originalTitle = null;
@@ -216,6 +222,7 @@ export class PageTranslator {
       translatedCount,
       errorCount,
       providerId: this.activeProviderUsed || (this.config ? this._effectiveProviderId(this.config) : ""),
+      siteRuleId: this.siteRule?.id || "general",
       articleContext: this.articleContext,
     };
   }
@@ -499,6 +506,7 @@ export class PageTranslator {
 
     const area = this.config.translationArea || "all";
     const roots = resolveTranslationRoots(document, this.siteRule, area);
+    this._applyGlobalRuleAdjustments([document, ...this.shadowRoots]);
     for (const root of roots) {
       const elements = await collectTranslatableElementsAsync(
         root,
@@ -544,6 +552,7 @@ export class PageTranslator {
 
     const area = config.translationArea || "all";
     const roots = resolveTranslationRoots(document, this.siteRule, area);
+    this._applyGlobalRuleAdjustments([document, ...this.shadowRoots]);
     this._setupMutationObserver(roots);
 
     const allCollected = [];
@@ -697,6 +706,8 @@ export class PageTranslator {
       });
     } catch {}
 
+    this._revertGlobalRuleAdjustments();
+
     if (this.siteCssEl) {
       this.siteCssEl.remove();
       this.siteCssEl = null;
@@ -799,6 +810,10 @@ export class PageTranslator {
       }
       rec.clampTargets = null;
     }
+    if (rec.preFormattedAdded && rec.el?.classList) {
+      rec.el.classList.remove("bf-preformatted", "bf-preserve-whitespace");
+      rec.preFormattedAdded = false;
+    }
     if (rec.inPlaceBackup) {
       revertInPlaceTextReplacement(rec.el, rec.inPlaceBackup);
       rec.inPlaceBackup = null;
@@ -827,6 +842,7 @@ export class PageTranslator {
     return {
       excludeSelectors: this.siteRule?.excludeSelectors || [],
       stayOriginalSelectors: this.siteRule?.stayOriginalSelectors || [],
+      extraInlineSelectors: this.siteRule?.extraInlineSelectors || [],
     };
   }
 
@@ -913,6 +929,10 @@ export class PageTranslator {
       }
       rec.clampTargets = null;
     }
+    if (rec.preFormattedAdded && rec.el?.classList) {
+      rec.el.classList.remove("bf-preformatted", "bf-preserve-whitespace");
+      rec.preFormattedAdded = false;
+    }
     if (rec.inPlaceBackup) {
       revertInPlaceTextReplacement(rec.el, rec.inPlaceBackup);
       rec.inPlaceBackup = null;
@@ -929,17 +949,27 @@ export class PageTranslator {
         ? this.articleContext.terms
         : null;
 
-    if (mode === "translation" && !rec.preLines) {
+    if (mode === "translation") {
       rec.inPlaceBackup = applyInPlaceTextReplacement(
         rec.el,
         rec.translated,
-        rec.tagMap,
+        rec.preLines ? [] : rec.tagMap,
         rec.targetLang,
         document,
         this._ruleFilterOpts(),
       );
+      if (rec.preLines && rec.el?.classList && !rec.el.classList.contains("bf-preformatted")) {
+        rec.el.classList.add("bf-preformatted");
+        rec.preFormattedAdded = true;
+      } else if (!rec.preLines && (rec.preserveNewlines || rec.translated.includes("\n")) && rec.el?.classList) {
+        const ws = getComputedStyle(rec.el).whiteSpace || "";
+        if (!ws.startsWith("pre") && ws !== "break-spaces" && !rec.el.classList.contains("bf-preserve-whitespace")) {
+          rec.el.classList.add("bf-preserve-whitespace");
+          rec.preFormattedAdded = true;
+        }
+      }
       rec.el.setAttribute(TRANSLATED_ATTR, "1");
-      if (highlightTerms) {
+      if (highlightTerms && !rec.preLines) {
         const hl = applyTermHighlightsToElement(rec.el, highlightTerms);
         rec.undoHighlights = hl.undo;
       }
@@ -952,10 +982,15 @@ export class PageTranslator {
     if (rec.preLines) {
       inner.classList.add("bf-preformatted");
       inner.textContent = rec.translated;
-    } else if (rec.tagMap.length > 0) {
-      inner.appendChild(renderTranslatedIntoFragment(rec.translated, rec.tagMap));
     } else {
-      inner.textContent = stripTags(rec.translated);
+      if (rec.preserveNewlines || rec.translated.includes("\n")) {
+        inner.classList.add("bf-preserve-whitespace");
+      }
+      if (rec.tagMap.length > 0) {
+        inner.appendChild(renderTranslatedIntoFragment(rec.translated, rec.tagMap));
+      } else {
+        inner.textContent = stripTags(rec.translated);
+      }
     }
 
     if (highlightTerms && !rec.preLines) {
@@ -1137,6 +1172,8 @@ export class PageTranslator {
       this.moTimer = setTimeout(async () => {
         this.moTimer = null;
         if (!this.active || moGen !== this.generation) return;
+        await yieldToHostScheduler("background", 150);
+        if (!this.active || moGen !== this.generation) return;
         const rawSnapshot = Array.from(addedNodes);
         addedNodes.clear();
         const snapshot = rawSnapshot.filter(
@@ -1145,6 +1182,7 @@ export class PageTranslator {
             !this._hasActiveRelation(n) &&
             !rawSnapshot.some((other) => other !== n && other.isConnected && other.contains?.(n)),
         );
+        if (snapshot.length) this._applyGlobalRuleAdjustments(snapshot);
         const area = this.config?.translationArea || "all";
         const activeRoots = area === "main" ? resolveTranslationRoots(document, this.siteRule, "main") : null;
 
@@ -1161,6 +1199,7 @@ export class PageTranslator {
             enablePreLineTranslation: this.config?.enablePreLineTranslation !== false,
             lineBreakMaxTextCount: this.config?.lineBreakMaxTextCount || 0,
             strictSelectors: Boolean(this.siteRule?.selectors?.length),
+            schedulerPriority: "background",
           });
           if (!this.active || moGen !== this.generation) return;
           if (this.immediateMode) this.enqueueImmediateElements(els);
@@ -1176,6 +1215,95 @@ export class PageTranslator {
       attributes: true,
       attributeFilter: ["hidden", "aria-hidden"],
     });
+  }
+
+  _applyGlobalRuleAdjustments(roots = [document]) {
+    const globalStyles = this.siteRule?.globalStyles;
+    const initialAttrs = this.siteRule?.initialGlobalAttributes;
+    const hasStyles = globalStyles && typeof globalStyles === "object" && Object.keys(globalStyles).length > 0;
+    const hasAttrs = initialAttrs && typeof initialAttrs === "object" && Object.keys(initialAttrs).length > 0;
+    if (!hasStyles && !hasAttrs) return;
+
+    const queryTargets = (root, sel) => {
+      const out = [];
+      try {
+        if (root.nodeType === 1 && root.matches?.(sel)) out.push(root);
+        root.querySelectorAll?.(sel).forEach((el) => out.push(el));
+      } catch {}
+      return out;
+    };
+
+    for (const root of roots) {
+      if (!root) continue;
+      if (hasAttrs) {
+        for (const [sel, attrMap] of Object.entries(initialAttrs)) {
+          if (!attrMap || typeof attrMap !== "object") continue;
+          for (const el of queryTargets(root, sel)) {
+            let backed = this.appliedGlobalAttrKeys.get(el);
+            if (!backed) {
+              backed = new Set();
+              this.appliedGlobalAttrKeys.set(el, backed);
+            }
+            for (const [attr, val] of Object.entries(attrMap)) {
+              if (!backed.has(attr)) {
+                backed.add(attr);
+                const prev = el.hasAttribute(attr) ? el.getAttribute(attr) : null;
+                this.globalAttrBackups.push({ el, attr, prev });
+              }
+              if (val === null || val === undefined) el.removeAttribute(attr);
+              else el.setAttribute(attr, String(val));
+            }
+          }
+        }
+      }
+      if (hasStyles) {
+        for (const [sel, cssDecl] of Object.entries(globalStyles)) {
+          if (!cssDecl || typeof cssDecl !== "string") continue;
+          for (const el of queryTargets(root, sel)) {
+            let applied = this.appliedGlobalStyleSelectors.get(el);
+            if (!applied) {
+              applied = new Set();
+              this.appliedGlobalStyleSelectors.set(el, applied);
+            }
+            if (applied.has(sel)) continue;
+            applied.add(sel);
+            if (!this.globalStyleBackups.some((b) => b.el === el)) {
+              const prevStyle = el.hasAttribute("style") ? el.getAttribute("style") : null;
+              this.globalStyleBackups.push({ el, prevStyle });
+            }
+            const cur = (el.style?.cssText || "").trim();
+            const sep = cur && !cur.endsWith(";") ? ";" : "";
+            try {
+              el.style.cssText = `${cur}${sep}${cssDecl}`;
+            } catch {}
+          }
+        }
+      }
+    }
+  }
+
+  _revertGlobalRuleAdjustments() {
+    for (let i = this.globalStyleBackups.length - 1; i >= 0; i--) {
+      const { el, prevStyle } = this.globalStyleBackups[i];
+      if (!el?.isConnected) continue;
+      try {
+        if (prevStyle === null) el.removeAttribute("style");
+        else el.setAttribute("style", prevStyle);
+      } catch {}
+    }
+    this.globalStyleBackups = [];
+    this.appliedGlobalStyleSelectors = new WeakMap();
+
+    for (let i = this.globalAttrBackups.length - 1; i >= 0; i--) {
+      const { el, attr, prev } = this.globalAttrBackups[i];
+      if (!el?.isConnected) continue;
+      try {
+        if (prev === null) el.removeAttribute(attr);
+        else el.setAttribute(attr, prev);
+      } catch {}
+    }
+    this.globalAttrBackups = [];
+    this.appliedGlobalAttrKeys = new WeakMap();
   }
 
   _hasActiveRelation(el) {
@@ -1226,6 +1354,10 @@ export class PageTranslator {
     el.setAttribute(WALKED_ATTR, "1");
     const sourceTypography = this._measureSourceLeafTypography(el);
 
+    const preserveNewlines =
+      this.config?.enablePreLineTranslation !== false &&
+      shouldPreserveElementNewlines(el, this.siteRule);
+
     const preLineActive =
       this.config?.enablePreLineTranslation !== false &&
       (this.siteRule?.isTransformPreTagNewLine === true || this.siteRule?.advanceTransformPreTagNewLine === true) &&
@@ -1245,7 +1377,10 @@ export class PageTranslator {
       serializedText = nonEmpty.join("\n");
     } else {
       const useRich = this.config?.enableRichInlineTags !== false && this.siteRule?.enableRichTranslate !== false;
-      const filterOpts = this._ruleFilterOpts();
+      const filterOpts = {
+        ...this._ruleFilterOpts(),
+        preserveNewlines,
+      };
       ({ serializedText, tagMap } = useRich
         ? serializeInlineHtml(el, filterOpts)
         : { serializedText: (el.innerText || el.textContent || "").trim(), tagMap: [] });
@@ -1269,6 +1404,7 @@ export class PageTranslator {
       el,
       text: serializedText,
       preLines,
+      preserveNewlines,
       tagMap,
       sourceTypography,
       targetLang,

@@ -596,6 +596,7 @@ async function saveAll() {
   config.enableScreenshotArea = document.getElementById("enableScreenshotArea").checked;
   config.screenshotHoldKey = (document.getElementById("screenshotHoldKey").value.trim() || "z")[0].toLowerCase();
 
+  config.enableInputTranslation = document.getElementById("enableInputTranslation").checked;
   config.enableTripleSpaceInput = document.getElementById("enableTripleSpaceInput").checked;
   config.inputTargetLanguage = document.getElementById("inputTargetLangSel").value;
   config.inputMode = document.getElementById("inputTriggerModeSel").value || "both";
@@ -775,6 +776,7 @@ async function init() {
   document.getElementById("enableScreenshotArea").checked = config.enableScreenshotArea !== false;
   document.getElementById("screenshotHoldKey").value = config.screenshotHoldKey || "z";
 
+  document.getElementById("enableInputTranslation").checked = config.enableInputTranslation !== false;
   document.getElementById("enableTripleSpaceInput").checked = config.enableTripleSpaceInput !== false;
   document.getElementById("inputTriggerModeSel").value = config.inputMode || "both";
   document.getElementById("inputModeSel").value = config.inputTranslationMode || "translation";

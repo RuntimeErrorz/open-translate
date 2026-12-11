@@ -144,10 +144,10 @@ export const INPUT_LANGUAGE_ALIASES = {
 };
 
 export const DEFAULT_SYSTEM_PROMPT =
-  'You are a professional translation engine. Translate the input accurately and naturally into {{to}}. Preserve all inline HTML tags like <span id="0">...</span> verbatim. Do not add explanations, notes, or markdown wrappers.';
+  'You are a professional translation engine. Translate the input accurately and naturally into {{to}}. Preserve all inline HTML tags like <span id="0">...</span> and line breaks (\\n) verbatim. Do not add explanations, notes, or markdown wrappers.';
 
 export const DEFAULT_BATCH_PROMPT =
-  "Translate each numbered segment below into {{to}}. Keep the exact separator `%%%` between translated segments and return the exact same number of segments as input:\n\n{{text}}";
+  "Translate each numbered segment below into {{to}}. Keep the exact separator `%%%` between translated segments, preserve paragraph line breaks inside each segment, and return the exact same number of segments as input:\n\n{{text}}";
 
 function makePresetProvider(preset, overrides = {}) {
   return {
@@ -227,6 +227,7 @@ export const DEFAULT_CONFIG = {
   screenshotHoldKey: "z",
 
   // Input box translation
+  enableInputTranslation: true,
   enableTripleSpaceInput: true,
   inputMode: "both", // "prefix" | "trailing" | "both"
   inputTargetLanguage: "en",
@@ -650,6 +651,11 @@ export function mergeConfig(stored) {
   const base = structuredClone(DEFAULT_CONFIG);
   if (!stored || typeof stored !== "object") return base;
   const merged = { ...base, ...stored };
+
+  // Migrate legacy sidebar input toggle (which wrote enableTripleSpaceInput=false before enableInputTranslation existed)
+  if (stored.enableInputTranslation === undefined && stored.enableTripleSpaceInput === false) {
+    merged.enableInputTranslation = false;
+  }
 
   // Sync legacy selectionMode <-> selectionTriggerMode cleanly
   if (stored.selectionMode && !stored.selectionTriggerMode) {

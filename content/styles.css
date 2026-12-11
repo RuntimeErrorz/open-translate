@@ -82,6 +82,10 @@ html[data-bf-position="before"] .bf-translate-block-wrapper {
   white-space: pre-wrap !important;
 }
 
+.bf-preserve-whitespace {
+  white-space: pre-wrap !important;
+}
+
 html[data-bf-state="dual"] [data-bf-clamp-unlocked="1"] {
   -webkit-line-clamp: unset !important;
   line-clamp: unset !important;

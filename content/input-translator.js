@@ -74,11 +74,35 @@ export class InputBoxTranslator {
     this.pendingConfirmResolve = null;
   }
 
+  isEnabled(cfg = this.getConfig()) {
+    return Boolean(
+      cfg &&
+      cfg.enabled !== false &&
+      cfg.enableInputTranslation !== false &&
+      !matchUrlPattern(location.href, cfg.inputBlockUrls)
+    );
+  }
+
+  syncConfig() {
+    const cfg = this.getConfig();
+    if (!this.isEnabled(cfg) || cfg?.inputShowTargetBar === false) {
+      if (this.barHost) this.barHost.style.display = "none";
+      this._resolveConfirm(false);
+    } else if (this.activeTargetEl?.isConnected && document.activeElement && this._isEditable(document.activeElement)) {
+      this._positionBar(document.activeElement);
+    }
+  }
+
   bind() {
     this._mountTargetBar();
 
     document.addEventListener("focusin", (ev) => {
-      const el = ev.target;
+      if (!this.isEnabled()) {
+        if (this.barHost) this.barHost.style.display = "none";
+        return;
+      }
+      const pathTarget = ev.composedPath?.()?.[0];
+      const el = pathTarget instanceof Element ? pathTarget : ev.target;
       if (el instanceof Element && this._isEditable(el)) {
         this._positionBar(el);
       }
@@ -87,7 +111,7 @@ export class InputBoxTranslator {
     document.addEventListener("focusout", () => {
       setTimeout(() => {
         const ae = document.activeElement;
-        if (!ae || !this._isEditable(ae)) {
+        if (!ae || (!this._isEditable(ae) && !ae.shadowRoot?.activeElement)) {
           if (this.barHost && !this.pendingConfirmResolve) {
             this.barHost.style.display = "none";
           }
@@ -97,7 +121,7 @@ export class InputBoxTranslator {
 
     document.addEventListener("keydown", (ev) => {
       const cfg = this.getConfig();
-      if (matchUrlPattern(location.href, cfg?.inputBlockUrls)) return;
+      if (!this.isEnabled(cfg)) return;
 
       if (ev.key === "Escape" && (this.busy || this.pendingConfirmResolve)) {
         this.busy = false;
@@ -201,7 +225,7 @@ export class InputBoxTranslator {
 
   _positionBar(el) {
     const cfg = this.getConfig();
-    if (cfg?.inputShowTargetBar === false || matchUrlPattern(location.href, cfg?.inputBlockUrls)) {
+    if (!this.isEnabled(cfg) || cfg?.inputShowTargetBar === false) {
       if (this.barHost) this.barHost.style.display = "none";
       return;
     }
@@ -289,7 +313,7 @@ export class InputBoxTranslator {
   async translateActiveInput(targetEl = null) {
     if (this.busy) return;
     const cfg = this.getConfig();
-    if (matchUrlPattern(location.href, cfg?.inputBlockUrls)) return;
+    if (!this.isEnabled(cfg)) return;
     const el = targetEl || document.activeElement;
     if (!this._isEditable(el)) return;
 
