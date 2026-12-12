@@ -19,6 +19,7 @@ export class ScreenshotAreaTranslator {
     if (window !== window.top) return;
 
     document.addEventListener("keydown", (ev) => {
+      if (typeof ev?.key !== "string") return;
       const cfg = this.getConfig();
       if (!cfg?.enableScreenshotArea) return;
       const el = document.activeElement;
@@ -30,10 +31,15 @@ export class ScreenshotAreaTranslator {
     });
 
     document.addEventListener("keyup", (ev) => {
+      if (typeof ev?.key !== "string") return;
       const holdKey = String(this.getConfig()?.screenshotHoldKey || "z").toLowerCase();
       if (ev.key.toLowerCase() === holdKey) {
         this.holdKeyDown = false;
       }
+    });
+
+    window.addEventListener("blur", () => {
+      this.holdKeyDown = false;
     });
 
     document.addEventListener("mousedown", (ev) => {
