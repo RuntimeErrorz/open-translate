@@ -92,7 +92,7 @@ function formatKeyCombo(ev) {
   if (ev.altKey) mods.push("Alt");
   if (ev.shiftKey) mods.push("Shift");
   if (ev.metaKey) mods.push("Meta");
-  if (["Control", "Alt", "Shift", "Meta"].includes(ev.key)) return null;
+  if (typeof ev?.key !== "string" || ["Control", "Alt", "Shift", "Meta"].includes(ev.key)) return null;
   let key = ev.key;
   if (/^Key([A-Z])$/.test(ev.code)) key = ev.code.slice(3);
   else if (/^Digit(\d)$/.test(ev.code)) key = ev.code.slice(5);
@@ -135,7 +135,7 @@ function setupNavigation() {
   });
 
   document.addEventListener("keydown", (ev) => {
-    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
+    if ((ev.ctrlKey || ev.metaKey) && typeof ev.key === "string" && ev.key.toLowerCase() === "k") {
       ev.preventDefault();
       searchInput.focus();
       searchInput.select();
@@ -576,7 +576,8 @@ async function saveAll() {
 
   config.showFloatingBall = document.getElementById("showFloatingBall").checked;
   config.floatBallPosition = document.getElementById("floatBallPosition").value || "right";
-  config.floatBallTransparency = Number(document.getElementById("floatBallTransparency").value) || 30;
+  const rawTrans = Number(document.getElementById("floatBallTransparency").value);
+  config.floatBallTransparency = Number.isFinite(rawTrans) ? rawTrans : 30;
   config.floatBallBlockUrls = linesToArray(document.getElementById("floatBallBlockUrls").value);
 
   config.enableHoverTranslate = document.getElementById("enableHoverTranslate").checked;
@@ -620,6 +621,8 @@ async function saveAll() {
   config.userBlockUrls = linesToArray(document.getElementById("blockUrls").value);
   config.dualModeDomains = linesToArray(document.getElementById("dualDomains").value);
   config.translationOnlyDomains = linesToArray(document.getElementById("onlyDomains").value);
+  config.wholePageDomains = linesToArray(document.getElementById("wholePageDomains").value);
+  config.mainAreaDomains = linesToArray(document.getElementById("mainAreaDomains").value);
   config.alwaysTranslateLangs = csvToArray(document.getElementById("alwaysTranslateLangs").value);
   config.neverTranslateLangs = csvToArray(document.getElementById("neverTranslateLangs").value);
   config.translationLanguagePairs = parsePairsInput(document.getElementById("translationLanguagePairs").value);
@@ -754,9 +757,17 @@ async function init() {
   document.getElementById("floatBallPosition").value = config.floatBallPosition || "right";
   const transSlider = document.getElementById("floatBallTransparency");
   const transVal = document.getElementById("floatTransVal");
+  const syncSliderFill = () => {
+    const min = Number(transSlider.min) || 0;
+    const max = Number(transSlider.max) || 75;
+    const val = Number(transSlider.value) || 0;
+    const pct = Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100));
+    transSlider.style.background = `linear-gradient(to right, var(--primary) 0%, var(--primary) ${pct}%, var(--border) ${pct}%, var(--border) 100%)`;
+    transVal.textContent = String(val);
+  };
   transSlider.value = config.floatBallTransparency ?? 30;
-  transVal.textContent = transSlider.value;
-  transSlider.addEventListener("input", () => (transVal.textContent = transSlider.value));
+  syncSliderFill();
+  transSlider.addEventListener("input", syncSliderFill);
   document.getElementById("floatBallBlockUrls").value = (config.floatBallBlockUrls || []).join("\n");
 
   document.getElementById("enableHoverTranslate").checked = config.enableHoverTranslate !== false;
@@ -795,6 +806,8 @@ async function init() {
   document.getElementById("blockUrls").value = (config.userBlockUrls || []).join("\n");
   document.getElementById("dualDomains").value = (config.dualModeDomains || []).join("\n");
   document.getElementById("onlyDomains").value = (config.translationOnlyDomains || []).join("\n");
+  document.getElementById("wholePageDomains").value = (config.wholePageDomains || []).join("\n");
+  document.getElementById("mainAreaDomains").value = (config.mainAreaDomains || []).join("\n");
   document.getElementById("alwaysTranslateLangs").value = (config.alwaysTranslateLangs || []).join(", ");
   document.getElementById("neverTranslateLangs").value = (config.neverTranslateLangs || []).join(", ");
   document.getElementById("translationLanguagePairs").value = formatPairsInput(config.translationLanguagePairs);
@@ -833,6 +846,8 @@ async function init() {
   document.getElementById("debugMode").checked = Boolean(config.debug);
   document.getElementById("customGlobalCss").value = config.customGlobalCss || "";
 
+  initSegmentedControls();
+  syncAllSegmentedControls();
   updateThemePreview();
   renderExperts();
   renderGlossaries();
@@ -1031,6 +1046,34 @@ async function init() {
   });
 
   await refreshDiagnostics();
+}
+
+function syncAllSegmentedControls() {
+  document.querySelectorAll(".seg-control[data-bind]").forEach((group) => {
+    const sel = document.getElementById(group.dataset.bind);
+    if (!sel) return;
+    const val = sel.value;
+    group.querySelectorAll("button[data-val]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.val === val);
+    });
+  });
+}
+
+function initSegmentedControls() {
+  document.querySelectorAll(".seg-control[data-bind]").forEach((group) => {
+    if (group.dataset.segWired === "1") return;
+    group.dataset.segWired = "1";
+    const sel = document.getElementById(group.dataset.bind);
+    if (!sel) return;
+    group.querySelectorAll("button[data-val]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (sel.value === btn.dataset.val) return;
+        sel.value = btn.dataset.val;
+        syncAllSegmentedControls();
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    });
+  });
 }
 
 init();

@@ -6,14 +6,17 @@
   <title>Open Translate 设置</title>
   <style>
     :root {
-      --bg: #f8fafc; --surface: #ffffff; --sidebar: #fbfcfd; --border: #e5e7eb;
-      --text: #0f172a; --muted: #64748b; --primary: #4f46e5; --primary-soft: #eef2ff;
-      --danger: #dc2626; --ok: #059669; --input-bg: #ffffff;
+      --bg: #f8fafc; --surface: #ffffff; --sidebar: #fbfcfd; --border: #e2e8f0;
+      --text: #0f172a; --muted: #475569; --primary: #3a66c4; --primary-hover: #2f56ab;
+      --primary-soft: #edf3fc; --focus-ring: rgba(58, 102, 196, 0.18);
+      --pill-bg: #f1f5f9; --danger: #dc2626; --ok: #059669; --input-bg: #ffffff;
     }
     @media (prefers-color-scheme: dark) {
       :root {
         --bg: #0f172a; --surface: #1e293b; --sidebar: #141c2f; --border: #334155;
-        --text: #f8fafc; --muted: #94a3b8; --primary-soft: rgba(99, 102, 241, 0.22); --input-bg: #0f172a;
+        --text: #f8fafc; --muted: #cbd5e1; --primary: #648ee6; --primary-hover: #537fd9;
+        --primary-soft: rgba(100, 142, 230, 0.2); --focus-ring: rgba(100, 142, 230, 0.3);
+        --pill-bg: #0f172a; --input-bg: #0f172a;
       }
       .search-wrap input, input[type="text"], input[type="password"], input[type="number"], select, textarea {
         background: var(--input-bg) !important; color: var(--text) !important; border-color: var(--border) !important;
@@ -22,7 +25,8 @@
       .nav-item { color: #cbd5e1 !important; }
       .nav-item:hover { background: rgba(255, 255, 255, 0.06) !important; }
       .list-item { background: #162033 !important; border-color: var(--border) !important; }
-      .badge { background: #334155 !important; color: #cbd5e1 !important; }
+      .badge, .range-badge { background: #334155 !important; color: #e2e8f0 !important; }
+      .seg-control button.active { background: #334155 !important; color: #e2e8f0 !important; }
       pre { background: #0f172a !important; color: #e2e8f0; }
     }
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Microsoft YaHei", sans-serif; }
@@ -77,25 +81,86 @@
     .save-status { font-size: 12.5px; color: var(--ok); font-weight: 600; }
     .section { display: none; }
     .section.active { display: block; }
-    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; margin-bottom: 16px; }
-    .card h2 { font-size: 15px; font-weight: 700; margin-bottom: 4px; }
-    .desc { font-size: 12.5px; color: var(--muted); margin-bottom: 14px; line-height: 1.5; }
-    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 18px; }
-    .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 11px; }
-    .field label { font-size: 12.5px; font-weight: 600; color: var(--muted); }
-    input[type="text"], input[type="password"], input[type="number"], select, textarea {
-      width: 100%; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px; background: #fff; color: var(--text);
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 20px 22px; margin-bottom: 16px; }
+    .card h2 { font-size: 15.5px; font-weight: 700; margin-bottom: 5px; letter-spacing: -0.01em; }
+    .desc { font-size: 13px; color: var(--muted); margin-bottom: 18px; line-height: 1.55; }
+    .section-divider { height: 1px; background: var(--border); margin: 18px 0; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px 20px; align-items: start; margin-bottom: 16px; }
+    .grid-2:last-child { margin-bottom: 0; }
+    .grid-2 > .field { margin-bottom: 0; }
+    .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 16px; }
+    .field:last-child { margin-bottom: 0; }
+    .field label { font-size: 13px; font-weight: 500; color: var(--muted); line-height: 1.35; }
+    input[type="text"], input[type="password"], input[type="number"], select {
+      width: 100%; height: 38px; padding: 0 11px; border: 1px solid #d5dce6; border-radius: 8px;
+      font-size: 13px; background: var(--input-bg); color: var(--text); outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
     }
-    textarea { min-height: 82px; resize: vertical; line-height: 1.5; }
-    .row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 0; border-bottom: 1px solid var(--border); }
-    .row:last-child { border-bottom: none; }
+    textarea {
+      width: 100%; padding: 9px 11px; border: 1px solid #d5dce6; border-radius: 8px;
+      font-size: 13px; background: var(--input-bg); color: var(--text); outline: none;
+      min-height: 84px; resize: vertical; line-height: 1.55;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+    input[type="text"]:focus, input[type="password"]:focus, input[type="number"]:focus, select:focus, textarea:focus {
+      border-color: var(--primary); box-shadow: 0 0 0 3px var(--focus-ring);
+    }
+    .seg-control {
+      display: flex; width: 100%; height: 38px; padding: 3px; gap: 3px;
+      background: var(--pill-bg); border: 1px solid var(--border); border-radius: 8px; align-items: center;
+    }
+    .seg-control button {
+      flex: 1; height: 100%; border: none; border-radius: 6px; background: transparent;
+      color: var(--muted); font-size: 12.5px; font-weight: 600; cursor: pointer;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 0 10px;
+      transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+    }
+    .seg-control button:hover:not(.active) { color: var(--text); }
+    .seg-control button.active {
+      background: var(--surface); color: var(--primary);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+    }
+    .range-control { display: flex; align-items: center; gap: 12px; height: 38px; }
+    .range-control input[type="range"] {
+      -webkit-appearance: none; appearance: none; flex: 1; height: 5px;
+      border-radius: 999px; background: var(--border); outline: none; cursor: pointer;
+    }
+    .range-control input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none; appearance: none; width: 16px; height: 16px; border-radius: 50%;
+      background: #ffffff; border: 2px solid var(--primary);
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.18); cursor: pointer;
+      transition: transform 0.12s ease, box-shadow 0.12s ease;
+    }
+    .range-control input[type="range"]::-webkit-slider-thumb:hover {
+      transform: scale(1.08); box-shadow: 0 0 0 4px var(--focus-ring);
+    }
+    .range-badge {
+      min-width: 46px; text-align: center; font-size: 12.5px; font-weight: 600;
+      color: var(--text); background: var(--pill-bg); border: 1px solid var(--border);
+      border-radius: 6px; padding: 4px 8px; font-variant-numeric: tabular-nums;
+    }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 0; border-bottom: 1px solid var(--border); }
+    .row:last-child { border-bottom: none; padding-bottom: 2px; }
+    .row > input[type="checkbox"] {
+      -webkit-appearance: none; appearance: none; position: relative; flex-shrink: 0;
+      width: 36px; height: 20px; border-radius: 999px; background: #cbd5e1;
+      cursor: pointer; outline: none; transition: background-color 0.16s ease, box-shadow 0.16s ease;
+    }
+    .row > input[type="checkbox"]::before {
+      content: ""; position: absolute; width: 16px; height: 16px; left: 2px; top: 2px;
+      border-radius: 50%; background: #ffffff; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.22);
+      transition: transform 0.16s ease;
+    }
+    .row > input[type="checkbox"]:checked { background: var(--primary); }
+    .row > input[type="checkbox"]:checked::before { transform: translateX(16px); }
+    .row > input[type="checkbox"]:focus-visible { box-shadow: 0 0 0 3px var(--focus-ring); }
     .row-info { flex: 1; min-width: 0; }
     .row-title { font-weight: 600; font-size: 13.5px; line-height: 1.45; }
-    .row-sub { font-size: 12px; color: var(--muted); margin-top: 2px; line-height: 1.45; }
-    .btn { padding: 7px 14px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff; color: var(--text); font-size: 13px; font-weight: 600; cursor: pointer; }
+    .row-sub { font-size: 12.5px; color: var(--muted); margin-top: 2px; line-height: 1.45; }
+    .btn { height: 34px; padding: 0 14px; border-radius: 8px; border: 1px solid #d5dce6; background: #fff; color: var(--text); font-size: 13px; font-weight: 600; cursor: pointer; transition: border-color 0.15s, color 0.15s, background-color 0.15s; }
     .btn:hover { border-color: var(--primary); color: var(--primary); }
     .btn-primary { background: var(--primary) !important; border-color: var(--primary) !important; color: #fff !important; }
-    .btn-primary:hover { opacity: 0.92; }
+    .btn-primary:hover { background: var(--primary-hover) !important; border-color: var(--primary-hover) !important; opacity: 1; }
     .btn-danger { color: var(--danger) !important; border-color: #fecaca !important; }
     .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
     .badge { display: inline-block; font-size: 11px; padding: 2px 7px; border-radius: 999px; background: #f1f5f9; color: #475569; font-weight: 600; }
@@ -113,7 +178,7 @@
     input[type="text"].recorder:hover { border-color: #94a3b8; }
     input[type="text"].recorder.recording { border-color: var(--primary); background: var(--primary-soft); color: var(--primary); outline: none; }
     .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
-    .oauth-box { border: 1px solid #c7d2fe; background: rgba(79, 70, 229, 0.05); border-radius: 10px; padding: 14px; margin-top: 12px; }
+    .oauth-box { border: 1px solid var(--border); background: var(--primary-soft); border-radius: 10px; padding: 14px; margin-top: 12px; }
     .hidden { display: none !important; }
   </style>
 </head>
@@ -188,7 +253,7 @@
       <div class="nav-group-title">服务及能力</div>
       <button class="nav-item" data-sec="services">
         <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M4 6h10M9 4v2m3 0c-.8 3.6-3.2 6.8-7 8.5M6.5 9.5c1.5 2.1 3.7 4 6.5 5"/><path d="M13 20l3.5-9 3.5 9M14.3 17h4.4"/></svg></span>
-        <span class="nav-label">翻译服务 (38+)</span>
+        <span class="nav-label">翻译服务</span>
       </button>
       <button class="nav-item" data-sec="experts">
         <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M12 3l2.2 6.2L20.5 12l-6.3 2.2L12 20.5l-2.2-6.3L3.5 12l6.3-2.8L12 3z"/></svg></span>
@@ -208,7 +273,7 @@
       <div class="nav-group-title">规则与操作</div>
       <button class="nav-item" data-sec="rules">
         <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="17.5" cy="18" r="2"/></svg></span>
-        <span class="nav-label">站点规则 (650+)</span>
+        <span class="nav-label">站点规则</span>
       </button>
       <button class="nav-item" data-sec="shortcuts">
         <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/></svg></span>
@@ -266,26 +331,40 @@
             </div>
             <div class="field">
               <label>默认显示模式</label>
-              <select id="modeSel">
+              <select id="modeSel" hidden>
                 <option value="dual">双语对照</option>
                 <option value="translation">仅译文（原位无损替换）</option>
               </select>
+              <div class="seg-control" data-bind="modeSel">
+                <button type="button" data-val="dual">双语对照</button>
+                <button type="button" data-val="translation">仅译文（原位替换）</button>
+              </div>
             </div>
             <div class="field">
               <label>默认翻译范围</label>
-              <select id="areaSel">
+              <select id="areaSel" hidden>
                 <option value="all">全网页（含导航栏、卡片、表格）</option>
                 <option value="main">仅智能正文区（Readability + 规则识别）</option>
               </select>
+              <div class="seg-control" data-bind="areaSel">
+                <button type="button" data-val="all">全网页</button>
+                <button type="button" data-val="main">仅正文区</button>
+              </div>
             </div>
             <div class="field">
               <label>双语译文位置</label>
-              <select id="posSel">
+              <select id="posSel" hidden>
                 <option value="after">译文在原文下方（默认）</option>
                 <option value="before">译文在原文上方</option>
               </select>
+              <div class="seg-control" data-bind="posSel">
+                <button type="button" data-val="after">原文下方</button>
+                <button type="button" data-val="before">原文上方</button>
+              </div>
             </div>
           </div>
+
+          <div class="section-divider"></div>
 
           <div class="grid-2">
             <div class="field">
@@ -382,14 +461,21 @@
           <div class="grid-2">
             <div class="field">
               <label>停靠边缘位置</label>
-              <select id="floatBallPosition">
+              <select id="floatBallPosition" hidden>
                 <option value="right">屏幕右侧（默认）</option>
                 <option value="left">屏幕左侧</option>
               </select>
+              <div class="seg-control" data-bind="floatBallPosition">
+                <button type="button" data-val="left">屏幕左侧</button>
+                <button type="button" data-val="right">屏幕右侧</button>
+              </div>
             </div>
             <div class="field">
-              <label>闲置透明度 (<span id="floatTransVal">30</span>%)</label>
-              <input type="range" id="floatBallTransparency" min="0" max="75" />
+              <label>闲置透明度</label>
+              <div class="range-control">
+                <input type="range" id="floatBallTransparency" min="0" max="75" />
+                <span class="range-badge"><span id="floatTransVal">30</span>%</span>
+              </div>
             </div>
           </div>
           <div class="field">
@@ -408,11 +494,16 @@
             <div class="field"><label>悬停翻译专用服务</label><select id="sceneHoverSel"></select></div>
             <div class="field">
               <label>悬停触发修饰键</label>
-              <select id="hoverKey">
+              <select id="hoverKey" hidden>
                 <option value="Alt">Alt</option>
                 <option value="Control">Control</option>
                 <option value="Shift">Shift</option>
               </select>
+              <div class="seg-control" data-bind="hoverKey">
+                <button type="button" data-val="Alt">Alt</button>
+                <button type="button" data-val="Control">Control</button>
+                <button type="button" data-val="Shift">Shift</button>
+              </div>
             </div>
           </div>
           <div class="row">
@@ -432,11 +523,16 @@
           <div class="grid-2">
             <div class="field">
               <label>划词触发方式</label>
-              <select id="selectionTriggerSel">
+              <select id="selectionTriggerSel" hidden>
                 <option value="icon-click">选中后显示图标，点击弹出卡片（推荐）</option>
                 <option value="icon-hover">选中后显示图标，悬停即展开卡片</option>
                 <option value="direct">选中后直接弹出译文卡片</option>
               </select>
+              <div class="seg-control" data-bind="selectionTriggerSel">
+                <button type="button" data-val="icon-click">点击图标</button>
+                <button type="button" data-val="icon-hover">悬停展开</button>
+                <button type="button" data-val="direct">直接弹出</button>
+              </div>
             </div>
             <div class="field"><label>划词翻译专用服务</label><select id="sceneSelectionSel"></select></div>
           </div>
@@ -491,18 +587,27 @@
             <div class="field"><label>默认目标语言</label><select id="inputTargetLangSel"></select></div>
             <div class="field">
               <label>触发模式</label>
-              <select id="inputTriggerModeSel">
+              <select id="inputTriggerModeSel" hidden>
                 <option value="both">同时启用前导符 (//) 与连按空格</option>
                 <option value="prefix">仅前导符 (// + Enter)</option>
                 <option value="trailing">仅末尾连按空格</option>
               </select>
+              <div class="seg-control" data-bind="inputTriggerModeSel">
+                <button type="button" data-val="both">全部启用</button>
+                <button type="button" data-val="prefix">仅 //</button>
+                <button type="button" data-val="trailing">仅连按空格</button>
+              </div>
             </div>
             <div class="field">
               <label>输出方式</label>
-              <select id="inputModeSel">
+              <select id="inputModeSel" hidden>
                 <option value="translation">直接替换为译文</option>
                 <option value="dual">保留原文 + 译文</option>
               </select>
+              <div class="seg-control" data-bind="inputModeSel">
+                <button type="button" data-val="translation">替换为译文</button>
+                <button type="button" data-val="dual">原文 + 译文</button>
+              </div>
             </div>
             <div class="field"><label>前导触发符号</label><input type="text" id="inputStartingKey" placeholder="//" /></div>
             <div class="field"><label>连按空格次数 (2-5)</label><input type="number" id="inputTrailingTimes" min="2" max="5" /></div>
@@ -530,7 +635,7 @@
       <!-- 8. 翻译服务 -->
       <section class="section" id="sec-services" data-keywords="翻译服务 Google Bing ChatGPT OAuth Codex DeepSeek Claude Gemini OpenAI Azure 火山 腾讯 百度 有道 彩云 阿里 DeepLX HTTP">
         <div class="card">
-          <h2>多场景翻译服务分配（共 38+ 引擎）</h2>
+          <h2>多场景翻译服务分配</h2>
           <div class="grid-2">
             <div class="field"><label>全局默认翻译服务</label><select id="activeProviderSel"></select></div>
             <div class="field"><label>网页翻译场景</label><select id="sceneWebpageSel"></select></div>
@@ -735,7 +840,7 @@
       </section>
 
       <!-- 12. 翻译规则 -->
-      <section class="section" id="sec-rules" data-keywords="翻译规则 白名单 黑名单 语言策略 远程规则 订阅 JSON 校验">
+      <section class="section" id="sec-rules" data-keywords="站点规则 翻译规则 白名单 黑名单 全文 正文区 主区域 语言策略 远程规则 订阅 JSON 校验">
         <div class="card">
           <h2>域名与语言行为规则</h2>
           <div class="grid-2">
@@ -743,6 +848,8 @@
             <div class="field"><label>永不翻译黑名单 (Guard 拦截)</label><textarea id="blockUrls" placeholder="bank.example.com"></textarea></div>
             <div class="field"><label>始终“双语对照”网站</label><textarea id="dualDomains"></textarea></div>
             <div class="field"><label>始终“仅译文”网站</label><textarea id="onlyDomains"></textarea></div>
+            <div class="field"><label>始终“翻译全文”网站（含侧栏/导航，每行一个域名或 URL）</label><textarea id="wholePageDomains" placeholder="reddit.com&#10;*.example.com"></textarea></div>
+            <div class="field"><label>始终“翻译正文区”网站（仅主内容区，每行一个域名或 URL）</label><textarea id="mainAreaDomains" placeholder="github.com&#10;en.wikipedia.org"></textarea></div>
             <div class="field"><label>总是自动翻译以下网页语种 (逗号分隔, 如 ja,ko)</label><input type="text" id="alwaysTranslateLangs" placeholder="ja,ko" /></div>
             <div class="field"><label>从不自动翻译以下网页语种 (如 zh-CN,en)</label><input type="text" id="neverTranslateLangs" placeholder="zh-CN" /></div>
             <div class="field"><label>繁简/固定直译语种对 (逗号分隔, 如 zh-CN->zh-TW)</label><input type="text" id="translationLanguagePairs" placeholder="zh-CN->zh-TW" /></div>
@@ -771,7 +878,7 @@
         </div>
 
         <div class="card">
-          <h2>站点 DOM 适配规则（260+ 内置站点 + 自定义 JSON 覆盖）</h2>
+          <h2>站点 DOM 适配规则（内置站点 + 自定义 JSON 覆盖）</h2>
           <p id="builtinRulesSummary" class="desc"></p>
           <div class="field">
             <label>自定义站点适配规则 JSON（支持 additional* 追加语义、selectorMatches、likePreSelectors）</label>

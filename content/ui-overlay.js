@@ -110,9 +110,9 @@ export class UiOverlay {
           transform: translateX(0);
         }
         .pill.active {
-          background: rgba(238, 242, 255, 0.96);
-          color: #4f46e5;
-          border-color: rgba(79, 70, 229, 0.28);
+          background: rgba(237, 243, 252, 0.96);
+          color: #3a66c4;
+          border-color: rgba(58, 102, 196, 0.3);
         }
         .glyph {
           font-size: 13px;
@@ -124,8 +124,8 @@ export class UiOverlay {
           display: none;
           width: 14px;
           height: 14px;
-          border: 2px solid rgba(79, 70, 229, 0.22);
-          border-top-color: #4f46e5;
+          border: 2px solid rgba(58, 102, 196, 0.22);
+          border-top-color: #3a66c4;
           border-radius: 50%;
           animation: spin 0.7s linear infinite;
         }
@@ -159,9 +159,9 @@ export class UiOverlay {
         }
         .mini-btn:hover,
         .mini-btn.on {
-          background: #eef2ff;
-          color: #4f46e5;
-          border-color: rgba(79, 70, 229, 0.35);
+          background: #edf3fc;
+          color: #3a66c4;
+          border-color: rgba(58, 102, 196, 0.36);
         }
         .toast {
           position: fixed;

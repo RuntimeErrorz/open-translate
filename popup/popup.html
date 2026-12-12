@@ -6,69 +6,87 @@
   <title>Open Translate</title>
   <style>
     :root {
-      --primary: #4f46e5;
-      --accent: #06b6d4;
+      --primary: #3a66c4;
+      --primary-hover: #2f56ab;
+      --primary-active: #264790;
+      --primary-soft: #edf3fc;
+      --focus-ring: rgba(58, 102, 196, 0.22);
       --bg: #f8fafc;
       --card: #ffffff;
       --text: #0f172a;
-      --muted: #64748b;
+      --muted: #475569;
       --border: #e2e8f0;
       --pill-bg: #f1f5f9;
     }
     @media (prefers-color-scheme: dark) {
       :root {
+        --primary: #648ee6;
+        --primary-hover: #537fd9;
+        --primary-active: #4470c9;
+        --primary-soft: rgba(100, 142, 230, 0.2);
+        --focus-ring: rgba(100, 142, 230, 0.32);
         --bg: #0f172a;
         --card: #1e293b;
         --text: #f8fafc;
-        --muted: #94a3b8;
+        --muted: #cbd5e1;
         --border: #334155;
         --pill-bg: #0f172a;
       }
       select, .tool-btn { background: #1e293b !important; color: #f8fafc !important; }
-      .mode-switch button.active { background: #334155 !important; color: #a5b4fc !important; }
-      .badge { background: rgba(99, 102, 241, 0.25) !important; color: #a5b4fc !important; }
+      .mode-switch button.active { background: #334155 !important; color: #bfd4fa !important; }
+      .badge { background: rgba(100, 142, 230, 0.22) !important; color: #bfd4fa !important; }
+      .tool-btn.active { background: rgba(100, 142, 230, 0.2) !important; color: #bfd4fa !important; border-color: #648ee6 !important; }
+      .primary-btn.active:hover { border-color: #475569 !important; }
     }
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-    body { width: 348px; background: var(--bg); color: var(--text); padding: 13px; }
+    body { width: 364px; background: var(--bg); color: var(--text); padding: 13px; }
     .header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
     .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; }
     .brand img { width: 24px; height: 24px; border-radius: 6px; }
-    .badge { font-size: 11px; color: var(--primary); background: #eef2ff; padding: 2px 8px; border-radius: 999px; font-weight: 600; }
+    .badge { font-size: 11px; color: var(--primary); background: var(--primary-soft); padding: 2px 8px; border-radius: 999px; font-weight: 600; }
     .primary-btn {
-      width: 100%; padding: 10px 14px; border: none; border-radius: 10px; font-size: 14px; font-weight: 600; color: #fff;
-      cursor: pointer; background: linear-gradient(135deg, var(--primary), var(--accent));
-      box-shadow: 0 4px 14px rgba(79, 70, 229, 0.25); margin-bottom: 10px; transition: opacity 0.15s;
+      width: 100%; height: 40px; padding: 0 16px; border: 1px solid transparent; border-radius: 9px;
+      font-size: 13.5px; font-weight: 600; letter-spacing: 0.2px; color: #fff; cursor: pointer;
+      background: var(--primary);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+      margin-bottom: 10px; transition: background-color 0.15s, border-color 0.15s, box-shadow 0.15s, transform 0.05s;
     }
-    .primary-btn:hover { opacity: 0.93; }
-    .primary-btn.active { background: linear-gradient(135deg, #059669, #0ea5e9); }
+    .primary-btn:hover { background: var(--primary-hover); box-shadow: 0 2px 6px rgba(58, 102, 196, 0.24); }
+    .primary-btn:active { transform: translateY(1px); background: var(--primary-active); }
+    .primary-btn:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--focus-ring); }
+    .primary-btn.active { background: var(--card); color: var(--text); border-color: var(--border); box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05); }
+    .primary-btn.active:hover { background: var(--pill-bg); border-color: #cbd5e1; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05); }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px 11px; margin-bottom: 9px; }
     .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
     .row:last-child { margin-bottom: 0; }
-    label { font-size: 12px; color: var(--muted); white-space: nowrap; }
+    label { font-size: 13px; font-weight: 500; color: var(--muted); white-space: nowrap; }
     select {
-      flex: 1; max-width: 205px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 7px;
-      font-size: 12.5px; background: #fff; color: var(--text);
+      flex: 1; max-width: 215px; height: 32px; padding: 0 8px; border: 1px solid var(--border); border-radius: 7px;
+      font-size: 13px; background: #fff; color: var(--text); outline: none; transition: border-color 0.15s, box-shadow 0.15s;
     }
+    select:focus { border-color: var(--primary); box-shadow: 0 0 0 3px var(--focus-ring); }
     .mode-switch { display: flex; background: var(--pill-bg); border-radius: 8px; padding: 2px; gap: 2px; }
     .mode-switch button {
-      border: none; background: transparent; padding: 4px 10px; border-radius: 6px; font-size: 12px;
-      cursor: pointer; color: var(--muted); font-weight: 600;
+      border: none; background: transparent; padding: 4px 10px; border-radius: 6px; font-size: 12.5px;
+      cursor: pointer; color: var(--muted); font-weight: 600; white-space: nowrap;
     }
     .mode-switch button.active { background: #fff; color: var(--primary); box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
-    .site-bar { font-size: 11.5px; color: var(--muted); display: flex; flex-direction: column; gap: 6px; }
-    .site-host { font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .site-checks { display: flex; gap: 12px; align-items: center; }
-    .site-checks label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; color: var(--text); font-size: 12px; }
+    .site-bar { font-size: 13px; color: var(--muted); display: flex; flex-direction: column; gap: 7px; }
+    .site-bar > div > span:first-child { font-weight: 500; white-space: nowrap; }
+    .site-host { font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+    .site-checks { display: flex; gap: 14px; align-items: center; }
+    .site-checks label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; color: var(--text); font-size: 12.5px; font-weight: 400; }
     .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
     .tool-btn {
       padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px; background: #fff; color: var(--text);
-      font-size: 12px; font-weight: 500; cursor: pointer; text-align: center;
+      font-size: 12.5px; font-weight: 500; cursor: pointer; text-align: center;
     }
     .tool-btn:hover { border-color: var(--primary); color: var(--primary); }
-    .tool-btn.active { border-color: var(--primary); color: var(--primary); background: #eef2ff; }
-    .stats { font-size: 11px; color: var(--muted); margin: 4px 0 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .footer { display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; color: var(--muted); margin-top: 6px; }
-    .link-btn { border: none; background: transparent; color: var(--primary); cursor: pointer; font-size: 11.5px; font-weight: 600; }
+    .tool-btn.active { border-color: var(--primary); color: var(--primary); background: var(--primary-soft); }
+    .stats { font-size: 12px; color: var(--muted); margin: 6px 0 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .stats[hidden] { display: none; }
+    .footer { display: flex; justify-content: flex-end; align-items: center; font-size: 12px; color: var(--muted); margin-top: 8px; }
+    .link-btn { border: none; background: transparent; color: var(--primary); cursor: pointer; font-size: 12px; font-weight: 600; }
     .link-btn.danger { color: #dc2626; }
   </style>
 </head>
@@ -131,10 +149,9 @@
   </div>
   <button id="openOptions" class="tool-btn" style="width:100%;margin-top:7px;">⚙️ 全部设置（引擎 / 规则 / 术语 / OAuth）</button>
 
-  <div id="statsText" class="stats">就绪</div>
+  <div id="statsText" class="stats" hidden></div>
 
   <div class="footer">
-    <span id="shortcutHint">Alt+Q · Alt+T</span>
     <div style="display:flex;gap:10px;">
       <button id="shortcutsBtn" class="link-btn">快捷键</button>
       <button id="clearCacheBtn" class="link-btn">清缓存</button>

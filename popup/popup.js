@@ -40,7 +40,6 @@ async function init() {
   const maskBtn = document.getElementById("maskBtn");
   const immediateEndBtn = document.getElementById("immediateEndBtn");
   const statsText = document.getElementById("statsText");
-  const shortcutHint = document.getElementById("shortcutHint");
 
   for (const [id, p] of Object.entries(config.providers || {})) {
     const opt = document.createElement("option");
@@ -91,7 +90,6 @@ async function init() {
     const toggleCmd = cmds.find((c) => c.name === "toggle-translate-page");
     if (toggleCmd?.shortcut) effectiveToggleKey = toggleCmd.shortcut;
   }
-  shortcutHint.textContent = `${effectiveToggleKey} · ${config.localShortcuts?.toggleTranslationMode || "Alt+T"}`;
 
   const tab = await getActiveTab();
   const renderPageState = (status) => {
@@ -106,8 +104,10 @@ async function init() {
         errors: status.errorCount || 0,
         provider: status.providerId || config.activeProvider,
       });
+      statsText.hidden = false;
     } else {
-      statsText.textContent = t("popup.statsEmpty", { shortcut: effectiveToggleKey });
+      statsText.textContent = "";
+      statsText.hidden = true;
     }
   };
   renderPageState(null);
@@ -177,6 +177,7 @@ async function init() {
     chrome.tabs.sendMessage(tab.id, { namespace: "bilingualFlow", action: "toggleTranslatePage" }, (resp) => {
       if (chrome.runtime.lastError || !resp?.ok) {
         statsText.textContent = t("popup.toggleFailed");
+        statsText.hidden = false;
         return;
       }
       queryStatus();
@@ -253,6 +254,7 @@ async function init() {
     clearCacheBtn.textContent = t("popup.clearCache");
     const res = await rpc("clearCache");
     statsText.textContent = t("popup.cacheCleared", { count: res?.clearedCount || 0 });
+    statsText.hidden = false;
   });
 }
 

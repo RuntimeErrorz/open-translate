@@ -1374,4 +1374,361 @@ console.log("20. 650+ 1.35.4_0 web rule parity, universal hover resolver, & incr
   console.log("   OK");
 }
 
+// 21. Whole-page vs main-area semantics, rule precedence, exact root URL matching, Shadow DOM & zero-rect Web Components
+console.log("21. Whole-page vs main-area area semantics, rule precedence, & Reddit search/sidebar parity...");
+{
+  const { resolveMergedSiteRule, matchUrlPattern } = await import("../shared/site-rules.js");
+  const { collectTranslatableElements, collectTranslatableElementsAsync, isExcludedElement } = await import(
+    "../content/dom-walker.js"
+  );
+
+  // A) Exact root URL matching ("https://www.reddit.com/" matches "/" only; "https://www.reddit.com" matches whole origin)
+  assert.equal(matchUrlPattern("https://www.reddit.com/", ["https://www.reddit.com/"]), true);
+  assert.equal(matchUrlPattern("https://www.reddit.com/search/?q=tokens", ["https://www.reddit.com/"]), false);
+  assert.equal(matchUrlPattern("https://www.reddit.com/search/?q=tokens", ["https://www.reddit.com"]), true);
+
+  // B) Official 1.35.4_0 rules must NOT be wiped out by legacy ported-* rules
+  const redditSearchRule = resolveMergedSiteRule("https://www.reddit.com/search/?q=most+token+usage+amount&tl=en");
+  assert.ok(redditSearchRule.selectors.length >= 35, `Expected >=35 reddit selectors, got ${redditSearchRule.selectors.length}`);
+  assert.ok(redditSearchRule.selectors.includes("#search-results-tab-slot"));
+  assert.ok(redditSearchRule.selectors.includes("[data-testid='search-post-with-content-preview']"));
+  assert.ok(redditSearchRule.selectors.includes("[data-testid='post-title-text']"));
+  assert.equal(redditSearchRule.excludeSelectors.includes(".text-neutral-content-weak"), false);
+  assert.equal(redditSearchRule.coreExcludeSelectors.includes(".text-neutral-content-weak"), false);
+  assert.ok(redditSearchRule.coreExcludeSelectors.includes("faceplate-timeago"));
+
+  const googleSearchRule = resolveMergedSiteRule("https://www.google.com/search?q=open+translate");
+  assert.ok(
+    googleSearchRule.excludeSelectors.length >= 30,
+    `Expected googleSearch excludeSelectors preserved (>=30), got ${googleSearchRule.excludeSelectors.length}`,
+  );
+  assert.ok(
+    googleSearchRule.coreExcludeSelectors.length < googleSearchRule.excludeSelectors.length,
+    "coreExcludeSelectors should exclude site chrome selectors in whole-page mode",
+  );
+
+  // C) Explicit selectors override soft excludeSelectors (matching official 1.35.4_0 iE)
+  const softExcludedNode = {
+    nodeType: 1,
+    tagName: "A",
+    getAttribute: () => null,
+    classList: { contains: (c) => c === "text-neutral-content-weak" },
+    matches: (sel) => sel === ".text-neutral-content-weak" || sel === "a.text-neutral-content-weak",
+    closest: (sel) => (sel === ".text-neutral-content-weak" ? softExcludedNode : null),
+  };
+  assert.equal(isExcludedElement(softExcludedNode, [".text-neutral-content-weak"], []), true);
+  assert.equal(
+    isExcludedElement(softExcludedNode, [".text-neutral-content-weak"], [], {
+      includeSelectors: ["a.text-neutral-content-weak"],
+    }),
+    false,
+  );
+
+  // D) Whole-page ("all") vs Main-area ("main") on Reddit Homepage (left nav + main feed + right aside w/ Shadow DOM)
+  const mkNode = (tag, { attrs = {}, text = "", children = [], shadowChildren = null, rect = null, style = null } = {}) => {
+    const node = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      isConnected: true,
+      attributes: { ...attrs },
+      children: [],
+      childNodes: [],
+      parentElement: null,
+      parentNode: null,
+      ownerDocument: mockDoc,
+      get className() {
+        return this.attributes.class || "";
+      },
+      classList: {
+        contains: (c) => (node.attributes.class || "").split(/\s+/).includes(c),
+        add: (c) => {
+          const set = new Set((node.attributes.class || "").split(/\s+/).filter(Boolean));
+          set.add(c);
+          node.attributes.class = Array.from(set).join(" ");
+        },
+      },
+      getAttribute: (k) => (k in node.attributes ? node.attributes[k] : null),
+      setAttribute: (k, v) => {
+        node.attributes[k] = String(v);
+      },
+      hasAttribute: (k) => k in node.attributes,
+      removeAttribute: (k) => {
+        delete node.attributes[k];
+      },
+      get textContent() {
+        if (this.childNodes.length) {
+          return this.childNodes.map((n) => (n.nodeType === 3 ? n.nodeValue : n.textContent)).join("");
+        }
+        return text;
+      },
+      get innerText() {
+        return this.textContent;
+      },
+      getBoundingClientRect: () => rect || { width: 200, height: 24, top: 0, left: 0, bottom: 24, right: 200 },
+      _style: style || { display: "block", visibility: "visible", opacity: "1", overflow: "visible", overflowY: "visible" },
+      matches(sel) {
+        return sel.split(",").some((part) => {
+          const s = part.trim();
+          if (s.toUpperCase() === node.tagName) return true;
+          if (s.startsWith(".") && node.classList.contains(s.slice(1))) return true;
+          const attrMatch = s.match(/^\[([^=\]]+)=(?:'([^']*)'|"([^"]*)"|([^\]]+))\]$/);
+          if (attrMatch) {
+            const val = attrMatch[2] ?? attrMatch[3] ?? attrMatch[4];
+            return node.getAttribute(attrMatch[1]) === val;
+          }
+          return false;
+        });
+      },
+      closest(sel) {
+        let cur = node;
+        while (cur) {
+          if (cur.matches?.(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walkQ = (cur) => {
+          for (const ch of cur.children || []) {
+            if (sel === "*" || ch.matches?.(sel)) out.push(ch);
+            walkQ(ch);
+          }
+        };
+        walkQ(node);
+        return out;
+      },
+      querySelector(sel) {
+        return node.querySelectorAll(sel)[0] || null;
+      },
+      contains(other) {
+        let cur = other;
+        while (cur) {
+          if (cur === node) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      appendChild(child) {
+        child.parentElement = node;
+        child.parentNode = node;
+        node.childNodes.push(child);
+        if (child.nodeType === 1) node.children.push(child);
+        return child;
+      },
+      insertBefore(newChild, refChild) {
+        newChild.parentElement = node;
+        newChild.parentNode = node;
+        const idx = node.childNodes.indexOf(refChild);
+        if (idx >= 0) node.childNodes.splice(idx, 0, newChild);
+        else node.childNodes.push(newChild);
+        if (newChild.nodeType === 1) node.children.push(newChild);
+        return newChild;
+      },
+    };
+    if (text) node.childNodes.push({ nodeType: 3, nodeValue: text, parentElement: node, parentNode: node });
+    for (const c of children) node.appendChild(c);
+    if (shadowChildren) {
+      node.shadowRoot = {
+        host: node,
+        children: shadowChildren,
+        querySelectorAll(sel) {
+          const out = [];
+          const walkS = (list) => {
+            for (const ch of list || []) {
+              if (sel === "*" || ch.matches?.(sel)) out.push(ch);
+              walkS(ch.children);
+            }
+          };
+          walkS(shadowChildren);
+          return out;
+        },
+      };
+      for (const sc of shadowChildren) sc.getRootNode = () => node.shadowRoot;
+    }
+    return node;
+  };
+
+  const prevCS21 = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = (el) => el?._style || { display: "block", visibility: "visible", opacity: "1", overflow: "visible", overflowY: "visible" };
+  try {
+    const homeNavLink = mkNode("a", { text: "Home" });
+    const gamesTitle = mkNode("span", { text: "The Daily Solitaire" });
+    const leftNav = mkNode("nav", { children: [homeNavLink, gamesTitle] });
+
+    const feedTitle = mkNode("a", { attrs: { slot: "title" }, text: "Why are there no medium-sized islands in the Pacific?" });
+    const timeAgo = mkNode("faceplate-timeago", { text: "7 days ago" });
+    const mainFeed = mkNode("main", { children: [feedTitle, timeAgo] });
+
+    const recentHeading = mkNode("h2", { text: "RECENT POSTS" });
+    const shadowRecentTitle = mkNode("a", { text: "Anthropic Is Up to Model 7 Internally" });
+    const recentWidget = mkNode("recent-posts", { shadowChildren: [shadowRecentTitle] });
+    const rightAside = mkNode("aside", { children: [recentHeading, recentWidget] });
+
+    const homePage = mkNode("div", { children: [leftNav, mainFeed, rightAside] });
+    const redditHomeRule = resolveMergedSiteRule("https://www.reddit.com/");
+
+    const allFound = await collectTranslatableElementsAsync(homePage, redditHomeRule, "zh-CN", {
+      translationArea: "all",
+    });
+    assert.ok(allFound.includes(homeNavLink), "Whole-page mode must translate short left-sidebar nav item 'Home'");
+    assert.ok(allFound.includes(gamesTitle), "Whole-page mode must translate left-sidebar games item");
+    assert.ok(allFound.includes(feedTitle), "Whole-page mode must translate center feed post title");
+    assert.ok(allFound.includes(recentHeading), "Whole-page mode must translate right-sidebar heading");
+    assert.ok(allFound.includes(shadowRecentTitle), "Whole-page mode must translate right-sidebar open Shadow DOM recent post");
+    assert.equal(allFound.includes(timeAgo), false, "Whole-page mode must still exclude safety faceplate-timeago");
+
+    const mainFound = await collectTranslatableElementsAsync(homePage, redditHomeRule, "zh-CN", {
+      translationArea: "main",
+    });
+    assert.ok(mainFound.includes(feedTitle), "Main-area mode must translate center feed post title");
+    assert.equal(mainFound.includes(homeNavLink), false, "Main-area mode must skip left-sidebar nav");
+    assert.equal(mainFound.includes(recentHeading), false, "Main-area mode must skip right-sidebar aside");
+
+    // E) Reddit Search Page: BOTH post title AND post abstract translated in BOTH "all" and "main" modes
+    const searchTitle = mkNode("a", {
+      attrs: { "data-testid": "post-title-text" },
+      text: "How many tokens did the firm actually use?",
+    });
+    const searchAbstract = mkNode("div", {
+      attrs: { class: "text-neutral-content-weak" },
+      text: "They claim that, between Jan 1 and Sep 1 this year, the firm used a total of 328 billion tokens.",
+    });
+    const searchCounter = mkNode("div", {
+      attrs: { "data-testid": "search-counter-row" },
+      text: "29 votes · 37 comments",
+    });
+    const searchPreviewUnit = mkNode("div", {
+      attrs: { "data-testid": "search-post-with-content-preview" },
+      children: [searchTitle, searchAbstract, searchCounter],
+    });
+    const searchRoot = mkNode("main", { children: [searchPreviewUnit] });
+
+    const searchAll = await collectTranslatableElementsAsync(searchRoot, redditSearchRule, "zh-CN", {
+      translationArea: "all",
+    });
+    assert.ok(searchAll.includes(searchTitle), "Reddit search whole-page mode must collect post title");
+    assert.ok(searchAll.includes(searchAbstract), "Reddit search whole-page mode must collect post abstract");
+    assert.equal(searchAll.includes(searchCounter), false, "Reddit search must exclude search-counter-row");
+
+    const searchMain = await collectTranslatableElementsAsync(searchRoot, redditSearchRule, "zh-CN", {
+      translationArea: "main",
+    });
+    assert.ok(searchMain.includes(searchTitle), "Reddit search main-area mode must collect post title");
+    assert.ok(searchMain.includes(searchAbstract), "Reddit search main-area mode must collect post abstract");
+    assert.equal(searchMain.includes(searchCounter), false, "Reddit search main-area mode must exclude search-counter-row");
+
+    // F) Zero-rect inline Web Component wrapping a visible child must still be descended into, while overflow:hidden 0x0 is skipped
+    const innerVisibleP = mkNode("p", { text: "Visible child inside zero-rect custom wrapper." });
+    const zeroRectWrapper = mkNode("search-telemetry-tracker", {
+      children: [innerVisibleP],
+      rect: { width: 0, height: 0, top: 0, left: 0, bottom: 0, right: 0 },
+      style: { display: "inline", visibility: "visible", opacity: "1", overflow: "visible", overflowY: "visible" },
+    });
+    const hiddenClipP = mkNode("p", { text: "Screen reader hidden text inside clipped box." });
+    const clippedZeroBox = mkNode("div", {
+      children: [hiddenClipP],
+      rect: { width: 0, height: 0, top: 0, left: 0, bottom: 0, right: 0 },
+      style: { display: "block", visibility: "visible", opacity: "1", overflow: "hidden", overflowY: "hidden" },
+    });
+    const containerCheck = mkNode("section", { children: [zeroRectWrapper, clippedZeroBox] });
+    const zeroRectFound = collectTranslatableElements(containerCheck, null, "zh-CN", { translationArea: "all" });
+    assert.ok(zeroRectFound.includes(innerVisibleP), "Must descend through 0x0 overflow:visible custom element wrapper");
+    assert.equal(zeroRectFound.includes(hiddenClipP), false, "Must skip 0x0 overflow:hidden container");
+
+    // G) Multilingual paragraphMinWordCount: skips 1-word UI noise in main mode, keeps CJK/Kana & whole-page nav items
+    const { countEffectiveWords, isTranslatableText, waitForRuleSelectors } = await import("../content/dom-walker.js");
+    assert.equal(countEffectiveWords("Share"), 1);
+    assert.equal(countEffectiveWords("Partager"), 1);
+    assert.equal(countEffectiveWords("Поделиться"), 1);
+    assert.equal(countEffectiveWords("Hello world"), 2);
+    assert.equal(countEffectiveWords("更新"), 2);
+    assert.equal(countEffectiveWords("最新ニュース"), 6);
+    assert.equal(isTranslatableText("Share", 2, [], 2), false);
+    assert.equal(isTranslatableText("Partager", 2, [], 2), false);
+    assert.equal(isTranslatableText("Share", 2, [], 1), true);
+    assert.equal(isTranslatableText("最新ニュース", 2, [], 2), true);
+    assert.equal(isTranslatableText("#OpenSource", 2, [], 1), false);
+    assert.equal(isTranslatableText("dev@example.com", 2, [], 1), false);
+
+    const shareBtn = mkNode("button", { text: "Share" });
+    const multiWordP = mkNode("p", { text: "How many tokens did the firm use?" });
+    const cardWrap = mkNode("div", {
+      attrs: { "data-testid": "search-post-with-content-preview" },
+      children: [shareBtn, multiWordP],
+    });
+    const wordRule = {
+      selectors: ["[data-testid='search-post-with-content-preview']"],
+      paragraphMinTextCount: 2,
+      paragraphMinWordCount: 2,
+    };
+    const mainWordFound = await collectTranslatableElementsAsync(cardWrap, wordRule, "zh-CN", {
+      translationArea: "main",
+    });
+    assert.equal(mainWordFound.includes(shareBtn), false, "Main mode must filter 1-word button when paragraphMinWordCount=2");
+    assert.ok(mainWordFound.includes(multiWordP), "Main mode must keep multi-word sentence");
+    const allWordFound = await collectTranslatableElementsAsync(cardWrap, wordRule, "zh-CN", {
+      translationArea: "all",
+    });
+    assert.ok(allWordFound.includes(shareBtn), "Whole-page mode must relax paragraphMinWordCount to 1 for UI labels");
+
+    // H) Event-driven waitForRuleSelectors fast-path + Shadow DOM piercing + cancel
+    const fastWait = await waitForRuleSelectors(["[data-testid='search-post-with-content-preview']"], {
+      root: cardWrap,
+      timeoutMs: 200,
+    });
+    assert.equal(fastWait.matched, true);
+    assert.equal(fastWait.timedOut, false);
+    const shadowWaitTarget = mkNode("span", { attrs: { "data-testid": "hydrated-shadow" }, text: "Ready" });
+    const shadowWaitHost = mkNode("x-hydrated", { shadowChildren: [shadowWaitTarget] });
+    const shadowWaitRes = await waitForRuleSelectors(["[data-testid='hydrated-shadow']"], {
+      root: shadowWaitHost,
+      timeoutMs: 200,
+    });
+    assert.equal(shadowWaitRes.matched, true, "waitForRuleSelectors must pierce open Shadow DOM");
+
+    // I) Every html[data-bf-theme="..."] rule in content/styles.css must have a matching :host-context(...) Shadow DOM twin
+    const stylesCss = fs.readFileSync(path.join(ROOT, "content", "styles.css"), "utf8");
+    const htmlThemes = [...new Set([...stylesCss.matchAll(/html\[data-bf-theme="([^"]+)"\]/g)].map((m) => m[1]))];
+    assert.ok(htmlThemes.length >= 24, `Expected >=24 themes in styles.css, got ${htmlThemes.length}`);
+    for (const themeId of htmlThemes) {
+      assert.ok(
+        stylesCss.includes(`:host-context(html[data-bf-theme="${themeId}"])`),
+        `Shadow DOM :host-context rule missing for theme "${themeId}"`,
+      );
+    }
+
+    // J) Per-domain wholePageDomains ("all") & mainAreaDomains ("main") resolution + specificity + Options UI wiring
+    const { resolveEffectiveTranslationArea, validateSiteRules } = await import("../shared/site-rules.js");
+    const areaCfg = mergeConfig({
+      translationArea: "main",
+      wholePageDomains: ["reddit.com", "*.example.org"],
+      mainAreaDomains: ["https://www.reddit.com/r/*/comments/*", "github.com"],
+    });
+    assert.equal(resolveEffectiveTranslationArea("https://www.reddit.com/", areaCfg), "all");
+    assert.equal(resolveEffectiveTranslationArea("https://www.reddit.com/search/?q=tokens", areaCfg), "all");
+    assert.equal(
+      resolveEffectiveTranslationArea("https://www.reddit.com/r/LocalLLaMA/comments/123/post/", areaCfg),
+      "main",
+      "More specific mainAreaDomains URL pattern must override broader wholePageDomains host pattern",
+    );
+    assert.equal(resolveEffectiveTranslationArea("https://github.com/org/repo", areaCfg), "main");
+    assert.equal(resolveEffectiveTranslationArea("https://docs.example.org/guide", areaCfg), "all");
+    assert.equal(resolveEffectiveTranslationArea("https://unmatched.dev/", areaCfg), "main");
+    assert.equal(resolveEffectiveTranslationArea("https://unmatched.dev/", areaCfg, { translationArea: "all" }), "all");
+    assert.equal(resolveEffectiveTranslationArea("https://www.reddit.com/", areaCfg, null, "main"), "main");
+    assert.equal(validateSiteRules({ matches: ["example.com"], translationArea: "main" }).ok, true);
+    assert.equal(validateSiteRules({ matches: ["example.com"], translationArea: "invalid" }).ok, false);
+
+    const optionsHtml = fs.readFileSync(path.join(ROOT, "options", "options.html"), "utf8");
+    assert.ok(optionsHtml.includes('<span class="nav-label">站点规则</span>'));
+    assert.equal(optionsHtml.includes("站点规则 (650+)"), false);
+    assert.ok(optionsHtml.includes('id="wholePageDomains"'));
+    assert.ok(optionsHtml.includes('id="mainAreaDomains"'));
+  } finally {
+    globalThis.getComputedStyle = prevCS21;
+  }
+  console.log("   OK");
+}
+
 console.log("\nALL TESTS PASSED!");
