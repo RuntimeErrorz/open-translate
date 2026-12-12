@@ -10,6 +10,7 @@ import {
   findSiteRule,
   matchUrlPattern,
   mergeSiteRules,
+  resolveEffectiveTranslationArea,
   resolveMergedSiteRule,
   validateSiteRules,
 } from "./site-rules.js";
@@ -20,6 +21,7 @@ export {
   findSiteRule,
   matchUrlPattern,
   mergeSiteRules,
+  resolveEffectiveTranslationArea,
   resolveMergedSiteRule,
   validateSiteRules,
 };
@@ -269,6 +271,8 @@ export const DEFAULT_CONFIG = {
   translationLanguagePairs: [],
   dualModeDomains: [],
   translationOnlyDomains: [],
+  wholePageDomains: [],
+  mainAreaDomains: [],
   translationModeUrlPattern: {},
   translationModeLanguagePattern: {},
   translationThemePatterns: {},

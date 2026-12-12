@@ -99,23 +99,47 @@ export function hasTranslationBoundaryDescendant(el, seen = null) {
   return false;
 }
 
-function collectUniqueSelectorTargets(root, selectors = []) {
+function collectUniqueSelectorTargets(root, selectors = [], onShadowRoot = null) {
   const targets = [];
   const pushed = new Set();
-  for (const sel of selectors) {
-    try {
-      if (root.matches?.(sel) && !pushed.has(root)) {
-        pushed.add(root);
-        targets.push(root);
-      }
-      root.querySelectorAll?.(sel).forEach((el) => {
-        if (!pushed.has(el)) {
-          pushed.add(el);
-          targets.push(el);
+  const visitedRoots = new Set();
+
+  const scanRoot = (scope) => {
+    if (!scope || visitedRoots.has(scope)) return;
+    visitedRoots.add(scope);
+    for (const sel of selectors) {
+      try {
+        if (scope.nodeType === 1 && scope.matches?.(sel) && !pushed.has(scope)) {
+          pushed.add(scope);
+          targets.push(scope);
         }
-      });
+        scope.querySelectorAll?.(sel).forEach((el) => {
+          if (!pushed.has(el)) {
+            pushed.add(el);
+            targets.push(el);
+          }
+        });
+      } catch {}
+    }
+    // Pierce open Shadow DOMs under scope so Web Component targets are discoverable in main-area mode too
+    try {
+      if (scope.nodeType === 1 && scope.shadowRoot && scope.id !== "bilingual-flow-shadow-host") {
+        onShadowRoot?.(scope.shadowRoot);
+        scanRoot(scope.shadowRoot);
+      }
+      const allNodes = scope.querySelectorAll?.("*");
+      if (allNodes) {
+        for (const node of allNodes) {
+          if (node.shadowRoot && node.id !== "bilingual-flow-shadow-host") {
+            onShadowRoot?.(node.shadowRoot);
+            scanRoot(node.shadowRoot);
+          }
+        }
+      }
     } catch {}
-  }
+  };
+
+  scanRoot(root);
   return targets;
 }
 
@@ -130,19 +154,129 @@ function compileRegexList(list) {
   return compiled;
 }
 
-export function isTranslatableText(text, minTextCount = 2, noTranslateRegexes = []) {
+const NON_SPACE_SCRIPT_RE =
+  /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f\u0e80-\u0eff\u1000-\u109f\u1780-\u17ff]/;
+
+/**
+ * Counts semantic words across both space-delimited scripts (Latin, Cyrillic, Arabic, etc.)
+ * and non-space-delimited scripts (CJK, Kana, Hangul, Thai, Khmer, Myanmar).
+ */
+export function countEffectiveWords(text) {
+  const s = stripPlaceholderTags(text).trim();
+  if (!s) return 0;
+  if (NON_SPACE_SCRIPT_RE.test(s)) {
+    return (s.match(/[\p{L}\p{N}]/gu) || []).length;
+  }
+  const tokens = s.split(/[\s/·•|—–]+/).filter((tok) => /\p{L}/u.test(tok));
+  return tokens.length;
+}
+
+export function isTranslatableText(text, minTextCount = 2, noTranslateRegexes = [], minWordCount = 1) {
   const s = String(text || "").trim();
   if (s.length < Math.max(1, minTextCount)) return false;
   if (/^[\d\s.,:%$€£¥+\-*/=<>()[\]{}!?@#&|^~`'"\\/_—–·•…|]+$/.test(s)) return false;
   if (/^https?:\/\/\S+$/i.test(s)) return false;
   if (/^@\w+$/.test(s)) return false;
+  if (/^#[^\s#]+$/.test(s)) return false;
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(s)) return false;
   if (/^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$/.test(s)) return false;
+  if (minWordCount > 1 && countEffectiveWords(s) < minWordCount) return false;
   for (const re of noTranslateRegexes) {
     try {
       if (re.test(s)) return false;
     } catch {}
   }
   return true;
+}
+
+function querySelectorDeep(root, sel) {
+  if (!root || !sel) return null;
+  try {
+    if (root.nodeType === 1 && root.matches?.(sel)) return root;
+    const direct = root.querySelector?.(sel) || root.querySelectorAll?.(sel)?.[0] || null;
+    if (direct) return direct;
+    if (root.nodeType === 1 && root.shadowRoot && root.id !== "bilingual-flow-shadow-host") {
+      const ownShadowHit = querySelectorDeep(root.shadowRoot, sel);
+      if (ownShadowHit) return ownShadowHit;
+    }
+    const allNodes = root.querySelectorAll?.("*");
+    if (allNodes) {
+      for (const node of allNodes) {
+        if (node.shadowRoot && node.id !== "bilingual-flow-shadow-host") {
+          const hit = querySelectorDeep(node.shadowRoot, sel);
+          if (hit) return hit;
+        }
+      }
+    }
+  } catch {}
+  return null;
+}
+
+/**
+ * Event-driven, Shadow-DOM-piercing, abortable waitForSelectors (surpasses official 50ms polling).
+ * Resolves synchronously (0ms) when selectors already exist; otherwise observes DOM mutations up to timeoutMs.
+ */
+export function waitForRuleSelectors(
+  selectors = [],
+  { root = typeof document !== "undefined" ? document : null, timeoutMs = 2500, isAborted = null, onCancel = null } = {},
+) {
+  if (!Array.isArray(selectors) || !selectors.length || !root) {
+    return Promise.resolve({ matched: true, timedOut: false, aborted: false });
+  }
+  const allPresent = () => selectors.every((sel) => querySelectorDeep(root, sel) !== null);
+  if (isAborted?.()) {
+    return Promise.resolve({ matched: false, timedOut: false, aborted: true });
+  }
+  if (allPresent()) {
+    return Promise.resolve({ matched: true, timedOut: false, aborted: false });
+  }
+  if (typeof MutationObserver !== "function") {
+    return Promise.resolve({ matched: false, timedOut: false, aborted: false });
+  }
+
+  const target = root.body || root.documentElement || root;
+  if (!target || (target.nodeType !== 1 && target.nodeType !== 9 && target.nodeType !== 11)) {
+    return Promise.resolve({ matched: false, timedOut: false, aborted: false });
+  }
+
+  const boundedMs = Math.min(Math.max(50, Number(timeoutMs) || 2500), 6000);
+  return new Promise((resolve) => {
+    let settled = false;
+    let obs = null;
+    let timer = null;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      obs?.disconnect();
+      obs = null;
+      resolve(result);
+    };
+
+    onCancel?.(() => finish({ matched: false, timedOut: false, aborted: true }));
+
+    obs = new MutationObserver(() => {
+      if (isAborted?.()) {
+        finish({ matched: false, timedOut: false, aborted: true });
+        return;
+      }
+      if (allPresent()) {
+        finish({ matched: true, timedOut: false, aborted: false });
+      }
+    });
+
+    try {
+      obs.observe(target, { childList: true, subtree: true });
+    } catch {
+      finish({ matched: false, timedOut: false, aborted: false });
+      return;
+    }
+
+    timer = setTimeout(() => {
+      finish({ matched: allPresent(), timedOut: !allPresent(), aborted: false });
+    }, boundedMs);
+  });
 }
 
 export function stripPlaceholderTags(str) {
@@ -218,16 +352,39 @@ function matchesSelectorDirect(el, selectors) {
   return false;
 }
 
-function matchesSelectorRegexes(el, regexList) {
-  if (!regexList?.length || !el) return false;
-  const cls = typeof el.className === "string" ? el.className : el.getAttribute?.("class") || "";
-  const id = el.id || "";
-  const descriptor = `${el.tagName || ""} ${id} ${cls}`.trim();
-  if (!descriptor) return false;
-  for (const raw of regexList) {
-    try {
-      if (new RegExp(raw, "i").test(descriptor)) return true;
-    } catch {}
+function matchesSelectorRegexes(el, regexSpec) {
+  if (!regexSpec || !el) return false;
+  if (Array.isArray(regexSpec)) {
+    if (!regexSpec.length) return false;
+    const cls = typeof el.className === "string" ? el.className : el.getAttribute?.("class") || "";
+    const id = el.id || "";
+    const descriptor = `${el.tagName || ""} ${id} ${cls}`.trim();
+    if (!descriptor) return false;
+    for (const raw of regexSpec) {
+      try {
+        if (new RegExp(raw, "i").test(descriptor)) return true;
+      } catch {}
+    }
+    return false;
+  }
+  if (typeof regexSpec === "object") {
+    const text = (el.textContent || "").trim();
+    for (const [sel, patterns] of Object.entries(regexSpec)) {
+      if (!Array.isArray(patterns) || !patterns.length) continue;
+      let matched = false;
+      try {
+        matched = Boolean(el.matches?.(sel) || el.closest?.(sel));
+      } catch {}
+      if (!matched) continue;
+      for (const raw of patterns) {
+        try {
+          const str = String(raw || "");
+          const slashMatch = str.match(/^\/(.+)\/([gimsuy]*)$/);
+          const re = slashMatch ? new RegExp(slashMatch[1], slashMatch[2].replace("g", "")) : new RegExp(str);
+          if (re.test(text)) return true;
+        } catch {}
+      }
+    }
   }
   return false;
 }
@@ -321,7 +478,13 @@ export function isExcludedElement(
   el,
   excludeSelectors = [],
   stayOriginalSelectors = [],
-  { allowPre = false, excludeSelectorsRegexes = [], excludeTagSet = EXCLUDE_TAGS, allowNotranslate = false } = {},
+  {
+    allowPre = false,
+    excludeSelectorsRegexes = [],
+    excludeTagSet = EXCLUDE_TAGS,
+    allowNotranslate = false,
+    includeSelectors = [],
+  } = {},
 ) {
   if (!el || el.nodeType !== 1) return true;
   if (!(allowPre && el.tagName === "PRE") && excludeTagSet.has(el.tagName)) return true;
@@ -340,9 +503,13 @@ export function isExcludedElement(
     const closestSel = ancestorBlockTags.length ? `${ancestorBlockTags.join(", ")}, ${closestIgnore}` : closestIgnore;
     if (el.closest?.(closestSel)) return true;
   }
-  if (matchesAnySelector(el, excludeSelectors)) return true;
   if (matchesAnySelector(el, stayOriginalSelectors)) return true;
   if (matchesSelectorRegexes(el, excludeSelectorsRegexes)) return true;
+  if (matchesAnySelector(el, excludeSelectors)) {
+    // Match official 1.35.4_0 iE(): explicit rule `selectors` directly matching el override soft `excludeSelectors`
+    if (includeSelectors?.length && matchesSelectorDirect(el, includeSelectors)) return false;
+    return true;
+  }
   return false;
 }
 
@@ -355,18 +522,31 @@ function getSafeStyle(el) {
   }
 }
 
-function isElementVisible(el) {
+function isElementVisible(el, { checkZeroRect = true } = {}) {
   if (!el || el.nodeType !== 1) return false;
   if (el.hidden === true || el.getAttribute?.("aria-hidden") === "true") return false;
   const style = getSafeStyle(el);
   if (style) {
-    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+    if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse" || style.opacity === "0") {
+      return false;
+    }
     if (style.clip === "rect(0px, 0px, 0px, 0px)") return false;
     if (style.display !== "contents" && typeof el.getBoundingClientRect === "function") {
       const rect = el.getBoundingClientRect();
-      if (rect.width === 0 && rect.height === 0) return false;
-      if ((rect.width <= 1 || rect.height <= 1) && (style.overflow === "hidden" || style.overflowY === "hidden")) {
+      const clipped =
+        style.overflow === "hidden" ||
+        style.overflow === "clip" ||
+        style.overflowY === "hidden" ||
+        style.overflowY === "clip";
+      if ((rect.width <= 1 || rect.height <= 1) && clipped) {
         return false;
+      }
+      if (rect.width === 0 && rect.height === 0) {
+        // Container elements (especially unstyled inline Web Components or wrappers around floated/fixed/absolute children)
+        // can report a 0x0 rect while their descendants are fully visible when overflow is not clipped.
+        if (checkZeroRect || clipped || (!el.children?.length && !el.shadowRoot)) {
+          return false;
+        }
       }
     }
   }
@@ -544,9 +724,15 @@ export function shouldDescendIntoChildren(
   for (const child of allChildren) {
     if (matchesSelectorDirect(child, extraInlineSelectors)) continue;
     if (matchesSelectorDirect(child, extraBlockSelectors)) return true;
+    if (child.shadowRoot) return true;
     if (CONTAINER_BLOCK_TAGS.has(child.tagName)) {
       if (child.tagName === "DIV" && isInlineLayoutDiv(child, el, inlineOpts)) continue;
       return true;
+    }
+    if (child.tagName?.includes("-") && child.children?.length > 0 && !matchesAnySelector(child, atomicBlockSelectors)) {
+      if (hasBlockDescendant(child, inlineOpts) || shouldDescendIntoChildren(child, atomicBlockSelectors, inlineOpts)) {
+        return true;
+      }
     }
   }
 
@@ -820,15 +1006,23 @@ function createRuleWalkerContext(siteRule = null, targetLanguage = "zh-CN", opts
     enablePreLineTranslation = false,
     lineBreakMaxTextCount = 0,
   } = opts;
-  const excludeSelectors = siteRule?.excludeSelectors || [];
+  const isWholePage = translationArea !== "main";
+  const useRuleSelectors = !isWholePage && Boolean(siteRule?.selectors?.length);
+  const excludeSelectors = isWholePage
+    ? siteRule?.coreExcludeSelectors || siteRule?.excludeSelectors || []
+    : siteRule?.excludeSelectors || [];
   const stayOriginalSelectors = siteRule?.stayOriginalSelectors || [];
   const atomicBlockSelectors = siteRule?.atomicBlockSelectors || [];
   const extraInlineSelectors = siteRule?.extraInlineSelectors || [];
   const extraBlockSelectors = siteRule?.extraBlockSelectors || [];
-  const excludeSelectorsRegexes = siteRule?.excludeSelectorsRegexes || [];
+  const excludeSelectorsRegexes = isWholePage ? [] : siteRule?.excludeSelectorsRegexes || [];
+  const includeSelectors = useRuleSelectors ? siteRule?.selectors || [] : [];
   const excludeTagSet = resolveRuleExcludeTagSet(siteRule);
   const allowNotranslate = Boolean(siteRule?.allowNotranslate);
-  const minTextCount = siteRule?.paragraphMinTextCount ?? 2;
+  const rawMinTextCount = siteRule?.paragraphMinTextCount ?? 2;
+  const minTextCount = isWholePage ? Math.min(rawMinTextCount, 2) : rawMinTextCount;
+  const rawMinWordCount = siteRule?.paragraphMinWordCount ?? 1;
+  const minWordCount = isWholePage ? 1 : Math.max(1, rawMinWordCount);
   const noTranslateRegexes = compileRegexList([
     ...(siteRule?.noTranslateRegexp || []),
     ...(siteRule?.excludeRegexps || []),
@@ -840,6 +1034,9 @@ function createRuleWalkerContext(siteRule = null, targetLanguage = "zh-CN", opts
 
   return {
     translationArea,
+    isWholePage,
+    useRuleSelectors,
+    includeSelectors,
     targetLanguage,
     configuredPairs,
     excludeSelectors,
@@ -851,6 +1048,7 @@ function createRuleWalkerContext(siteRule = null, targetLanguage = "zh-CN", opts
     excludeTagSet,
     allowNotranslate,
     minTextCount,
+    minWordCount,
     noTranslateRegexes,
     preLineActive,
     brLimit,
@@ -868,11 +1066,12 @@ function createRuleWalkerContext(siteRule = null, targetLanguage = "zh-CN", opts
         excludeSelectorsRegexes,
         excludeTagSet,
         allowNotranslate,
+        includeSelectors,
       });
     },
     canTranslateElement(el) {
       const text = (el.innerText ?? el.textContent ?? "").trim();
-      if (!isTranslatableText(text, minTextCount, noTranslateRegexes)) return false;
+      if (!isTranslatableText(text, minTextCount, noTranslateRegexes, minWordCount)) return false;
       if (isAlreadyTargetLanguage(text, targetLanguage, configuredPairs)) return false;
       return true;
     },
@@ -996,7 +1195,7 @@ export function collectTranslatableElements(
     if (hasTranslationBoundaryAncestor(el, seen)) return;
     const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
     if (ctx.isExcluded(el, isPreLike)) return;
-    if (!isElementVisible(el)) return;
+    if (!isElementVisible(el, { checkZeroRect: false })) return;
 
     if (ctx.translationArea === "main" && el !== root && el.matches?.(MAIN_AREA_CHROME_SELECTOR)) {
       return;
@@ -1009,6 +1208,9 @@ export function collectTranslatableElements(
 
     if (el.shadowRoot && el.id !== "bilingual-flow-shadow-host") {
       onShadowRoot?.(el.shadowRoot);
+      if (hasDirectNonEmptyText(el)) {
+        splitMixedBlockInlineRuns(el, ctx.mixedOpts);
+      }
       for (const sChild of Array.from(el.shadowRoot.children || [])) walk(sChild);
       for (const lChild of Array.from(el.children || [])) walk(lChild);
       return;
@@ -1033,8 +1235,8 @@ export function collectTranslatableElements(
     tryAdd(el);
   }
 
-  if (siteRule?.selectors?.length) {
-    const targets = collectUniqueSelectorTargets(root, siteRule.selectors);
+  if (ctx.useRuleSelectors) {
+    const targets = collectUniqueSelectorTargets(root, siteRule.selectors, onShadowRoot);
     for (const el of targets) walk(el);
     if (results.length > 0 || opts.strictSelectors) return results;
   }
@@ -1064,8 +1266,8 @@ export async function collectTranslatableElementsAsync(
   const seen = new Set();
   const stack = [];
 
-  if (siteRule?.selectors?.length) {
-    const targets = collectUniqueSelectorTargets(root, siteRule.selectors);
+  if (ctx.useRuleSelectors) {
+    const targets = collectUniqueSelectorTargets(root, siteRule.selectors, onShadowRoot);
     if (targets.length) {
       stack.push(...targets);
       stack.reverse();
@@ -1097,7 +1299,7 @@ export async function collectTranslatableElementsAsync(
     if (!el || el.nodeType !== 1 || hasTranslationBoundaryAncestor(el, seen)) continue;
     const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
     if (ctx.isExcluded(el, isPreLike)) continue;
-    if (!isElementVisible(el)) continue;
+    if (!isElementVisible(el, { checkZeroRect: false })) continue;
 
     if (ctx.translationArea === "main" && el !== root && el.matches?.(MAIN_AREA_CHROME_SELECTOR)) continue;
 
@@ -1105,6 +1307,9 @@ export async function collectTranslatableElementsAsync(
       tryAdd(el);
     } else if (el.shadowRoot && el.id !== "bilingual-flow-shadow-host") {
       onShadowRoot?.(el.shadowRoot);
+      if (hasDirectNonEmptyText(el)) {
+        splitMixedBlockInlineRuns(el, ctx.mixedOpts);
+      }
       const kids = [
         ...Array.from(el.shadowRoot.children || []),
         ...Array.from(el.children || []),

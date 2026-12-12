@@ -79,21 +79,51 @@ export const CURATED_HAND_TUNED_RULES = [
       "[slot='text-body']",
       "[slot='comment']",
       "[data-testid='comment']",
+      "[data-testid='search-post-with-content-preview']",
+      "[data-testid='search-post-unit']",
+      "[data-testid='sdui-post-unit']",
+      "[data-testid='post-content-preview']",
+      "[data-testid='search-post-content']",
+      "[data-testid='search-snippet']",
+      "[data-testid='search-comment-unit']",
+      "[data-testid='search-comment-content']",
+      "[id*='-post-rtjson-content']",
+      ".rendered-rtjson",
+      "search-telemetry-tracker p",
+      "shreddit-post [slot='text-body']",
       "shreddit-post p",
       "faceplate-batch .md",
       ".RichTextJSON-root",
       ".usertext-body",
       ".title > a",
     ],
+    removeExcludeSelectors: [
+      ".text-neutral-content-weak",
+    ],
     additionalExcludeSelectors: [
       "[slot='authorName']",
       "faceplate-timeago",
+      "time",
       "faceplate-screen-reader-content",
       ".sr-only",
+      "shreddit-comment-action-row",
+      "faceplate-hovercard",
+      "[data-testid='search-counter-row']",
+      "shreddit-post-overflow-menu",
       "pre",
       "code",
     ],
-    additionalStayOriginalSelectors: ["[slot='authorName']", "a[href^='/u/']", "a[href^='/user/']"],
+    additionalStayOriginalSelectors: [
+      "[slot='authorName']",
+      "[data-testid='subreddit-name']",
+      "a[href^='/u/']",
+      "a[href^='/user/']",
+    ],
+    paragraphMinTextCount: 2,
+    waitForSelectors: [
+      "shreddit-post, [data-testid='post-title-text'], [data-testid='search-post-with-content-preview'], [data-testid='post_author_link'], .thing",
+    ],
+    waitForSelectorsTimeout: 1500,
     globalStyles: {
       "[class*='line-clamp']": "-webkit-line-clamp: unset;",
       "a.pointer-events-none": "pointer-events: unset;",
@@ -381,8 +411,6 @@ export const GENERAL_RULE = mergeSiteRules(
       "[translate='no']",
       "[contenteditable]",
       "[contenteditable='true']",
-      "nav",
-      "[role='navigation']",
     ],
     stayOriginalSelectors: [],
     atomicBlockSelectors: [],
@@ -487,9 +515,12 @@ export function matchUrlPattern(url, patterns) {
           const patUrl = new URL(lp);
           const curUrl = new URL(lowerHref);
           if (patUrl.origin !== curUrl.origin) return false;
+          if (patUrl.pathname === "/") {
+            // "https://example.com" matches whole origin; "https://example.com/" matches root path "/" only
+            return lp.endsWith("/") ? curUrl.pathname === "/" : true;
+          }
           const patPath = patUrl.pathname.replace(/\/+$/, "");
-          if (!patPath) return true;
-          return curUrl.pathname.startsWith(patPath);
+          return curUrl.pathname === patPath || curUrl.pathname.startsWith(`${patPath}/`);
         } catch {}
       }
       return globToRegExp(lp).test(href);
@@ -500,15 +531,67 @@ export function matchUrlPattern(url, patterns) {
       const base = cleanBare.slice(2).split("/")[0];
       const matchesHost = host === base || host.endsWith(`.${base}`);
       if (!cleanBare.includes("/")) return matchesHost;
-      return globToRegExp(`*://${cleanBare}`).test(href);
+      return globToRegExp(`*://${lp}`).test(href);
     }
     if (cleanBare.includes("*")) {
+      if (cleanBare.includes("/")) {
+        return globToRegExp(`*://${lp}`).test(href);
+      }
       const escaped = cleanBare.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
       return new RegExp(`^${escaped}$`, "i").test(lowerHref) || (host && new RegExp(`^${escaped}$`, "i").test(host));
+    }
+    if (cleanBare.includes("/")) {
+      try {
+        const patUrl = new URL(`https://${lp}`);
+        const curUrl = new URL(lowerHref);
+        const patHost = patUrl.hostname.toLowerCase();
+        if (curUrl.hostname !== patHost && !curUrl.hostname.endsWith(`.${patHost}`)) return false;
+        const patPath = patUrl.pathname.replace(/\/+$/, "");
+        if (!patPath) return lp.endsWith("/") ? curUrl.pathname === "/" : true;
+        return curUrl.pathname === patPath || curUrl.pathname.startsWith(`${patPath}/`);
+      } catch {}
     }
     if (host && (host === cleanBare || host.endsWith(`.${cleanBare}`))) return true;
     return lowerHref.startsWith(cleanBare);
   });
+}
+
+/**
+ * Find the longest (most specific) matching URL/domain pattern from a list, or -1 if none match.
+ */
+function bestPatternMatchLength(url, patterns) {
+  if (!url || !Array.isArray(patterns) || !patterns.length) return -1;
+  let best = -1;
+  for (const raw of patterns) {
+    const p = String(raw || "").trim();
+    if (!p) continue;
+    if (matchUrlPattern(url, [p]) && p.length > best) {
+      best = p.length;
+    }
+  }
+  return best;
+}
+
+/**
+ * Resolve effective translation area ("all" | "main") for a URL:
+ * 1. Explicit per-tab runtime override (e.g. Alt+W toggle)
+ * 2. Per-domain rules: `wholePageDomains` ("all") vs `mainAreaDomains` ("main"), most specific pattern wins
+ * 3. Declarative `siteRule.translationArea` ("all" | "main")
+ * 4. Global default `config.translationArea` ("all" | "main")
+ */
+export function resolveEffectiveTranslationArea(url, config = null, siteRule = null, runtimeOverride = null) {
+  if (runtimeOverride === "all" || runtimeOverride === "main") {
+    return runtimeOverride;
+  }
+  const bestAll = bestPatternMatchLength(url, config?.wholePageDomains);
+  const bestMain = bestPatternMatchLength(url, config?.mainAreaDomains);
+  if (bestAll >= 0 || bestMain >= 0) {
+    return bestMain >= bestAll ? "main" : "all";
+  }
+  if (siteRule?.translationArea === "all" || siteRule?.translationArea === "main") {
+    return siteRule.translationArea;
+  }
+  return config?.translationArea === "main" ? "main" : "all";
 }
 
 function isPlainObject(v) {
@@ -521,14 +604,57 @@ function isPlainObject(v) {
  * Merge rule layers from lowest to highest priority.
  * `additional*` array fields append & deduplicate onto their target array;
  * plain arrays replace; plain objects shallow-merge.
+ * Also tracks `coreExcludeSelectors` (base safety excludes + `additionalExcludeSelectors`, minus `removeExcludeSelectors`)
+ * so whole-page (`translationArea: "all"`) mode preserves code/player/metadata safety excludes while lifting
+ * main-area chrome `excludeSelectors` (matching & surpassing official 1.35.4_0 body mode).
  */
 export function mergeSiteRules(base, ...overrides) {
   const result = {};
+  const coreExcludeSet = new Set();
+  let coreExcludeList = [];
+  const addCoreExclude = (items) => {
+    if (!Array.isArray(items)) return;
+    for (const item of items) {
+      const sig = typeof item === "string" ? item : JSON.stringify(item);
+      if (!coreExcludeSet.has(sig)) {
+        coreExcludeSet.add(sig);
+        coreExcludeList.push(item);
+      }
+    }
+  };
+  const removeCoreExclude = (items) => {
+    if (!Array.isArray(items) || !items.length) return;
+    const rem = new Set(items.map((item) => (typeof item === "string" ? item : JSON.stringify(item))));
+    coreExcludeList = coreExcludeList.filter((item) => {
+      const sig = typeof item === "string" ? item : JSON.stringify(item);
+      if (rem.has(sig)) {
+        coreExcludeSet.delete(sig);
+        return false;
+      }
+      return true;
+    });
+  };
+
   for (const rule of [base, ...overrides]) {
     if (!rule || typeof rule !== "object") continue;
 
+    if (rule.id === "general" && Array.isArray(rule.excludeSelectors)) {
+      addCoreExclude(rule.excludeSelectors);
+    }
+    if (Array.isArray(rule.coreExcludeSelectors)) {
+      addCoreExclude(rule.coreExcludeSelectors);
+    }
+
     for (const [key, value] of Object.entries(rule)) {
-      if (value === undefined || key in ADDITIONAL_FIELD_MAP || key in REMOVE_FIELD_MAP || key === "additionalMainFrameSelector") continue;
+      if (
+        value === undefined ||
+        key === "coreExcludeSelectors" ||
+        key in ADDITIONAL_FIELD_MAP ||
+        key in REMOVE_FIELD_MAP ||
+        key === "additionalMainFrameSelector"
+      ) {
+        continue;
+      }
       const existing = result[key];
       if (isPlainObject(existing) && isPlainObject(value)) {
         result[key] = { ...existing, ...value };
@@ -554,6 +680,9 @@ export function mergeSiteRules(base, ...overrides) {
         continue;
       }
       if (!Array.isArray(value)) continue;
+      if (key === "additionalExcludeSelectors") {
+        addCoreExclude(value);
+      }
       const existing = Array.isArray(result[target]) ? result[target] : [];
       const seen = new Set(existing.map((item) => (typeof item === "string" ? item : JSON.stringify(item))));
       const next = [...existing];
@@ -569,13 +698,20 @@ export function mergeSiteRules(base, ...overrides) {
 
     for (const [key, value] of Object.entries(rule)) {
       const target = REMOVE_FIELD_MAP[key];
-      if (!target || !Array.isArray(value) || !Array.isArray(result[target])) continue;
+      if (!target || !Array.isArray(value)) continue;
+      if (key === "removeExcludeSelectors") {
+        removeCoreExclude(value);
+      }
+      if (!Array.isArray(result[target])) continue;
       const removeSet = new Set(value.map((item) => (typeof item === "string" ? item : JSON.stringify(item))));
       result[target] = result[target].filter((item) => {
         const sig = typeof item === "string" ? item : JSON.stringify(item);
         return !removeSet.has(sig);
       });
     }
+  }
+  if (coreExcludeList.length) {
+    result.coreExcludeSelectors = coreExcludeList;
   }
   return result;
 }
@@ -603,19 +739,27 @@ function matchesRuleEntry(url, rule, doc = null) {
 
 /**
  * Resolve & merge all matching rules for a URL + DOM document:
- * GENERAL_RULE -> baseOverrides -> GENERATED_SITE_RULES -> CURATED_HAND_TUNED_RULES -> remoteRules -> customRules.
+ * GENERAL_RULE -> baseOverrides -> ported-* fallbacks -> official 1.35.4_0 rules (most-specific highest priority)
+ * -> CURATED_HAND_TUNED_RULES -> remoteRules -> customRules.
  */
 export function resolveMergedSiteRule(
   url,
   { customRules = [], remoteRules = [], doc = null, baseOverrides = {}, includeGeneral = true } = {},
 ) {
   const generatedMatches = GENERATED_SITE_RULES.filter((r) => matchesRuleEntry(url, r, doc));
+  // Official 1.35.4_0 rules are ordered most-specific first (e.g. redditList before reddit, googleSearch before google);
+  // reverse them so more-specific official rules override broader ones, and place legacy `ported-*` fallbacks below official rules.
+  const portedGenerated = generatedMatches.filter((r) => String(r.id || "").startsWith("ported-"));
+  const officialGenerated = generatedMatches
+    .filter((r) => !String(r.id || "").startsWith("ported-"))
+    .reverse();
   const curatedMatches = CURATED_HAND_TUNED_RULES.filter((r) => matchesRuleEntry(url, r, doc));
   const remoteMatches = (Array.isArray(remoteRules) ? remoteRules : []).filter((r) => matchesRuleEntry(url, r, doc));
   const customMatches = (Array.isArray(customRules) ? customRules : []).filter((r) => matchesRuleEntry(url, r, doc));
 
   const layers = [
-    ...generatedMatches,
+    ...portedGenerated,
+    ...officialGenerated,
     ...curatedMatches,
     ...remoteMatches,
     ...customMatches,
@@ -654,6 +798,7 @@ const KNOWN_VALID_RULE_ARRAY_FIELDS = [
   "injectedCss", "additionalInjectedCss", "removeInjectedCss", "immediatelyInjectedCss",
   "excludeTags", "removeExcludeTags", "stayOriginalTags", "removeStayOriginalTags",
   "inlineTags", "allBlockTags", "excludeRegexps", "noTranslateRegexp",
+  "waitForSelectors",
 ];
 
 /**
@@ -710,7 +855,17 @@ export function validateSiteRules(input) {
     if (rule.translationMode !== undefined && rule.translationMode !== "dual" && rule.translationMode !== "translation") {
       errors.push(`${prefix}.translationMode: must be "dual" or "translation".`);
     }
-    for (const numField of ["paragraphMinTextCount", "blockMinTextCount", "lineBreakMaxTextCount", "mainFrameMinTextCount"]) {
+    if (rule.translationArea !== undefined && rule.translationArea !== "all" && rule.translationArea !== "main") {
+      errors.push(`${prefix}.translationArea: must be "all" or "main".`);
+    }
+    for (const numField of [
+      "paragraphMinTextCount",
+      "paragraphMinWordCount",
+      "blockMinTextCount",
+      "lineBreakMaxTextCount",
+      "mainFrameMinTextCount",
+      "waitForSelectorsTimeout",
+    ]) {
       if (rule[numField] === undefined) continue;
       if (!Number.isInteger(rule[numField]) || rule[numField] < 0) {
         errors.push(`${prefix}.${numField}: must be a non-negative integer.`);

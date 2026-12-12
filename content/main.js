@@ -338,7 +338,8 @@ export async function runContentMain() {
   }
 
   async function handleToggleArea(syncFrames = true) {
-    const nextArea = config.translationArea === "main" ? "all" : "main";
+    const currentArea = translator._effectiveArea(config);
+    const nextArea = currentArea === "main" ? "all" : "main";
     config = await rpcCall("saveConfig", { translationArea: nextArea }).catch(() => ({
       ...config,
       translationArea: nextArea,
@@ -540,7 +541,7 @@ export async function runContentMain() {
           return {
             ...translator.getStats(),
             mode: config.translationMode,
-            area: config.translationArea,
+            area: translator._effectiveArea(config),
             mask: Boolean(config.translationMask),
             url: location.href,
             selectedText: String(window.getSelection?.()?.toString() || "").trim(),

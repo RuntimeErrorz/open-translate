@@ -13,6 +13,7 @@
 
 import {
   matchUrlPattern,
+  resolveEffectiveTranslationArea,
   resolveMergedSiteRule,
   resolveSceneProviderId,
 } from "../shared/constants.js";
@@ -25,6 +26,7 @@ import {
   WRAPPER_CLASS,
   collectElementTextNodes,
   collectTranslatableElementsAsync,
+  countEffectiveWords,
   hasTranslationBoundaryAncestor,
   hasTranslationBoundaryDescendant,
   isAlreadyTargetLanguage,
@@ -39,6 +41,7 @@ import {
   splitPreLikeText,
   stripPlaceholderTags,
   unwrapInlineRuns,
+  waitForRuleSelectors,
   yieldToHostScheduler,
 } from "./dom-walker.js";
 import { applyInPlaceTextReplacement, revertInPlaceTextReplacement } from "./inplace-mapper.js";
@@ -187,6 +190,7 @@ export class PageTranslator {
     this.flushTimer = null;
     this.moTimer = null;
     this.spaRescanTimer = null;
+    this._cancelWaitForSelectors = null;
     this.activePorts = new Set();
     this.trackedElements = new Set();
     this.records = new Set();
@@ -208,6 +212,7 @@ export class PageTranslator {
     this.lastErrorCount = 0;
     this.activeProviderUsed = null;
     this.immediateMode = false;
+    this.runtimeAreaOverride = null;
   }
 
   setRemoteRules(rules = []) {
@@ -350,9 +355,29 @@ export class PageTranslator {
     return resolveSceneProviderId(config, "webpage");
   }
 
+  _effectiveArea(config = this.config, siteRule = this.siteRule) {
+    return resolveEffectiveTranslationArea(
+      typeof location !== "undefined" ? location.href : "",
+      config,
+      siteRule,
+      this.runtimeAreaOverride,
+    );
+  }
+
   applyDocumentState(config) {
     const prev = this.config;
-    const prevProvider = prev ? this._effectiveProviderId(prev, this.siteRule) : null;
+    const prevSiteRule = this.siteRule;
+    const prevProvider = prev ? this._effectiveProviderId(prev, prevSiteRule) : null;
+    const prevArea = prev ? this._effectiveArea(prev, prevSiteRule) : null;
+
+    const areaConfigChanged =
+      prev &&
+      (prev.translationArea !== config.translationArea ||
+        JSON.stringify(prev.wholePageDomains || []) !== JSON.stringify(config.wholePageDomains || []) ||
+        JSON.stringify(prev.mainAreaDomains || []) !== JSON.stringify(config.mainAreaDomains || []));
+    if (areaConfigChanged) {
+      this.runtimeAreaOverride = null;
+    }
 
     this.config = config;
     this.siteRule = this._resolveRule(config);
@@ -360,6 +385,7 @@ export class PageTranslator {
     const nextMode = this._effectiveMode(config, this.siteRule);
     const nextTheme = this._effectiveTheme(config, this.siteRule);
     const nextProvider = this._effectiveProviderId(config, this.siteRule);
+    const nextArea = this._effectiveArea(config, this.siteRule);
 
     const rootEl = document.documentElement;
     rootEl.setAttribute("data-bf-theme", nextTheme);
@@ -402,7 +428,7 @@ export class PageTranslator {
     if (this.active) {
       const needsRetranslate =
         prev &&
-        (prev.translationArea !== config.translationArea ||
+        (prevArea !== nextArea ||
           prev.targetLanguage !== config.targetLanguage ||
           prev.sourceLanguage !== config.sourceLanguage ||
           prevProvider !== nextProvider ||
@@ -443,6 +469,7 @@ export class PageTranslator {
     const handleHrefTransition = (reason = "navigation") => {
       if (location.href === lastHref) return;
       lastHref = location.href;
+      this.runtimeAreaOverride = null;
       this.onUrlChange(location.href, reason);
       if (this.active) {
         const cfg = this.config;
@@ -508,7 +535,7 @@ export class PageTranslator {
       this._translatePageTitle(gen);
     }
 
-    const area = this.config.translationArea || "all";
+    const area = this._effectiveArea(this.config, this.siteRule);
     const roots = resolveTranslationRoots(document, this.siteRule, area);
     this._applyGlobalRuleAdjustments([document, ...this.shadowRoots]);
     for (const root of roots) {
@@ -522,7 +549,7 @@ export class PageTranslator {
           configuredPairs: this.config.translationLanguagePairs || [],
           enablePreLineTranslation: this.config.enablePreLineTranslation !== false,
           lineBreakMaxTextCount: this.config.lineBreakMaxTextCount || 0,
-          strictSelectors: Boolean(this.siteRule?.selectors?.length),
+          strictSelectors: area === "main" && Boolean(this.siteRule?.selectors?.length),
         },
       );
       if (!this.active || gen !== this.generation) return;
@@ -552,9 +579,23 @@ export class PageTranslator {
     if (this.siteRule?.isTranslateTitle !== false) {
       this._translatePageTitle(gen);
     }
+
+    if (this.siteRule?.waitForSelectors?.length) {
+      await waitForRuleSelectors(this.siteRule.waitForSelectors, {
+        root: document,
+        timeoutMs: this.siteRule.waitForSelectorsTimeout || 2500,
+        isAborted: () => !this.active || gen !== this.generation,
+        onCancel: (fn) => {
+          this._cancelWaitForSelectors = fn;
+        },
+      });
+      this._cancelWaitForSelectors = null;
+      if (gen !== this.generation || !this.active) return;
+    }
+
     this._setupIntersectionObserver();
 
-    const area = config.translationArea || "all";
+    const area = this._effectiveArea(config, this.siteRule);
     const roots = resolveTranslationRoots(document, this.siteRule, area);
     this._applyGlobalRuleAdjustments([document, ...this.shadowRoots]);
     this._setupMutationObserver(roots);
@@ -633,7 +674,7 @@ export class PageTranslator {
       return;
     }
     this.immediateMode = true;
-    const area = (config || this.config)?.translationArea || "all";
+    const area = this._effectiveArea(config || this.config, this.siteRule);
     const roots = resolveTranslationRoots(document, this.siteRule, area);
     const remaining = [];
     for (const root of roots) {
@@ -669,6 +710,10 @@ export class PageTranslator {
     this.moTimer = null;
     clearTimeout(this.spaRescanTimer);
     this.spaRescanTimer = null;
+    if (this._cancelWaitForSelectors) {
+      this._cancelWaitForSelectors();
+      this._cancelWaitForSelectors = null;
+    }
     this.pendingQueue = [];
     for (const port of this.activePorts) {
       try {
@@ -753,6 +798,7 @@ export class PageTranslator {
   }
 
   setArea(area) {
+    this.runtimeAreaOverride = area === "main" || area === "all" ? area : null;
     if (!this.config) return;
     this.config.translationArea = area;
     if (this.active) {
@@ -775,7 +821,8 @@ export class PageTranslator {
   async translateSingleElement(el, config, scene = "mouseHover") {
     this.config = config;
     this.siteRule = this._resolveRule(config);
-    if (!el || isExcludedElement(el, this.siteRule?.excludeSelectors, this.siteRule?.stayOriginalSelectors)) return;
+    const filterOpts = this._ruleFilterOpts();
+    if (!el || isExcludedElement(el, filterOpts.excludeSelectors, filterOpts.stayOriginalSelectors, filterOpts)) return;
     this.ensureStyles();
     document.documentElement.setAttribute("data-bf-theme", this._effectiveTheme(config, this.siteRule));
 
@@ -793,6 +840,7 @@ export class PageTranslator {
     if (this.shadowRoots.has(sr)) return;
     this.shadowRoots.add(sr);
     this.ensureStyles(sr);
+    this._applyGlobalRuleAdjustments([sr]);
     this.mo?.observe(sr, {
       childList: true,
       subtree: true,
@@ -935,14 +983,19 @@ export class PageTranslator {
   }
 
   _ruleFilterOpts() {
+    const area = this._effectiveArea(this.config, this.siteRule);
+    const isWholePage = area !== "main";
     return {
-      excludeSelectors: this.siteRule?.excludeSelectors || [],
+      excludeSelectors: isWholePage
+        ? this.siteRule?.coreExcludeSelectors || this.siteRule?.excludeSelectors || []
+        : this.siteRule?.excludeSelectors || [],
       stayOriginalSelectors: this.siteRule?.stayOriginalSelectors || [],
       extraInlineSelectors: this.siteRule?.extraInlineSelectors || [],
       extraBlockSelectors: this.siteRule?.extraBlockSelectors || [],
       ignoreRichSelectors: this.siteRule?.ignoreRichSelectors || [],
       stayOriginalTags: this.siteRule?.stayOriginalTags || [],
       allowNotranslate: Boolean(this.siteRule?.allowNotranslate),
+      includeSelectors: !isWholePage ? this.siteRule?.selectors || [] : [],
     };
   }
 
@@ -1198,7 +1251,6 @@ export class PageTranslator {
     this.moTimer = null;
     const addedNodes = new Set();
     const mutationExclude = this.siteRule?.mutationExcludeSelectors || [];
-    const ruleSelectors = Array.isArray(this.siteRule?.selectors) ? this.siteRule.selectors : [];
     const moGen = this.generation;
 
     this.mo = new MutationObserver((mutations) => {
@@ -1246,6 +1298,9 @@ export class PageTranslator {
         const tgt = m.target?.nodeType === 3 ? m.target.parentElement : m.target;
         if (tgt && tgt.nodeType === 1 && tgt !== document.body && tgt !== document.documentElement) {
           if (!this._hasActiveRelation(tgt)) {
+            const activeArea = this._effectiveArea(this.config, this.siteRule);
+            const ruleSelectors =
+              activeArea === "main" && Array.isArray(this.siteRule?.selectors) ? this.siteRule.selectors : [];
             let matchedContainer = null;
             for (const sel of ruleSelectors) {
               try {
@@ -1280,7 +1335,7 @@ export class PageTranslator {
             !rawSnapshot.some((other) => other !== n && other.isConnected && other.contains?.(n)),
         );
         if (snapshot.length) this._applyGlobalRuleAdjustments(snapshot);
-        const area = this.config?.translationArea || "all";
+        const area = this._effectiveArea(this.config, this.siteRule);
         const activeRoots = area === "main" ? resolveTranslationRoots(document, this.siteRule, "main") : null;
 
         for (const node of snapshot) {
@@ -1295,7 +1350,7 @@ export class PageTranslator {
             configuredPairs: this.config?.translationLanguagePairs || [],
             enablePreLineTranslation: this.config?.enablePreLineTranslation !== false,
             lineBreakMaxTextCount: this.config?.lineBreakMaxTextCount || 0,
-            strictSelectors: Boolean(this.siteRule?.selectors?.length),
+            strictSelectors: area === "main" && Boolean(this.siteRule?.selectors?.length),
             schedulerPriority: "background",
           });
           if (!this.active || moGen !== this.generation) return;
@@ -1512,10 +1567,14 @@ export class PageTranslator {
 
     const targetLang = this.config?.targetLanguage || "zh-CN";
     const plainSource = stripTags(serializedText).trim();
-    const minLen = this.siteRule?.paragraphMinTextCount ?? 2;
+    const area = this._effectiveArea(this.config, this.siteRule);
+    const rawMinLen = this.siteRule?.paragraphMinTextCount ?? 2;
+    const minLen = area !== "main" ? Math.min(rawMinLen, 2) : rawMinLen;
+    const minWordCount = area !== "main" ? 1 : Math.max(1, this.siteRule?.paragraphMinWordCount ?? 1);
     if (
       !serializedText ||
       plainSource.length < minLen ||
+      (minWordCount > 1 && countEffectiveWords(plainSource) < minWordCount) ||
       isAlreadyTargetLanguage(plainSource, targetLang, this.config?.translationLanguagePairs || [])
     ) {
       el.removeAttribute(WALKED_ATTR);
