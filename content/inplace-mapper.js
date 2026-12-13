@@ -70,48 +70,77 @@ function elementSignature(el) {
   return sig;
 }
 
-function textNodeSignature(textNode, rootBoundary) {
-  const parent = textNode.parentElement;
-  if (!parent || parent === rootBoundary) return "self";
-  const parentSig = elementSignature(parent);
+function textNodeIndexInParent(textNode) {
+  const parent = textNode?.parentElement;
+  if (!parent) return 0;
   let tidx = 0;
   for (const child of parent.childNodes || []) {
     if (child === textNode) break;
     if (child.nodeType === 3 && (child.nodeValue || "").trim().length > 0) tidx += 1;
   }
-  const siblings = parent.parentElement?.children || [];
-  let eidx = -1;
-  for (let i = 0; i < siblings.length; i++) {
-    if (siblings[i] === parent) {
-      eidx = i;
-      break;
-    }
-  }
-  return `${parentSig}|eidx:${eidx}|tidx:${tidx}`;
+  return tidx;
+}
+
+function textNodeSignature(textNode, rootBoundary) {
+  const parent = textNode.parentElement;
+  if (!parent || parent === rootBoundary) return "self";
+  const parentSig = elementSignature(parent);
+  const tidx = textNodeIndexInParent(textNode);
+  return `${parentSig}|tidx:${tidx}`;
 }
 
 /**
- * Structural pairing with Length-Order Inversion Guard (matches Immersive Translate's `lrt`).
+ * Structural pairing with Exact Original-Element Identity + Length-Order Inversion Guard
+ * (surpasses Immersive Translate's `lrt` when stayOriginal/emote/media siblings sit between inline spans).
  */
-export function pairTextNodesStructurally(sourceNodes, targetNodes, sourceRoot, targetRoot) {
+export function pairTextNodesStructurally(
+  sourceNodes,
+  targetNodes,
+  sourceRoot,
+  targetRoot,
+  targetToOriginalEl = null,
+) {
   if (!sourceNodes.length || sourceNodes.length !== targetNodes.length) {
     return { ok: false, pairs: [], reason: "count-mismatch" };
   }
 
-  // Bucket source nodes by structural signature
+  const matchedByTarget = new Map();
+  const usedSources = new Set();
+
+  // Pass 0: Exact original-element identity match via tagMap (never confused by emotes/mentions/stayOriginal siblings)
+  if (targetToOriginalEl) {
+    const byOrigEl = new Map();
+    for (const s of sourceNodes) {
+      const parent = s.parentElement;
+      if (!parent || parent === sourceRoot) continue;
+      const list = byOrigEl.get(parent) || [];
+      list.push(s);
+      byOrigEl.set(parent, list);
+    }
+    for (const t of targetNodes) {
+      const origParent = t.parentElement ? targetToOriginalEl.get(t.parentElement) : null;
+      if (!origParent) continue;
+      const bucket = byOrigEl.get(origParent);
+      if (bucket && bucket.length > 0) {
+        const s = bucket.shift();
+        matchedByTarget.set(t, s);
+        usedSources.add(s);
+      }
+    }
+  }
+
+  // Pass 1: Semantic structural signature match (parent tag + href/role + text index, preserving reading order)
   const sigBuckets = new Map();
   for (const s of sourceNodes) {
+    if (usedSources.has(s)) continue;
     const sig = textNodeSignature(s, sourceRoot);
     const list = sigBuckets.get(sig) || [];
     list.push(s);
     sigBuckets.set(sig, list);
   }
 
-  const matchedByTarget = new Map();
-  const usedSources = new Set();
-
-  // Pass 1: Exact structural signature match (parent tag + href + position)
   for (const t of targetNodes) {
+    if (matchedByTarget.has(t)) continue;
     const sig = textNodeSignature(t, targetRoot);
     const bucket = sigBuckets.get(sig);
     if (bucket && bucket.length > 0) {
@@ -211,13 +240,19 @@ export function applyInPlaceTextReplacement(
 
   // Token-Level Structural Mapping for multi-node / rich inline elements
   if (sourceNodes.length > 1 && tagMap?.length > 0 && doc?.createElement) {
+    const targetToOriginalEl = new WeakMap();
     const tempContainer = doc.createElement("div");
     tempContainer.appendChild(
-      renderTranslatedIntoFragment(translatedText, tagMap, doc, { skipStayOriginal: true })
+      renderTranslatedIntoFragment(translatedText, tagMap, doc, {
+        skipStayOriginal: true,
+        onElementCreated: (createdEl, spec) => {
+          if (spec?.originalEl) targetToOriginalEl.set(createdEl, spec.originalEl);
+        },
+      })
     );
     const targetNodes = collectCleanTextNodes(tempContainer, { checkVisibility: false });
 
-    const paired = pairTextNodesStructurally(sourceNodes, targetNodes, el, tempContainer);
+    const paired = pairTextNodesStructurally(sourceNodes, targetNodes, el, tempContainer, targetToOriginalEl);
     if (paired.ok) {
       for (const { source, target } of paired.pairs) {
         const orig = source.nodeValue || "";

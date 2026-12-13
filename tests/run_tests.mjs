@@ -1731,4 +1731,241 @@ console.log("21. Whole-page vs main-area area semantics, rule precedence, & Redd
   console.log("   OK");
 }
 
+// 22. Twitch live chat in main/all modes, emote-mixed atomic chat body, WAI-ARIA role="log", & non-starving MO
+console.log("22. Twitch chat main-area/all-area, emote atomicity, ARIA role=log, & non-starving MO...");
+{
+  const { resolveMergedSiteRule } = await import("../shared/site-rules.js");
+  const {
+    collectTranslatableElements,
+    collectTranslatableElementsAsync,
+    resolveTranslationRoots,
+    serializeInlineHtml,
+    shouldSkipRepetitiveWidget,
+  } = await import("../content/dom-walker.js");
+
+  const twitchRule = resolveMergedSiteRule("https://www.twitch.tv/whatiskami");
+  assert.equal(twitchRule.id, "twitch");
+  assert.ok(twitchRule.mainFrameSelector?.includes(".chat-room"), "Twitch rule must include .chat-room in mainFrameSelector");
+  assert.ok(twitchRule.excludeSelectors.includes(".persistent-player"), "Twitch rule must keep .persistent-player exclude");
+  assert.ok(twitchRule.excludeSelectors.includes(".chat-line__username-container"), "Twitch rule must keep username exclude");
+  assert.ok(twitchRule.atomicBlockSelectors.includes("[data-a-target='chat-line-message-body']"), "Twitch chat body must be atomic");
+  assert.ok(twitchRule.stayOriginalSelectors.includes(".chat-line__message--emote-button"), "Twitch emotes must stay original");
+  assert.equal(resolveMergedSiteRule("https://m.twitch.tv/whatiskami").id, "twitch");
+
+  const mkChatEl = (tag, { attrs = {}, text = "", children = [], rect = null, style = null } = {}) => {
+    const attrMap = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      childNodes: [],
+      children: [],
+      parentElement: null,
+      parentNode: null,
+      isConnected: true,
+      style: {},
+      _style: style || { display: "block", visibility: "visible", opacity: "1", overflow: "visible", overflowY: "visible" },
+      _rect: rect || { width: 320, height: 40, top: 0, left: 0, bottom: 40, right: 320 },
+      get id() { return attrMap.get("id") || ""; },
+      get className() { return attrMap.get("class") || ""; },
+      classList: {
+        contains: (c) => String(attrMap.get("class") || "").split(/\s+/).includes(c),
+        add: (c) => attrMap.set("class", `${attrMap.get("class") || ""} ${c}`.trim()),
+      },
+      get textContent() {
+        return el.childNodes.map((n) => (n.nodeType === 3 ? n.nodeValue : n.textContent)).join("");
+      },
+      get innerText() { return el.textContent; },
+      hasAttribute: (k) => attrMap.has(k),
+      getAttribute: (k) => (attrMap.has(k) ? attrMap.get(k) : null),
+      setAttribute: (k, v) => attrMap.set(k, String(v)),
+      removeAttribute: (k) => attrMap.delete(k),
+      getBoundingClientRect: () => el._rect,
+      matches(sel) {
+        for (const rawPart of String(sel).split(",").map((s) => s.trim()).filter(Boolean)) {
+          const tokens = rawPart.split(/\s+/);
+          const matchSingle = (node, tok) => {
+            if (!node || node.nodeType !== 1) return false;
+            const tagM = tok.match(/^([a-zA-Z0-9_-]+)/);
+            if (tagM && node.tagName !== tagM[1].toUpperCase()) return false;
+            for (const m of tok.matchAll(/\.([a-zA-Z0-9_-]+)/g)) {
+              if (!node.classList.contains(m[1])) return false;
+            }
+            for (const m of tok.matchAll(/#([a-zA-Z0-9_-]+)/g)) {
+              if (node.id !== m[1]) return false;
+            }
+            for (const m of tok.matchAll(/\[([^\]=]+)(?:=['"]?([^'"\]]+)['"]?)?\]/g)) {
+              if (m[2] !== undefined) {
+                if (node.getAttribute(m[1]) !== m[2]) return false;
+              } else if (!node.hasAttribute(m[1])) {
+                return false;
+              }
+            }
+            return true;
+          };
+          if (!matchSingle(el, tokens[tokens.length - 1])) continue;
+          if (tokens.length === 1) return true;
+          let cur = el.parentElement;
+          let idx = tokens.length - 2;
+          while (cur && idx >= 0) {
+            if (matchSingle(cur, tokens[idx])) idx -= 1;
+            cur = cur.parentElement;
+          }
+          if (idx < 0) return true;
+        }
+        return false;
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur) {
+          if (cur.matches?.(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      contains(other) {
+        let cur = other;
+        while (cur) {
+          if (cur === el) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const ch of n.children || []) {
+            if (ch.matches?.(sel)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(el);
+        return out;
+      },
+      querySelector(sel) { return el.querySelectorAll(sel)[0] || null; },
+      appendChild(child) {
+        child.parentElement = el;
+        child.parentNode = el;
+        el.childNodes.push(child);
+        if (child.nodeType === 1) el.children.push(child);
+        return child;
+      },
+    };
+    if (text) el.childNodes.push({ nodeType: 3, nodeValue: text, parentElement: el, parentNode: el, isConnected: true });
+    for (const ch of children) el.appendChild(ch);
+    return el;
+  };
+
+  const prevCS22 = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = (el) => el?._style || { display: "block", visibility: "visible", opacity: "1", overflow: "visible", overflowY: "visible" };
+  try {
+    // Build Twitch page DOM: <main> (player + stream title) + <div role="complementary"><aside id="live-page-chat"><div class="stream-chat"><section class="chat-room">
+    const playerOverlay = mkChatEl("div", { attrs: { class: "persistent-player" }, text: "Live player status text" });
+    const streamTitle = mkChatEl("h2", { text: "Watching pro tournament matches and discussing meta changes today with everyone in stream live commentary and post-game breakdown" });
+    const mainCol = mkChatEl("main", { attrs: { class: "twilight-main" }, children: [playerOverlay, streamTitle], rect: { width: 900, height: 700 } });
+
+    const userSpan = mkChatEl("div", { attrs: { class: "chat-line__username-container" }, text: "y247a" });
+    const colonSpan = mkChatEl("span", { attrs: { "aria-hidden": "true" }, text: ": ", style: { display: "inline", visibility: "visible", opacity: "1" } });
+    const frag1 = mkChatEl("span", { attrs: { class: "text-fragment", "data-a-target": "chat-message-text" }, text: "that play was insane ", style: { display: "inline", visibility: "visible", opacity: "1" } });
+    const emoteImg = mkChatEl("img", { attrs: { class: "chat-line__message--emote", alt: "KEKW" }, style: { display: "inline-block", visibility: "visible", opacity: "1" } });
+    const emoteWrap = mkChatEl("div", { attrs: { class: "chat-line__message--emote-button" }, children: [emoteImg], style: { display: "inline-block", visibility: "visible", opacity: "1" } });
+    const frag2 = mkChatEl("span", { attrs: { class: "text-fragment", "data-a-target": "chat-message-text" }, text: " cant believe he survived", style: { display: "inline", visibility: "visible", opacity: "1" } });
+    const mentionSpan = mkChatEl("span", { attrs: { class: "mention-fragment", "data-a-target": "chat-message-mention" }, text: "@whatiskami", style: { display: "inline", visibility: "visible", opacity: "1" } });
+    const msgBody = mkChatEl("span", {
+      attrs: { "data-a-target": "chat-line-message-body" },
+      children: [mentionSpan, frag1, emoteWrap, frag2],
+      style: { display: "inline", visibility: "visible", opacity: "1" },
+    });
+    const noBg = mkChatEl("div", { attrs: { class: "chat-line__no-background" }, children: [userSpan, colonSpan, msgBody] });
+    const chatLine = mkChatEl("div", { attrs: { class: "chat-line__message", "data-a-target": "chat-line-message" }, children: [noBg] });
+    const logList = mkChatEl("div", { attrs: { role: "log", class: "chat-scrollable-area__message-container" }, children: [chatLine], rect: { width: 340, height: 420 } });
+    const chatRoom = mkChatEl("section", { attrs: { class: "chat-room" }, children: [logList], rect: { width: 340, height: 450 } });
+    const streamChat = mkChatEl("div", { attrs: { class: "stream-chat" }, children: [chatRoom], rect: { width: 340, height: 490 } });
+    const chatAside = mkChatEl("aside", { attrs: { id: "live-page-chat" }, children: [streamChat], rect: { width: 0, height: 490 } });
+    const rightCol = mkChatEl("div", { attrs: { class: "right-column", role: "complementary" }, children: [chatAside], rect: { width: 0, height: 490 } });
+    const leftNav = mkChatEl("nav", { children: [mkChatEl("a", { text: "Browse Channels" })] });
+    const twitchBody = mkChatEl("body", { children: [leftNav, mainCol, rightCol] });
+    const twitchDoc = { body: twitchBody, querySelectorAll: (sel) => twitchBody.querySelectorAll(sel) };
+
+    // A) Main-area mode on Twitch must include BOTH <main> and .stream-chat (deduped against nested .chat-room), excluding <nav>
+    const mainRoots = resolveTranslationRoots(twitchDoc, twitchRule, "main");
+    assert.ok(mainRoots.includes(mainCol), "Twitch main roots must include <main>");
+    assert.ok(mainRoots.includes(streamChat), "Twitch main roots must include .stream-chat");
+    assert.equal(mainRoots.includes(chatRoom), false, "Nested .chat-room inside .stream-chat must be deduplicated");
+
+    const mainCollected = [];
+    for (const r of mainRoots) {
+      mainCollected.push(...(await collectTranslatableElementsAsync(r, twitchRule, "zh-CN", { translationArea: "main" })));
+    }
+    assert.ok(mainCollected.includes(msgBody), "Twitch main-area mode must collect chat-line-message-body as a single atomic unit");
+    assert.equal(mainCollected.includes(frag1), false, "Emote-mixed chat body must NOT split into fragments");
+    assert.equal(mainCollected.includes(userSpan), false, "Username container must be excluded");
+    assert.equal(mainCollected.includes(playerOverlay), false, "Video player must be excluded");
+
+    // B) Serialization + in-place translation-only mapping of emote-mixed + @mention chat body
+    //    must preserve exact left-to-right order around stayOriginal mention & emote (never swap halves)
+    const ser = serializeInlineHtml(msgBody, {
+      excludeSelectors: twitchRule.excludeSelectors,
+      stayOriginalSelectors: twitchRule.stayOriginalSelectors,
+    });
+    assert.ok(ser.serializedText.includes('translate="no"'), "@mention must serialize as stayOriginal placeholder");
+    assert.ok(ser.serializedText.includes("that play was insane"), "Text before emote must be serialized");
+    assert.ok(ser.serializedText.includes("cant believe he survived"), "Text after emote must be serialized");
+
+    const mockMiniDoc = {
+      createElement: (tag) => mkChatEl(tag),
+      createTextNode: (t) => ({ nodeType: 3, nodeValue: String(t), parentElement: null, parentNode: null }),
+      createDocumentFragment: () => ({
+        nodeType: 11,
+        childNodes: [],
+        children: [],
+        appendChild(c) { this.childNodes.push(c); if (c.nodeType === 1) this.children.push(c); return c; },
+      }),
+    };
+    const origAppend = msgBody.appendChild;
+    const patchFragAppend = (el) => {
+      const base = el.appendChild;
+      el.appendChild = (ch) => {
+        if (ch?.nodeType === 11) {
+          for (const sub of [...ch.childNodes]) el.appendChild(sub);
+          return ch;
+        }
+        return base.call(el, ch);
+      };
+      return el;
+    };
+    const prevCreate = mockMiniDoc.createElement;
+    mockMiniDoc.createElement = (tag) => patchFragAppend(prevCreate(tag));
+    const translatedHtml = '<span id="0" translate="no"></span><span id="1">那波操作太疯狂了 </span><span id="2"> 不敢相信他活了下来</span>';
+    const inPlaceBackup = applyInPlaceTextReplacement(msgBody, translatedHtml, ser.tagMap, "zh-CN", mockMiniDoc, {
+      excludeSelectors: twitchRule.excludeSelectors,
+      stayOriginalSelectors: twitchRule.stayOriginalSelectors,
+    });
+    assert.equal(inPlaceBackup.mode, "structural-inplace");
+    assert.equal(mentionSpan.textContent, "@whatiskami", "@mention must stay untouched");
+    assert.equal(frag1.textContent.trim(), "那波操作太疯狂了", "First fragment before emote must receive first translation half");
+    assert.equal(frag2.textContent.trim(), "不敢相信他活了下来", "Second fragment after emote must receive second translation half");
+    revertInPlaceTextReplacement(msgBody, inPlaceBackup);
+    assert.equal(frag1.textContent, "that play was insane ");
+    assert.equal(frag2.textContent, " cant believe he survived");
+    msgBody.appendChild = origAppend;
+
+    // C) Generic WAI-ARIA role="log" fallback without any site rule (works for any ARIA chat app in main mode)
+    const genericRoots = resolveTranslationRoots(twitchDoc, null, "main");
+    assert.ok(genericRoots.includes(mainCol), "Generic main roots include <main>");
+    assert.ok(genericRoots.includes(logList), "Generic main roots include visible WAI-ARIA role='log' chat pane");
+
+    // D) shouldSkipRepetitiveWidget must NOT skip short chat messages inside role="log" even with 30+ short siblings
+    const shortMsgChildren = Array.from({ length: 30 }, (_, idx) =>
+      mkChatEl("div", { text: `gg nice ${idx}` }),
+    );
+    const busyLog = mkChatEl("div", { attrs: { role: "log" }, children: shortMsgChildren });
+    assert.equal(shouldSkipRepetitiveWidget(shortMsgChildren[0]), false, "Short chat lines in role='log' must not be skipped as repetitive widgets");
+    const nonLogList = mkChatEl("div", { children: Array.from({ length: 30 }, (_, idx) => mkChatEl("span", { text: `tag${idx}` })) });
+    assert.equal(shouldSkipRepetitiveWidget(nonLogList.children[0]), true, "Non-log 30-item short badge cloud should still be skipped");
+  } finally {
+    globalThis.getComputedStyle = prevCS22;
+  }
+  console.log("   OK");
+}
+
 console.log("\nALL TESTS PASSED!");

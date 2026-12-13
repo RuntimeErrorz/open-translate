@@ -189,6 +189,7 @@ export class PageTranslator {
     this.pendingQueue = [];
     this.flushTimer = null;
     this.moTimer = null;
+    this.moFirstQueuedAt = 0;
     this.spaRescanTimer = null;
     this._cancelWaitForSelectors = null;
     this.activePorts = new Set();
@@ -708,6 +709,7 @@ export class PageTranslator {
     this.flushTimer = null;
     clearTimeout(this.moTimer);
     this.moTimer = null;
+    this.moFirstQueuedAt = 0;
     clearTimeout(this.spaRescanTimer);
     this.spaRescanTimer = null;
     if (this._cancelWaitForSelectors) {
@@ -1249,12 +1251,124 @@ export class PageTranslator {
     this.mo?.disconnect();
     clearTimeout(this.moTimer);
     this.moTimer = null;
+    this.moFirstQueuedAt = 0;
     const addedNodes = new Set();
-    const mutationExclude = this.siteRule?.mutationExcludeSelectors || [];
     const moGen = this.generation;
+
+    const getMoIgnoreSelectors = () => {
+      const filterOpts = this._ruleFilterOpts();
+      const baseExcludes = (filterOpts.excludeSelectors || []).filter(
+        (s) => s !== ".notranslate" && s !== "[translate='no']",
+      );
+      return [...(this.siteRule?.mutationExcludeSelectors || []), ...baseExcludes];
+    };
+
+    const matchesMoIgnore = (el, selectors) => {
+      if (!el || el.nodeType !== 1 || !selectors.length) return false;
+      for (const sel of selectors) {
+        try {
+          if (el.matches?.(sel) || el.closest?.(sel)) return true;
+        } catch {}
+      }
+      return false;
+    };
+
+    const flushMutations = async () => {
+      this.moTimer = null;
+      this.moFirstQueuedAt = 0;
+      if (!this.active || moGen !== this.generation) return;
+      await yieldToHostScheduler("background", 150);
+      if (!this.active || moGen !== this.generation) return;
+      const rawSnapshot = Array.from(addedNodes);
+      addedNodes.clear();
+
+      // Filter disconnected / boundary-ancestor nodes FIRST, then deduplicate nested descendants.
+      // Containers with an already-translated descendant (e.g. live chat lists or panels receiving
+      // new sibling messages) remain eligible so collectTranslatableElementsAsync can skip walked
+      // siblings while discovering newly added ones.
+      const eligible = rawSnapshot.filter((n) => n.isConnected && !hasTranslationBoundaryAncestor(n));
+      const snapshot = eligible.filter(
+        (n) => !eligible.some((other) => other !== n && other.contains?.(n)),
+      );
+      if (snapshot.length) this._applyGlobalRuleAdjustments(snapshot);
+
+      const area = this._effectiveArea(this.config, this.siteRule);
+      const activeRoots = area === "main" ? resolveTranslationRoots(document, this.siteRule, "main") : null;
+      const scanTargets = [];
+      const seenTargets = new Set();
+      const pushTarget = (t) => {
+        if (t && t.isConnected && !seenTargets.has(t) && !hasTranslationBoundaryAncestor(t)) {
+          seenTargets.add(t);
+          scanTargets.push(t);
+        }
+      };
+
+      for (const node of snapshot) {
+        if (!activeRoots) {
+          pushTarget(node);
+          continue;
+        }
+        if (activeRoots.some((r) => r === node || r.contains(node))) {
+          pushTarget(node);
+          continue;
+        }
+        for (const r of activeRoots) {
+          if (node.contains?.(r)) pushTarget(r);
+        }
+      }
+
+      for (const target of scanTargets) {
+        if (!this.active || moGen !== this.generation) return;
+        if (!target.isConnected || hasTranslationBoundaryAncestor(target)) continue;
+        const els = await collectTranslatableElementsAsync(target, this.siteRule, this.config?.targetLanguage, {
+          translationArea: area,
+          onShadowRoot: (sr) => this._registerShadowRoot(sr),
+          configuredPairs: this.config?.translationLanguagePairs || [],
+          enablePreLineTranslation: this.config?.enablePreLineTranslation !== false,
+          lineBreakMaxTextCount: this.config?.lineBreakMaxTextCount || 0,
+          strictSelectors: area === "main" && Boolean(this.siteRule?.selectors?.length),
+          schedulerPriority: "background",
+        });
+        if (!this.active || moGen !== this.generation) return;
+        if (this.immediateMode) this.enqueueImmediateElements(els);
+        else for (const el of els) this._observeElement(el);
+      }
+
+      if (addedNodes.size > 0 && !this.moTimer && this.active && moGen === this.generation) {
+        this.moFirstQueuedAt = Date.now();
+        this.moTimer = setTimeout(flushMutations, 120);
+      }
+    };
+
+    const scheduleFlush = () => {
+      const now = Date.now();
+      if (!this.moFirstQueuedAt) this.moFirstQueuedAt = now;
+      const elapsed = now - this.moFirstQueuedAt;
+      const maxWaitMs = 300;
+      const debounceMs = 120;
+      if (elapsed >= maxWaitMs) {
+        if (!this.moTimer) {
+          this.moTimer = setTimeout(flushMutations, 0);
+        }
+        return;
+      }
+      const remaining = Math.min(debounceMs, Math.max(16, maxWaitMs - elapsed));
+      clearTimeout(this.moTimer);
+      this.moTimer = setTimeout(flushMutations, remaining);
+    };
 
     this.mo = new MutationObserver((mutations) => {
       if (!this.active || moGen !== this.generation) return;
+      const moIgnore = getMoIgnoreSelectors();
+      let addedAny = false;
+      const queueNode = (node) => {
+        if (!node || node.nodeType !== 1) return;
+        if (!addedNodes.has(node)) {
+          addedNodes.add(node);
+          addedAny = true;
+        }
+      };
+
       for (const m of mutations) {
         if (m.type === "attributes") {
           const attrTarget = m.target;
@@ -1264,9 +1378,10 @@ export class PageTranslator {
             attrTarget !== document.documentElement &&
             !attrTarget.hasAttribute("hidden") &&
             attrTarget.getAttribute("aria-hidden") !== "true" &&
-            !this._hasActiveRelation(attrTarget)
+            !hasTranslationBoundaryAncestor(attrTarget) &&
+            !matchesMoIgnore(attrTarget, moIgnore)
           ) {
-            addedNodes.add(attrTarget);
+            queueNode(attrTarget);
           }
           continue;
         }
@@ -1288,16 +1403,14 @@ export class PageTranslator {
           allInternal = false;
           hadAddedElement = true;
           if (hasTranslationBoundaryAncestor(node)) continue;
-          if (mutationExclude.some((sel) => { try { return node.matches?.(sel) || node.closest?.(sel); } catch { return false; } })) {
-            continue;
-          }
-          addedNodes.add(node);
+          if (matchesMoIgnore(node, moIgnore)) continue;
+          queueNode(node);
         }
         if (allInternal) continue;
         // Catch late React/Polymer hydration into an existing empty container (e.g. X tweetText / YouTube comment / Reddit post)
         const tgt = m.target?.nodeType === 3 ? m.target.parentElement : m.target;
         if (tgt && tgt.nodeType === 1 && tgt !== document.body && tgt !== document.documentElement) {
-          if (!this._hasActiveRelation(tgt)) {
+          if (!hasTranslationBoundaryAncestor(tgt) && !matchesMoIgnore(tgt, moIgnore)) {
             const activeArea = this._effectiveArea(this.config, this.siteRule);
             const ruleSelectors =
               activeArea === "main" && Array.isArray(this.siteRule?.selectors) ? this.siteRule.selectors : [];
@@ -1312,52 +1425,17 @@ export class PageTranslator {
               } catch {}
             }
             if (matchedContainer) {
-              if (!this._hasActiveRelation(matchedContainer)) addedNodes.add(matchedContainer);
-            } else if (!hadAddedElement) {
-              addedNodes.add(tgt);
+              if (!hasTranslationBoundaryAncestor(matchedContainer) && !matchesMoIgnore(matchedContainer, moIgnore)) {
+                queueNode(matchedContainer);
+              }
+            } else if (!hadAddedElement && !hasTranslationBoundaryDescendant(tgt)) {
+              queueNode(tgt);
             }
           }
         }
       }
-      if (!addedNodes.size) return;
-      clearTimeout(this.moTimer);
-      this.moTimer = setTimeout(async () => {
-        this.moTimer = null;
-        if (!this.active || moGen !== this.generation) return;
-        await yieldToHostScheduler("background", 150);
-        if (!this.active || moGen !== this.generation) return;
-        const rawSnapshot = Array.from(addedNodes);
-        addedNodes.clear();
-        const snapshot = rawSnapshot.filter(
-          (n) =>
-            n.isConnected &&
-            !this._hasActiveRelation(n) &&
-            !rawSnapshot.some((other) => other !== n && other.isConnected && other.contains?.(n)),
-        );
-        if (snapshot.length) this._applyGlobalRuleAdjustments(snapshot);
-        const area = this._effectiveArea(this.config, this.siteRule);
-        const activeRoots = area === "main" ? resolveTranslationRoots(document, this.siteRule, "main") : null;
-
-        for (const node of snapshot) {
-          if (!this.active || moGen !== this.generation) return;
-          if (!node.isConnected || this._hasActiveRelation(node)) continue;
-          if (activeRoots && !activeRoots.some((r) => r === node || r.contains(node) || node.contains(r))) {
-            continue;
-          }
-          const els = await collectTranslatableElementsAsync(node, this.siteRule, this.config?.targetLanguage, {
-            translationArea: area,
-            onShadowRoot: (sr) => this._registerShadowRoot(sr),
-            configuredPairs: this.config?.translationLanguagePairs || [],
-            enablePreLineTranslation: this.config?.enablePreLineTranslation !== false,
-            lineBreakMaxTextCount: this.config?.lineBreakMaxTextCount || 0,
-            strictSelectors: area === "main" && Boolean(this.siteRule?.selectors?.length),
-            schedulerPriority: "background",
-          });
-          if (!this.active || moGen !== this.generation) return;
-          if (this.immediateMode) this.enqueueImmediateElements(els);
-          else for (const el of els) this._observeElement(el);
-        }
-      }, 280);
+      if (!addedAny) return;
+      scheduleFlush();
     });
 
     this.mo.observe(document.body || document.documentElement, {

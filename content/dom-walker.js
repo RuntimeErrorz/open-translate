@@ -580,6 +580,13 @@ export function mainContentScore(element) {
   return (textLen * Math.max(0.08, 1 - linkRatio) * semanticBonus * (1 + Math.log2(paragraphs + 1))) / Math.sqrt(descendants + 1);
 }
 
+function dedupeNestedRoots(elements) {
+  const unique = Array.from(new Set(elements.filter(Boolean)));
+  return unique.filter(
+    (el) => !unique.some((other) => other !== el && other.contains?.(el)),
+  );
+}
+
 /**
  * Resolves the root container(s) to translate based on `translationArea` ("main" | "all")
  * and `siteRule.mainFrameSelector` + Readability mainContentScore fallback.
@@ -594,11 +601,11 @@ export function resolveTranslationRoots(doc, siteRule = null, translationArea = 
   if (mainSel) {
     try {
       const matched = Array.from(doc.querySelectorAll(mainSel)).filter(isElementVisible);
-      if (matched.length > 0) return matched;
+      if (matched.length > 0) return dedupeNestedRoots(matched);
     } catch {}
   }
 
-  // 2. Semantic HTML5 main / article / role="main"
+  // 2. Semantic HTML5 main / article / role="main" (+ visible WAI-ARIA live log panes like chat panels)
   const semanticCandidates = [];
   for (const sel of ["main", "[role='main']", "article", "#main-content", "#content", ".post-content", ".article-content"]) {
     try {
@@ -611,7 +618,22 @@ export function resolveTranslationRoots(doc, siteRule = null, translationArea = 
       }
     } catch {}
   }
-  if (semanticCandidates.length > 0) return semanticCandidates;
+  if (semanticCandidates.length > 0) {
+    try {
+      const liveLogs = Array.from(doc.querySelectorAll("[role='log']")).filter((el) => {
+        if (!isElementVisible(el)) return false;
+        if (typeof el.getBoundingClientRect === "function") {
+          const rect = el.getBoundingClientRect();
+          if (rect.width < 120 || rect.height < 80) return false;
+        } else if ((el.textContent || "").trim().length < 20) {
+          return false;
+        }
+        return !semanticCandidates.some((c) => c === el || c.contains?.(el));
+      });
+      if (liveLogs.length > 0) semanticCandidates.push(...liveLogs);
+    } catch {}
+    return dedupeNestedRoots(semanticCandidates);
+  }
 
   // 3. Readability heuristic scoring fallback for div-heavy layouts
   try {
@@ -941,6 +963,10 @@ export function unwrapInlineRuns(root) {
 export function shouldSkipRepetitiveWidget(el) {
   const parent = el?.parentElement;
   if (!parent || !el.tagName) return false;
+  const parentRole = parent.getAttribute?.("role");
+  if (parentRole === "log" || parentRole === "feed" || el.closest?.("[role='log'], [role='feed']")) {
+    return false;
+  }
   const text = (el.textContent || "").trim();
   if (text.length > 18) return false;
   const siblings = parent.children;
@@ -1472,7 +1498,7 @@ export function renderTranslatedIntoFragment(
   translatedText,
   tagMap,
   doc = globalThis.document,
-  { skipStayOriginal = false } = {},
+  { skipStayOriginal = false, onElementCreated = null } = {},
 ) {
   const frag = doc.createDocumentFragment();
   const text = String(translatedText || "");
@@ -1504,6 +1530,7 @@ export function renderTranslatedIntoFragment(
         for (const [k, v] of Object.entries(spec.attrs || {})) {
           el.setAttribute(k, v);
         }
+        onElementCreated?.(el, spec);
         top.node.appendChild(el);
         stack.push({ node: el, skipText: false });
       } else {

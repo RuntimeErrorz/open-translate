@@ -208,6 +208,37 @@ export const CURATED_HAND_TUNED_RULES = [
     urlChangeDelay: 1200,
   },
   {
+    id: "twitch",
+    matches: ["twitch.tv", "*.twitch.tv"],
+    mainFrameSelector:
+      "main, .stream-chat, .chat-room, .video-chat, .video-chat__message-list-wrapper, [data-a-target='chat-room-content'], .seventv-chat-list",
+    additionalExcludeSelectors: [
+      ".persistent-player",
+      ".chat-line__username-container",
+      ".chat-line__no-background span[aria-hidden=true]",
+      "[data-a-target=animated-channel-viewers-count]",
+      ".live-time",
+      ".chat-author__display-name",
+      ".video-chat__message-author",
+      ".chat-line__timestamp",
+      ".chat-line__icons",
+      ".seventv-chat-user",
+    ],
+    additionalStayOriginalSelectors: [
+      "[data-a-target='chat-message-mention']",
+      ".mention-fragment",
+      ".chat-line__message--emote-button",
+      ".chat-line__message--emote",
+      ".seventv-emote",
+    ],
+    additionalAtomicBlockSelectors: [
+      "[data-a-target='chat-line-message-body']",
+      ".seventv-chat-message-body",
+    ],
+    observeUrlChange: true,
+    urlChangeDelay: 1200,
+  },
+  {
     id: "wikipedia",
     matches: ["*.wikipedia.org", "*.wiktionary.org", "*.wikibooks.org"],
     mainFrameSelector: "#content, #bodyContent",
