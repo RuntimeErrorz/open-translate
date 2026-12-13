@@ -82,26 +82,31 @@ export class SelectionTranslator {
           border-bottom: 1px solid #e2e8f0;
           gap: 8px;
         }
-        .card-title { font-size: 12px; font-weight: 700; color: #4f46e5; }
+        .card-title { font-size: 12.5px; font-weight: 600; color: #2558d4; }
         select {
-          border: 1px solid #cbd5e1;
+          border: 1px solid #d5d4cd;
           border-radius: 6px;
           padding: 2px 6px;
-          font-size: 11.5px;
+          font-size: 12px;
           background: #fff;
-          color: #334155;
+          color: #18181b;
         }
-        .head-btns { display: flex; align-items: center; gap: 3px; }
+        .head-btns { display: flex; align-items: center; gap: 2px; }
         .icon-btn {
           border: none;
           background: transparent;
           cursor: pointer;
-          color: #64748b;
-          font-size: 13px;
-          padding: 2px 5px;
-          border-radius: 5px;
+          color: #606069;
+          width: 24px;
+          height: 24px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          padding: 0;
+          border-radius: 6px;
+          transition: background-color 140ms ease, color 140ms ease;
         }
-        .icon-btn:hover { background: #e2e8f0; color: #0f172a; }
+        .icon-btn:hover { background: #eaeae4; color: #18181b; }
         .card-body { padding: 11px 13px; max-height: 290px; overflow-y: auto; }
         .src-preview {
           font-size: 12px;
@@ -157,6 +162,16 @@ export class SelectionTranslator {
           font-size: 11px;
           color: #94a3b8;
         }
+        .icon-btn svg {
+          width: 14px;
+          height: 14px;
+          stroke: currentColor;
+          fill: none;
+          stroke-width: 1.9;
+          stroke-linecap: round;
+          stroke-linejoin: round;
+          display: block;
+        }
         @media (prefers-color-scheme: dark) {
           .sel-card { background: #1e293b; color: #f8fafc; border-color: #334155; }
           .card-head { background: #0f172a; border-color: #334155; }
@@ -171,10 +186,10 @@ export class SelectionTranslator {
           <span class="card-title">划词翻译</span>
           <select id="selLang">${langOptions}</select>
           <div class="head-btns">
-            <button class="icon-btn" id="selRead" title="朗读原文">🔊</button>
-            <button class="icon-btn" id="selRetry" title="重新翻译">↻</button>
-            <button class="icon-btn" id="selCopy" title="复制译文">⧉</button>
-            <button class="icon-btn" id="selClose" title="关闭">×</button>
+            <button class="icon-btn" id="selRead" title="朗读原文" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg></button>
+            <button class="icon-btn" id="selRetry" title="重新翻译" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></button>
+            <button class="icon-btn" id="selCopy" title="复制译文" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+            <button class="icon-btn" id="selClose" title="关闭" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
           </div>
         </div>
         <div class="card-body">

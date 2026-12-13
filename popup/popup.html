@@ -6,157 +6,745 @@
   <title>Open Translate</title>
   <style>
     :root {
-      --primary: #3a66c4;
-      --primary-hover: #2f56ab;
-      --primary-active: #264790;
-      --primary-soft: #edf3fc;
-      --focus-ring: rgba(58, 102, 196, 0.22);
-      --bg: #f8fafc;
-      --card: #ffffff;
-      --text: #0f172a;
-      --muted: #475569;
-      --border: #e2e8f0;
-      --pill-bg: #f1f5f9;
+      color-scheme: light dark;
+      --bg: #f6f6f3;
+      --surface: #ffffff;
+      --surface-muted: #efefeb;
+      --surface-hover: #f3f3ef;
+      --border: #e5e4de;
+      --control-border: #d7d6cf;
+      --text: #18181b;
+      --text-secondary: #3f3f46;
+      --muted: #64646d;
+      --primary: #2558d4;
+      --primary-hover: #1d48b3;
+      --primary-active: #173a91;
+      --primary-soft: #edf2fc;
+      --primary-border: rgba(37, 88, 212, 0.32);
+      --focus-ring: rgba(37, 88, 212, 0.18);
+      --cta-bg: linear-gradient(180deg, #3d6bd3 0%, #325dc2 100%);
+      --cta-bg-hover: linear-gradient(180deg, #3462cc 0%, #2a54b8 100%);
+      --cta-bg-active: #274eab;
+      --cta-border: rgba(37, 88, 212, 0.22);
+      --danger: #dc2626;
+      --danger-soft: #fef2f2;
+      --shadow-xs: 0 1px 2px rgba(24, 24, 27, 0.04);
+      --shadow-sm: 0 1px 3px rgba(24, 24, 27, 0.08);
+      --font-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
     }
+
     @media (prefers-color-scheme: dark) {
       :root {
-        --primary: #648ee6;
-        --primary-hover: #537fd9;
-        --primary-active: #4470c9;
-        --primary-soft: rgba(100, 142, 230, 0.2);
-        --focus-ring: rgba(100, 142, 230, 0.32);
-        --bg: #0f172a;
-        --card: #1e293b;
-        --text: #f8fafc;
-        --muted: #cbd5e1;
-        --border: #334155;
-        --pill-bg: #0f172a;
+        --bg: #111215;
+        --surface: #1a1c21;
+        --surface-muted: #24272f;
+        --surface-hover: #252831;
+        --border: #2a2d36;
+        --control-border: #363a45;
+        --text: #f4f4f6;
+        --text-secondary: #d4d4dc;
+        --muted: #989ca8;
+        --primary: #5e8ef7;
+        --primary-hover: #749ef9;
+        --primary-active: #4b7ce8;
+        --primary-soft: rgba(94, 142, 247, 0.16);
+        --primary-border: rgba(94, 142, 247, 0.42);
+        --focus-ring: rgba(94, 142, 247, 0.28);
+        --cta-bg: linear-gradient(180deg, #4b78dc 0%, #3f6aca 100%);
+        --cta-bg-hover: linear-gradient(180deg, #5683e3 0%, #4874d4 100%);
+        --cta-bg-active: #3962bf;
+        --cta-border: rgba(120, 162, 255, 0.22);
+        --danger: #f87171;
+        --danger-soft: rgba(248, 113, 113, 0.14);
+        --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.24);
+        --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.36);
       }
-      select, .tool-btn { background: #1e293b !important; color: #f8fafc !important; }
-      .mode-switch button.active { background: #334155 !important; color: #bfd4fa !important; }
-      .badge { background: rgba(100, 142, 230, 0.22) !important; color: #bfd4fa !important; }
-      .tool-btn.active { background: rgba(100, 142, 230, 0.2) !important; color: #bfd4fa !important; border-color: #648ee6 !important; }
-      .primary-btn.active:hover { border-color: #475569 !important; }
     }
-    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-    body { width: 364px; background: var(--bg); color: var(--text); padding: 13px; }
-    .header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
-    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; }
-    .brand img { width: 24px; height: 24px; border-radius: 6px; }
-    .badge { font-size: 11px; color: var(--primary); background: var(--primary-soft); padding: 2px 8px; border-radius: 999px; font-weight: 600; }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      width: 356px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      line-height: 1.45;
+      font-variant-numeric: tabular-nums;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    button,
+    select,
+    input {
+      font-family: inherit;
+      font-size: inherit;
+      color: inherit;
+    }
+
+    .shell {
+      padding: 14px 14px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    /* Header */
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 2px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--text);
+    }
+
+    .brand img {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      display: block;
+    }
+
+    /* Shared crisp SVG icon */
+    .icon {
+      width: 15px;
+      height: 15px;
+      flex-shrink: 0;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.8;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    /* Top CTA + Settings row (~7:3 proportion) */
+    .cta-row {
+      display: flex;
+      align-items: stretch;
+      gap: 8px;
+    }
+
+    /* Primary CTA */
     .primary-btn {
-      width: 100%; height: 40px; padding: 0 16px; border: 1px solid transparent; border-radius: 9px;
-      font-size: 13.5px; font-weight: 600; letter-spacing: 0.2px; color: #fff; cursor: pointer;
-      background: var(--primary);
-      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
-      margin-bottom: 10px; transition: background-color 0.15s, border-color 0.15s, box-shadow 0.15s, transform 0.05s;
+      flex: 1;
+      min-width: 0;
+      height: 38px;
+      padding: 0 10px 0 12px;
+      border: 1px solid var(--cta-border);
+      border-radius: 10px;
+      background: var(--cta-bg);
+      color: #ffffff;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      box-shadow: 0 1px 2px rgba(42, 84, 184, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+      transition: background 150ms cubic-bezier(0.22, 1, 0.36, 1),
+                  border-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+                  box-shadow 150ms cubic-bezier(0.22, 1, 0.36, 1),
+                  transform 100ms ease;
     }
-    .primary-btn:hover { background: var(--primary-hover); box-shadow: 0 2px 6px rgba(58, 102, 196, 0.24); }
-    .primary-btn:active { transform: translateY(1px); background: var(--primary-active); }
-    .primary-btn:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--focus-ring); }
-    .primary-btn.active { background: var(--card); color: var(--text); border-color: var(--border); box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05); }
-    .primary-btn.active:hover { background: var(--pill-bg); border-color: #cbd5e1; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05); }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px 11px; margin-bottom: 9px; }
-    .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
-    .row:last-child { margin-bottom: 0; }
-    label { font-size: 13px; font-weight: 500; color: var(--muted); white-space: nowrap; }
+
+    .primary-btn:hover {
+      background: var(--cta-bg-hover);
+      box-shadow: 0 2px 7px rgba(42, 84, 184, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+    }
+
+    .primary-btn:active {
+      background: var(--cta-bg-active);
+      transform: translateY(0.5px);
+    }
+
+    .primary-btn:focus-visible {
+      outline: none;
+      box-shadow: 0 0 0 3px var(--focus-ring);
+    }
+
+    .primary-btn.active {
+      background: var(--surface);
+      color: var(--text);
+      border-color: var(--control-border);
+      box-shadow: var(--shadow-xs);
+    }
+
+    .primary-btn.active:hover {
+      background: var(--surface-hover);
+      border-color: var(--muted);
+    }
+
+    .cta-main {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+      font-size: 13.5px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .cta-main span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .cta-kbd {
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: rgba(255, 255, 255, 0.16);
+      color: rgba(255, 255, 255, 0.94);
+      line-height: 1.3;
+      flex-shrink: 0;
+    }
+
+    .primary-btn.active .cta-kbd {
+      background: var(--surface-muted);
+      color: var(--muted);
+    }
+
+    .settings-entry {
+      flex-shrink: 0;
+      height: 38px;
+      padding: 0 12px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      white-space: nowrap;
+      box-shadow: var(--shadow-xs);
+      transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease;
+    }
+
+    .settings-entry .icon {
+      color: var(--muted);
+      transition: color 150ms ease;
+    }
+
+    .settings-entry:hover {
+      background: var(--surface-hover);
+      border-color: var(--control-border);
+    }
+
+    .settings-entry:hover .icon {
+      color: var(--text);
+    }
+
+    .settings-entry:focus-visible {
+      outline: none;
+      box-shadow: 0 0 0 3px var(--focus-ring);
+    }
+
+    /* Cards */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 6px 12px;
+      box-shadow: var(--shadow-xs);
+    }
+
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      min-height: 40px;
+      padding: 4px 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .row:last-child {
+      border-bottom: none;
+    }
+
+    .row-label {
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--text);
+      white-space: nowrap;
+    }
+
+    /* Custom Select */
+    .select-wrap {
+      position: relative;
+      flex: 1;
+      max-width: 212px;
+      display: flex;
+      align-items: center;
+    }
+
     select {
-      flex: 1; max-width: 215px; height: 32px; padding: 0 8px; border: 1px solid var(--border); border-radius: 7px;
-      font-size: 13px; background: #fff; color: var(--text); outline: none; transition: border-color 0.15s, box-shadow 0.15s;
+      width: 100%;
+      height: 32px;
+      padding: 0 28px 0 10px;
+      border: 1px solid var(--control-border);
+      border-radius: 8px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 400;
+      outline: none;
+      cursor: pointer;
+      appearance: none;
+      -webkit-appearance: none;
+      text-overflow: ellipsis;
+      transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
     }
-    select:focus { border-color: var(--primary); box-shadow: 0 0 0 3px var(--focus-ring); }
-    .mode-switch { display: flex; background: var(--pill-bg); border-radius: 8px; padding: 2px; gap: 2px; }
+
+    select:hover {
+      background: var(--surface-hover);
+      border-color: var(--muted);
+    }
+
+    select:focus-visible {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px var(--focus-ring);
+    }
+
+    .select-chevron {
+      position: absolute;
+      right: 8px;
+      width: 14px;
+      height: 14px;
+      color: var(--muted);
+      pointer-events: none;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.9;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    /* Segmented control */
+    .mode-switch {
+      display: inline-flex;
+      background: var(--surface-muted);
+      border-radius: 8px;
+      padding: 2px;
+      gap: 2px;
+    }
+
     .mode-switch button {
-      border: none; background: transparent; padding: 4px 10px; border-radius: 6px; font-size: 12.5px;
-      cursor: pointer; color: var(--muted); font-weight: 600; white-space: nowrap;
+      border: none;
+      background: transparent;
+      min-width: 68px;
+      height: 28px;
+      padding: 0 10px;
+      border-radius: 6px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      color: var(--muted);
+      white-space: nowrap;
+      transition: background-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
     }
-    .mode-switch button.active { background: #fff; color: var(--primary); box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
-    .site-bar { font-size: 13px; color: var(--muted); display: flex; flex-direction: column; gap: 7px; }
-    .site-bar > div > span:first-child { font-weight: 500; white-space: nowrap; }
-    .site-host { font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
-    .site-checks { display: flex; gap: 14px; align-items: center; }
-    .site-checks label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; color: var(--text); font-size: 12.5px; font-weight: 400; }
-    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+
+    .mode-switch button:hover:not(.active) {
+      color: var(--text);
+    }
+
+    .mode-switch button.active {
+      background: var(--surface);
+      color: var(--primary);
+      font-weight: 500;
+      box-shadow: var(--shadow-sm);
+    }
+
+    /* Site card */
+    .site-card {
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .site-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .site-host {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 210px;
+    }
+
+    .site-host.has-site {
+      color: var(--text-secondary);
+    }
+
+    .site-checks {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .site-toggle {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      cursor: pointer;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      transition: border-color 150ms ease, background-color 150ms ease;
+    }
+
+    .site-toggle:hover:not(.disabled) {
+      border-color: var(--control-border);
+      background: var(--surface-hover);
+    }
+
+    .site-toggle.disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .site-toggle span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .mini-switch {
+      appearance: none;
+      -webkit-appearance: none;
+      position: relative;
+      flex-shrink: 0;
+      width: 28px;
+      height: 16px;
+      border-radius: 999px;
+      background: var(--control-border);
+      cursor: pointer;
+      outline: none;
+      transition: background-color 150ms ease;
+    }
+
+    .mini-switch::before {
+      content: "";
+      position: absolute;
+      width: 12px;
+      height: 12px;
+      top: 2px;
+      left: 2px;
+      border-radius: 50%;
+      background: #ffffff;
+      box-shadow: 0 1px 2px rgba(24, 24, 27, 0.2);
+      transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .mini-switch:checked {
+      background: var(--primary);
+    }
+
+    .mini-switch:checked::before {
+      transform: translateX(12px);
+    }
+
+    .mini-switch:disabled {
+      cursor: not-allowed;
+    }
+
+    /* Quick actions 2x2 grid */
+    .tools-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
     .tool-btn {
-      padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px; background: #fff; color: var(--text);
-      font-size: 12.5px; font-weight: 500; cursor: pointer; text-align: center;
+      height: 38px;
+      padding: 0 11px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: flex-start;
+      gap: 8px;
+      box-shadow: var(--shadow-xs);
+      transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease;
     }
-    .tool-btn:hover { border-color: var(--primary); color: var(--primary); }
-    .tool-btn.active { border-color: var(--primary); color: var(--primary); background: var(--primary-soft); }
-    .stats { font-size: 12px; color: var(--muted); margin: 6px 0 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .stats[hidden] { display: none; }
-    .footer { display: flex; justify-content: flex-end; align-items: center; font-size: 12px; color: var(--muted); margin-top: 8px; }
-    .link-btn { border: none; background: transparent; color: var(--primary); cursor: pointer; font-size: 12px; font-weight: 600; }
-    .link-btn.danger { color: #dc2626; }
+
+    .tool-btn .icon {
+      color: var(--muted);
+      transition: color 150ms ease;
+    }
+
+    .tool-btn:hover {
+      background: var(--surface-hover);
+      border-color: var(--control-border);
+    }
+
+    .tool-btn:hover .icon {
+      color: var(--text);
+    }
+
+    .tool-btn:focus-visible {
+      outline: none;
+      box-shadow: 0 0 0 3px var(--focus-ring);
+    }
+
+    .tool-btn.active {
+      border-color: var(--primary-border);
+      background: var(--primary-soft);
+      color: var(--primary);
+    }
+
+    .tool-btn.active .icon {
+      color: var(--primary);
+    }
+
+    /* Status line */
+    .stats {
+      font-size: 12.5px;
+      color: var(--muted);
+      padding: 0 2px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .stats[hidden] {
+      display: none;
+    }
+
+    /* Anchored bottom utility bar */
+    .footer {
+      border-top: 1px solid var(--border);
+      background: var(--surface);
+      display: grid;
+      grid-template-columns: 1fr 1px 1fr;
+      align-items: center;
+    }
+
+    .footer-sep {
+      width: 1px;
+      height: 16px;
+      background: var(--border);
+    }
+
+    .footer-btn {
+      height: 38px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background-color 150ms ease, color 150ms ease;
+    }
+
+    .footer-btn:hover {
+      background: var(--surface-hover);
+      color: var(--text);
+    }
+
+    .footer-btn:focus-visible {
+      outline: none;
+      box-shadow: inset 0 0 0 2px var(--focus-ring);
+    }
+
+    .footer-btn .icon {
+      width: 14px;
+      height: 14px;
+    }
+
+    .footer-btn.danger {
+      color: var(--danger);
+      background: var(--danger-soft);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition-duration: 0.01ms !important;
+      }
+    }
   </style>
 </head>
 <body>
-  <div class="header">
-    <div class="brand">
-      <img src="../icons/128.png" alt="logo" />
-      <span data-i18n="app.name">Open Translate</span>
-    </div>
-    <span class="badge">v2.0</span>
-  </div>
+  <div class="shell">
+    <header class="header">
+      <div class="brand">
+        <img src="../icons/128.png" alt="Open Translate" />
+        <span data-i18n="app.name">双语翻译</span>
+      </div>
+    </header>
 
-  <button id="toggleBtn" class="primary-btn">翻译当前页面 (Alt+Q)</button>
+    <div class="cta-row">
+      <button id="toggleBtn" class="primary-btn" type="button">
+        <span class="cta-main">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M5 8l6 6M4 14l6-6 2-3M2 5h12M7 2h1" />
+            <path d="M22 22l-5-10-5 10M14 18h6" />
+          </svg>
+          <span id="toggleBtnLabel" data-i18n="popup.translate">翻译当前页面</span>
+        </span>
+        <kbd id="toggleBtnKbd" class="cta-kbd">Alt+Q</kbd>
+      </button>
+      <button id="openOptions" class="settings-entry" type="button">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+          <line x1="4" y1="7" x2="20" y2="7" />
+          <circle cx="9" cy="7" r="2" />
+          <line x1="4" y1="17" x2="20" y2="17" />
+          <circle cx="15" cy="17" r="2" />
+        </svg>
+        <span data-i18n="popup.settings">全部设置</span>
+      </button>
+    </div>
 
-  <div class="card">
-    <div class="row">
-      <label for="providerSel" data-i18n="popup.service">翻译服务</label>
-      <select id="providerSel"></select>
-    </div>
-    <div class="row">
-      <label for="langSel" data-i18n="popup.targetLanguage">目标语言</label>
-      <select id="langSel"></select>
-    </div>
-    <div class="row">
-      <label for="themeSel" data-i18n="popup.theme">译文主题</label>
-      <select id="themeSel"></select>
-    </div>
-    <div class="row">
-      <label data-i18n="popup.mode">显示模式</label>
-      <div class="mode-switch">
-        <button id="modeDual" type="button" data-i18n="mode.dual">双语对照</button>
-        <button id="modeOnly" type="button" data-i18n="mode.translation">仅译文</button>
+    <div class="card">
+      <div class="row">
+        <label class="row-label" for="providerSel" data-i18n="popup.service">翻译服务</label>
+        <div class="select-wrap">
+          <select id="providerSel"></select>
+          <svg class="select-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
+        </div>
+      </div>
+      <div class="row">
+        <label class="row-label" for="langSel" data-i18n="popup.targetLanguage">目标语言</label>
+        <div class="select-wrap">
+          <select id="langSel"></select>
+          <svg class="select-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
+        </div>
+      </div>
+      <div class="row">
+        <label class="row-label" for="themeSel" data-i18n="popup.theme">译文主题</label>
+        <div class="select-wrap">
+          <select id="themeSel"></select>
+          <svg class="select-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
+        </div>
+      </div>
+      <div class="row">
+        <span class="row-label" data-i18n="popup.mode">显示模式</span>
+        <div class="mode-switch" role="group">
+          <button id="modeDual" type="button" data-i18n="mode.dual">双语对照</button>
+          <button id="modeOnly" type="button" data-i18n="mode.translation">仅译文</button>
+        </div>
+      </div>
+      <div class="row">
+        <span class="row-label">翻译范围</span>
+        <div class="mode-switch" role="group">
+          <button id="areaAll" type="button">全网页</button>
+          <button id="areaMain" type="button">仅正文</button>
+        </div>
       </div>
     </div>
-    <div class="row">
-      <label>翻译范围</label>
-      <div class="mode-switch">
-        <button id="areaAll" type="button">全网页</button>
-        <button id="areaMain" type="button">仅正文</button>
+
+    <div class="card site-card">
+      <div class="site-head">
+        <span class="row-label" data-i18n="popup.currentSite">当前站点</span>
+        <span id="siteHost" class="site-host">—</span>
+      </div>
+      <div class="site-checks" id="siteChecks">
+        <label class="site-toggle" id="alwaysSiteWrap">
+          <span data-i18n="popup.alwaysTranslate">自动翻译此站点</span>
+          <input type="checkbox" id="alwaysSiteCb" class="mini-switch" />
+        </label>
+        <label class="site-toggle" id="neverSiteWrap">
+          <span data-i18n="popup.neverTranslate">从不翻译此站点</span>
+          <input type="checkbox" id="neverSiteCb" class="mini-switch" />
+        </label>
       </div>
     </div>
-  </div>
 
-  <div class="card site-bar">
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-      <span data-i18n="popup.currentSite">当前站点</span>
-      <span id="siteHost" class="site-host">—</span>
+    <div class="tools-grid">
+      <button id="maskBtn" class="tool-btn" type="button">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M9.88 9.88a3 3 0 1 0 4.24 4.24" />
+          <path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68" />
+          <path d="M6.61 6.61A13.53 13.53 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61" />
+          <line x1="2" y1="2" x2="22" y2="22" />
+        </svg>
+        <span data-i18n="popup.mask">模糊遮罩</span>
+      </button>
+      <button id="immediateEndBtn" class="tool-btn" type="button">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M13 2L3 14h7l-1 8 10-12h-7l1-8z" />
+        </svg>
+        <span data-i18n="popup.immediateEnd">全页翻译到底</span>
+      </button>
+      <button id="screenshotBtn" class="tool-btn" type="button">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3" />
+          <rect x="8" y="8" width="8" height="8" rx="1" />
+        </svg>
+        <span>圈选截图 OCR</span>
+      </button>
+      <button id="openSidePanel" class="tool-btn" type="button">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="16" rx="2" />
+          <line x1="15" y1="4" x2="15" y2="20" />
+        </svg>
+        <span data-i18n="popup.openSidePanel">AI 侧边栏</span>
+      </button>
     </div>
-    <div class="site-checks" id="siteChecks">
-      <label><input type="checkbox" id="alwaysSiteCb" /> <span data-i18n="popup.alwaysTranslate">总是翻译</span></label>
-      <label><input type="checkbox" id="neverSiteCb" /> <span data-i18n="popup.neverTranslate">从不翻译</span></label>
-    </div>
+
+    <div id="statsText" class="stats" hidden></div>
   </div>
 
-  <div class="grid">
-    <button id="maskBtn" class="tool-btn">🕶 模糊遮罩</button>
-    <button id="immediateEndBtn" class="tool-btn">⚡ 全页翻译到底</button>
-    <button id="screenshotBtn" class="tool-btn">⬚ 圈选截图 OCR</button>
-    <button id="openSidePanel" class="tool-btn">💬 AI 侧边栏</button>
-  </div>
-  <button id="openOptions" class="tool-btn" style="width:100%;margin-top:7px;">⚙️ 全部设置（引擎 / 规则 / 术语 / OAuth）</button>
-
-  <div id="statsText" class="stats" hidden></div>
-
-  <div class="footer">
-    <div style="display:flex;gap:10px;">
-      <button id="shortcutsBtn" class="link-btn">快捷键</button>
-      <button id="clearCacheBtn" class="link-btn">清缓存</button>
-    </div>
-  </div>
+  <footer class="footer">
+    <button id="shortcutsBtn" class="footer-btn" type="button">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+        <rect x="2.5" y="5" width="19" height="14" rx="2" />
+        <path d="M6.5 9.5h.01M10.5 9.5h.01M14.5 9.5h.01M17.5 9.5h.01M7 14h10" />
+      </svg>
+      <span>快捷键</span>
+    </button>
+    <span class="footer-sep" aria-hidden="true"></span>
+    <button id="clearCacheBtn" class="footer-btn" type="button">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M3 6h18" />
+        <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" />
+        <path d="M6 6l1 14a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-14" />
+      </svg>
+      <span id="clearCacheLabel" data-i18n="popup.clearCache">清除缓存</span>
+    </button>
+  </footer>
 
   <script type="module" src="./popup.js"></script>
 </body>

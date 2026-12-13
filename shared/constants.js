@@ -72,8 +72,8 @@ export const LANGUAGES = [
 ];
 
 export const THEMES = [
-  { id: "default", label: "默认双语 (与原文同字体)" },
-  { id: "weakening", label: "弱化显示 (透明度降低)" },
+  { id: "default", label: "默认双语" },
+  { id: "weakening", label: "弱化显示" },
   { id: "subtle", label: "柔和灰字" },
   { id: "underline", label: "实线下划线" },
   { id: "dashed", label: "虚线下划线" },
@@ -95,7 +95,7 @@ export const THEMES = [
   { id: "italic", label: "斜体区分" },
   { id: "opacity", label: "悬浮渐显" },
   { id: "grey", label: "冷灰对比" },
-  { id: "mask", label: "模糊遮罩 (悬停显示)" },
+  { id: "mask", label: "模糊遮罩" },
 ];
 
 export const OPENAI_PRESETS = Object.freeze([

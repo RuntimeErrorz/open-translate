@@ -220,6 +220,13 @@ function populateSelect(selId, options, value) {
   if (value !== undefined) sel.value = value;
 }
 
+function syncThemeSwatches() {
+  const cur = document.getElementById("themeSel")?.value || "default";
+  document.querySelectorAll("#themeSwatches .theme-swatch-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.theme === cur);
+  });
+}
+
 function updateThemePreview() {
   const target = document.getElementById("themePreviewTarget");
   if (!target) return;
@@ -228,33 +235,36 @@ function updateThemePreview() {
   const font = document.getElementById("translationFont")?.value.trim();
   const size = document.getElementById("translationFontSize")?.value.trim();
   const lh = document.getElementById("translationLineHeight")?.value.trim();
+  const spacing = Number(document.getElementById("spacingInput")?.value);
   const mask = document.getElementById("translationMask")?.checked;
 
-  target.style.cssText = "margin-top:6px;transition:all .15s;";
+  const topGap = Number.isFinite(spacing) ? Math.max(0, Math.min(24, spacing)) : 6;
+  target.style.cssText = `margin-top:${topGap}px;transition:opacity 150ms ease, color 150ms ease, filter 150ms ease;`;
   if (font && font !== "inherit") target.style.fontFamily = font;
   if (size && size !== "inherit") target.style.fontSize = size;
   if (lh && lh !== "inherit") target.style.lineHeight = lh;
   if (color) target.style.color = color;
 
   if (theme === "weakening" || theme === "opacity") target.style.opacity = "0.62";
-  if (theme === "underline" || theme === "nativeUnderline") target.style.borderBottom = "2px solid #72ece9";
-  if (theme === "dashed" || theme === "nativeDashed" || theme === "thinDashed") target.style.borderBottom = "1px dashed #59c1bd";
-  if (theme === "dotted" || theme === "nativeDotted") target.style.borderBottom = "2px dotted #94a3b8";
-  if (theme === "wavy") target.style.textDecoration = "underline wavy #72ece9";
+  if (theme === "underline" || theme === "nativeUnderline") target.style.borderBottom = "2px solid #2558d4";
+  if (theme === "dashed" || theme === "nativeDashed" || theme === "thinDashed") target.style.borderBottom = "1px dashed #2558d4";
+  if (theme === "dotted" || theme === "nativeDotted") target.style.borderBottom = "2px dotted #71717a";
+  if (theme === "wavy") target.style.textDecoration = "underline wavy #2558d4";
   if (theme === "quote" || theme === "blockquote") {
-    target.style.borderLeft = "4px solid #cc3355";
-    target.style.paddingLeft = "10px";
+    target.style.borderLeft = "3px solid #2558d4";
+    target.style.paddingLeft = "12px";
   }
   if (theme === "paper") {
     target.style.background = "#f7f4ea";
-    target.style.padding = "6px 10px";
-    target.style.borderRadius = "6px";
-    target.style.color = color || "#1e293b";
+    target.style.padding = "8px 12px";
+    target.style.borderRadius = "8px";
+    target.style.color = color || "#18181b";
   }
-  if (theme === "highlight" || theme === "marker") target.style.background = "rgba(251, 218, 65, 0.48)";
+  if (theme === "highlight" || theme === "marker") target.style.background = "rgba(251, 218, 65, 0.45)";
   if (theme === "bold") target.style.fontWeight = "700";
   if (theme === "italic") target.style.fontStyle = "italic";
   if (mask || theme === "mask" || theme === "blur") target.style.filter = "blur(4px)";
+  syncThemeSwatches();
 }
 
 function updateDynamicProviderFields(type) {
@@ -358,7 +368,7 @@ async function refreshOauthStatus() {
 
   clearTimeout(oauthPollTimer);
   if (st.status === "pending") {
-    textEl.textContent = "⏳ 正在等待 ChatGPT 授权确认…";
+    textEl.textContent = "正在等待 ChatGPT 授权确认…";
     codeRow.classList.remove("hidden");
     userCodeEl.textContent = st.userCode || "";
     startBtn.classList.add("hidden");
@@ -367,14 +377,14 @@ async function refreshOauthStatus() {
     oauthPollTimer = setTimeout(refreshOauthStatus, 3000);
   } else if (st.loggedIn) {
     const exp = st.account?.expiresAt ? new Date(st.account.expiresAt).toLocaleString() : "";
-    textEl.textContent = `✓ 已登录：${st.account?.email || "ChatGPT 账号"} · 套餐：${st.account?.planType || "Plus/Pro"}${exp ? ` · 有效期至 ${exp}` : ""}`;
+    textEl.textContent = `已登录：${st.account?.email || "ChatGPT 账号"} · ${st.account?.planType || "Plus/Pro"}${exp ? ` · 有效期至 ${exp}` : ""}`;
     codeRow.classList.add("hidden");
     startBtn.classList.remove("hidden");
     startBtn.textContent = "重新登录";
     cancelBtn.classList.add("hidden");
     logoutBtn.classList.remove("hidden");
   } else {
-    textEl.textContent = st.error ? `✕ ${st.error}` : "尚未登录 ChatGPT OAuth 账号";
+    textEl.textContent = st.error ? `授权失败：${st.error}` : "尚未登录 ChatGPT OAuth 账号";
     codeRow.classList.add("hidden");
     startBtn.classList.remove("hidden");
     startBtn.textContent = "发起设备码登录";
@@ -388,7 +398,7 @@ function renderExperts() {
   populateSelect(
     "activeExpertSel",
     [
-      { value: "smart", label: "✨ 智能选择（按当前网站自动匹配对应专家）" },
+      { value: "smart", label: "智能选择" },
       ...all.map((e) => ({ value: e.id, label: e.name })),
     ],
     config.activeExpertId || "smart",
@@ -402,8 +412,8 @@ function renderExperts() {
     card.className = "list-item";
     card.innerHTML = `
       <div class="list-head">
-        <strong>${exp.name} ${isCustom ? '<span class="badge">自定义</span>' : '<span class="badge">内置</span>'}</strong>
-        ${isCustom ? `<button class="btn btn-danger" data-del-exp="${exp.id}" style="padding:3px 9px;font-size:12px;">删除</button>` : ""}
+        <div><span class="list-title">${exp.name}</span><span class="list-meta">${isCustom ? "自定义" : "内置"}</span></div>
+        ${isCustom ? `<button class="btn btn-sm btn-danger" data-del-exp="${exp.id}">删除</button>` : ""}
       </div>
       <div class="row-sub">${exp.description || ""}</div>
       ${exp.matches?.length ? `<div class="row-sub mono" style="margin-top:4px;">匹配站点：${exp.matches.join(", ")}</div>` : ""}
@@ -437,10 +447,10 @@ function renderGlossaries() {
     item.className = "list-item";
     item.innerHTML = `
       <div class="list-head">
-        <div><strong>${g.name}</strong> <span class="badge">${g.entries.length} 条</span></div>
-        <input type="checkbox" data-bg-id="${g.id}" ${enabled ? "checked" : ""} />
+        <div><span class="list-title">${g.name}</span><span class="list-meta">${g.entries.length} 条</span></div>
+        <input type="checkbox" class="toggle-switch" data-bg-id="${g.id}" ${enabled ? "checked" : ""} />
       </div>
-      <div class="row-sub">${g.entries.slice(0, 5).map((e) => `${e.source}→${e.target}`).join(" · ")}</div>
+      <div class="row-sub">${g.entries.slice(0, 5).map((e) => `${e.source} → ${e.target}`).join(" · ")}</div>
     `;
     builtinList.appendChild(item);
   }
@@ -466,14 +476,14 @@ function renderGlossaries() {
     item.className = "list-item";
     item.innerHTML = `
       <div class="list-head">
-        <div><strong>${g.name}</strong> <span class="badge">${g.entries?.length || 0} 条</span></div>
-        <div style="display:flex;gap:6px;align-items:center;">
-          <input type="checkbox" data-cg-toggle="${idx}" ${g.enabled ? "checked" : ""} />
-          <button class="btn" data-cg-export="${idx}" style="padding:3px 8px;font-size:12px;">导出 CSV</button>
-          <button class="btn btn-danger" data-cg-del="${idx}" style="padding:3px 8px;font-size:12px;">删除</button>
+        <div><span class="list-title">${g.name}</span><span class="list-meta">${g.entries?.length || 0} 条</span></div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <input type="checkbox" class="toggle-switch" data-cg-toggle="${idx}" ${g.enabled ? "checked" : ""} />
+          <button class="btn btn-sm" data-cg-export="${idx}">导出 CSV</button>
+          <button class="btn btn-sm btn-danger" data-cg-del="${idx}">删除</button>
         </div>
       </div>
-      <div class="row-sub">${(g.entries || []).slice(0, 6).map((e) => `${e.source}→${e.target}`).join(" · ")}</div>
+      <div class="row-sub">${(g.entries || []).slice(0, 6).map((e) => `${e.source} → ${e.target}`).join(" · ")}</div>
     `;
     customList.appendChild(item);
   });
@@ -656,12 +666,13 @@ async function saveAll() {
 
   config = await rpc("saveConfig", config);
   updateThemePreview();
-  flashStatus("✓ 已自动保存");
+  flashStatus("已自动保存");
 }
 
 const AUTO_SAVE_IGNORE_IDS = new Set([
   "navSearch",
   "providerEditSel",
+  "translationColorPicker",
   "codexAuthJsonInput",
   "newExpertName",
   "newExpertMatches",
@@ -848,6 +859,41 @@ async function init() {
 
   initSegmentedControls();
   syncAllSegmentedControls();
+
+  // Wire quick theme swatches + color picker + instant live preview
+  document.querySelectorAll("#themeSwatches .theme-swatch-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sel = document.getElementById("themeSel");
+      if (!sel || sel.value === btn.dataset.theme) return;
+      sel.value = btn.dataset.theme;
+      updateThemePreview();
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  });
+
+  const colorText = document.getElementById("translationColor");
+  const colorPicker = document.getElementById("translationColorPicker");
+  const syncColorPicker = () => {
+    if (!colorPicker || !colorText) return;
+    const val = colorText.value.trim();
+    if (/^#[0-9a-fA-F]{6}$/.test(val)) colorPicker.value = val;
+  };
+  syncColorPicker();
+  colorPicker?.addEventListener("input", () => {
+    colorText.value = colorPicker.value;
+    updateThemePreview();
+    colorText.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  ["themeSel", "translationFont", "translationFontSize", "translationColor", "translationLineHeight", "spacingInput", "translationMask"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener("input", () => {
+      if (id === "translationColor") syncColorPicker();
+      updateThemePreview();
+    });
+    el.addEventListener("change", updateThemePreview);
+  });
+
   updateThemePreview();
   renderExperts();
   renderGlossaries();
@@ -926,8 +972,8 @@ async function init() {
     out.textContent = "测试中…";
     const res = await rpc("testService", { providerId: currentEditProviderId });
     out.innerHTML = res.ok
-      ? `<span class="badge badge-ok">服务正常 ${res.latencyMs}ms</span> → ${res.sample}`
-      : `<span class="badge badge-err">失败 ${res.latencyMs}ms</span> ${res.error}`;
+      ? `<span class="status-tag status-ok">服务正常 ${res.latencyMs}ms</span> ${res.sample}`
+      : `<span class="status-tag status-err">失败 ${res.latencyMs}ms</span> ${res.error}`;
   });
 
   document.getElementById("testAllServicesBtn").addEventListener("click", async () => {

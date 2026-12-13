@@ -33,6 +33,8 @@ async function init() {
   const langSel = document.getElementById("langSel");
   const themeSel = document.getElementById("themeSel");
   const toggleBtn = document.getElementById("toggleBtn");
+  const toggleBtnLabel = document.getElementById("toggleBtnLabel");
+  const toggleBtnKbd = document.getElementById("toggleBtnKbd");
   const modeDual = document.getElementById("modeDual");
   const modeOnly = document.getElementById("modeOnly");
   const areaAll = document.getElementById("areaAll");
@@ -95,9 +97,15 @@ async function init() {
   const renderPageState = (status) => {
     const active = Boolean(status?.active);
     toggleBtn.classList.toggle("active", active);
-    toggleBtn.textContent = active
-      ? `${t("popup.showOriginal")} (${effectiveToggleKey})`
-      : `${t("popup.translate")} (${effectiveToggleKey})`;
+    if (toggleBtnLabel) {
+      toggleBtnLabel.textContent = active ? t("popup.showOriginal") : t("popup.translate");
+    } else {
+      toggleBtn.textContent = active ? t("popup.showOriginal") : t("popup.translate");
+    }
+    if (toggleBtnKbd) {
+      toggleBtnKbd.textContent = effectiveToggleKey || "";
+      toggleBtnKbd.hidden = !effectiveToggleKey;
+    }
     if (active) {
       statsText.textContent = t("popup.stats", {
         count: status.translatedCount || 0,
@@ -124,6 +132,7 @@ async function init() {
 
   if (siteHostname) {
     siteHostEl.textContent = siteHostname;
+    siteHostEl.classList.add("has-site");
     alwaysSiteCb.checked = matchUrlPattern(tab?.url || "", config.autoTranslateDomains || []);
     neverSiteCb.checked = matchUrlPattern(tab?.url || "", config.userBlockUrls || []);
     alwaysSiteCb.addEventListener("change", async () => {
@@ -158,8 +167,11 @@ async function init() {
     });
   } else {
     siteHostEl.textContent = t("popup.noSite");
+    siteHostEl.classList.remove("has-site");
     alwaysSiteCb.disabled = true;
     neverSiteCb.disabled = true;
+    document.getElementById("alwaysSiteWrap")?.classList.add("disabled");
+    document.getElementById("neverSiteWrap")?.classList.add("disabled");
   }
 
   const queryStatus = () => {
@@ -235,23 +247,28 @@ async function init() {
 
   // Two-step clear cache with count preview
   const clearCacheBtn = document.getElementById("clearCacheBtn");
+  const clearCacheLabel = document.getElementById("clearCacheLabel");
   let confirmingClear = false;
+  const setClearLabel = (txt) => {
+    if (clearCacheLabel) clearCacheLabel.textContent = txt;
+    else clearCacheBtn.textContent = txt;
+  };
   clearCacheBtn.addEventListener("click", async () => {
     if (!confirmingClear) {
       const stats = await rpc("getCacheStats").catch(() => ({ entries: 0 }));
       confirmingClear = true;
       clearCacheBtn.classList.add("danger");
-      clearCacheBtn.textContent = `确认清空 ${stats.entries || 0} 条?`;
+      setClearLabel(`确认清空 ${stats.entries || 0} 条`);
       setTimeout(() => {
         confirmingClear = false;
         clearCacheBtn.classList.remove("danger");
-        clearCacheBtn.textContent = t("popup.clearCache");
+        setClearLabel(t("popup.clearCache"));
       }, 4000);
       return;
     }
     confirmingClear = false;
     clearCacheBtn.classList.remove("danger");
-    clearCacheBtn.textContent = t("popup.clearCache");
+    setClearLabel(t("popup.clearCache"));
     const res = await rpc("clearCache");
     statsText.textContent = t("popup.cacheCleared", { count: res?.clearedCount || 0 });
     statsText.hidden = false;
