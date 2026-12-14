@@ -1120,12 +1120,6 @@ export class PageTranslator {
       if (rec.preLines && rec.el?.classList && !rec.el.classList.contains("bf-preformatted")) {
         rec.el.classList.add("bf-preformatted");
         rec.preFormattedAdded = true;
-      } else if (!rec.preLines && (rec.preserveNewlines || rec.translated.includes("\n")) && rec.el?.classList) {
-        const ws = getComputedStyle(rec.el).whiteSpace || "";
-        if (!ws.startsWith("pre") && ws !== "break-spaces" && !rec.el.classList.contains("bf-preserve-whitespace")) {
-          rec.el.classList.add("bf-preserve-whitespace");
-          rec.preFormattedAdded = true;
-        }
       }
       rec.el.setAttribute(TRANSLATED_ATTR, "1");
       this._unlockTruncatedAncestors(rec, "translation", beforeMetrics);

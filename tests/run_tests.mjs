@@ -784,7 +784,11 @@ console.log("18. Multi-paragraph HTML newline preservation & X/Twitter rich twee
       closest: () => null,
       querySelector: (sel) => (sel === "br" ? { tagName: "BR" } : null),
     };
-    assert.equal(shouldPreserveElementNewlines(brEl, null), true);
+    assert.equal(
+      shouldPreserveElementNewlines(brEl, null),
+      false,
+      "Normal-whitespace elements containing <br> must NOT be treated as pre-whitespace",
+    );
 
     const xRule = resolveMergedSiteRule("https://x.com/RoyPixelAI/status/2131284524415750473");
     assert.equal(xRule.isTransformPreTagNewLine, true);
@@ -2295,6 +2299,220 @@ console.log("24. Testing Display Level 3 block-flow, ancestor visibility, & Perm
     const snap = gate.snapshot().find((b) => b.key === "paced");
     assert.equal(snap.inFlight, 0, "Slot must be released cleanly when aborted during minIntervalMs wait");
     assert.equal(snap.waiting, 0);
+  }
+  console.log("   OK");
+}
+
+console.log("25. Testing <br> boundary splitting, whitespace-normal preservation, & multi-line <br> in-place mapping...");
+{
+  const {
+    INLINE_RUN_CLASS,
+    collectTranslatableElements,
+    serializeInlineHtml,
+    shouldDescendIntoChildren,
+    shouldPreserveElementNewlines,
+    splitMixedBlockInlineRuns,
+    unwrapInlineRuns,
+  } = await import("../content/dom-walker.js");
+  const { applyInPlaceTextReplacement, revertInPlaceTextReplacement } = await import("../content/inplace-mapper.js");
+
+  const mkNode25 = (tag, opts = {}) => {
+    const classes = new Set((opts.className || "").split(/\s+/).filter(Boolean));
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      isConnected: true,
+      attrs: { ...(opts.attrs || {}) },
+      style: {},
+      _style: {
+        display: opts.display || (["SPAN", "A", "STRONG", "EM", "BR", "IMG"].includes(tag.toUpperCase()) ? "inline" : "block"),
+        whiteSpace: opts.whiteSpace || "normal",
+        visibility: "visible",
+        opacity: "1",
+        overflow: "visible",
+      },
+      childNodes: [],
+      children: [],
+      parentNode: null,
+      parentElement: null,
+      ownerDocument: null,
+      classList: {
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        contains: (c) => classes.has(c),
+      },
+      get className() { return Array.from(classes).join(" "); },
+      set className(v) { classes.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach((x) => classes.add(x)); },
+      get textContent() { return this.childNodes.map((c) => c.nodeType === 3 ? c.nodeValue : c.textContent).join(""); },
+      get firstChild() { return this.childNodes[0] || null; },
+      hasAttribute(k) { return k in this.attrs; },
+      getAttribute(k) { return this.attrs[k] ?? null; },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      removeAttribute(k) { delete this.attrs[k]; },
+      matches() { return false; },
+      closest() { return null; },
+      getBoundingClientRect() {
+        // Simulate real Chromium: <br> often reports 0x0 rect!
+        return this.tagName === "BR" ? { width: 0, height: 0 } : { width: 400, height: 40 };
+      },
+      appendChild(ch) {
+        if (ch.parentNode) {
+          const prev = ch.parentNode;
+          prev.childNodes = prev.childNodes.filter((n) => n !== ch);
+          prev.children = prev.children.filter((n) => n !== ch);
+        }
+        ch.parentNode = this;
+        ch.parentElement = this;
+        this.childNodes.push(ch);
+        if (ch.nodeType === 1) this.children.push(ch);
+        return ch;
+      },
+      insertBefore(ch, ref) {
+        if (ch.parentNode) {
+          const prev = ch.parentNode;
+          prev.childNodes = prev.childNodes.filter((n) => n !== ch);
+          prev.children = prev.children.filter((n) => n !== ch);
+        }
+        ch.parentNode = this;
+        ch.parentElement = this;
+        const idx = this.childNodes.indexOf(ref);
+        if (idx >= 0) this.childNodes.splice(idx, 0, ch);
+        else this.childNodes.push(ch);
+        this.children = this.childNodes.filter((n) => n.nodeType === 1);
+        return ch;
+      },
+      remove() {
+        if (this.parentNode) {
+          this.parentNode.childNodes = this.parentNode.childNodes.filter((n) => n !== this);
+          this.parentNode.children = this.parentNode.children.filter((n) => n !== this);
+          this.parentNode = null;
+          this.parentElement = null;
+        }
+      },
+      normalize() {},
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const matchSel = (n) => {
+          if (sel === "br") return n.tagName === "BR";
+          if (sel.includes(`.${INLINE_RUN_CLASS}`) && n.classList.contains(INLINE_RUN_CLASS)) return true;
+          if (sel.includes(".bf-br-segment") && n.classList.contains("bf-br-segment")) return true;
+          return false;
+        };
+        const dfs = (cur) => {
+          for (const c of cur.children) {
+            if (matchSel(c)) out.push(c);
+            dfs(c);
+          }
+        };
+        dfs(this);
+        return out;
+      },
+    };
+    return el;
+  };
+  const mkTxt25 = (v) => ({ nodeType: 3, isConnected: true, nodeValue: v, textContent: v, parentNode: null, parentElement: null });
+  const mockDoc25 = {
+    createElement(tag) {
+      const n = mkNode25(tag);
+      n.ownerDocument = mockDoc25;
+      return n;
+    },
+  };
+  const attachDoc = (node) => {
+    node.ownerDocument = mockDoc25;
+    for (const c of node.children || []) attachDoc(c);
+    return node;
+  };
+
+  const prevCS25 = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = (el) => el?._style || { display: "block", whiteSpace: "normal", visibility: "visible", opacity: "1", overflow: "visible" };
+  try {
+    // A) Mixed block container (media block + \n<br>\n<br>\n + paragraph + \n<br>\n<br>\n + card block)
+    //    must isolate <br> and surrounding HTML indentation OUTSIDE .bf-inline-run!
+    const postBody = mkNode25("div");
+    const mediaBox = mkNode25("div");
+    mediaBox.appendChild(mkNode25("img"));
+    const cardBox = mkNode25("div");
+    const cardLink = mkNode25("a");
+    cardLink.appendChild(mkTxt25("Example attachment title"));
+    cardBox.appendChild(cardLink);
+
+    postBody.appendChild(mediaBox);
+    postBody.appendChild(mkTxt25("\n\t\t"));
+    postBody.appendChild(mkNode25("br"));
+    postBody.appendChild(mkTxt25("\n"));
+    postBody.appendChild(mkNode25("br"));
+    postBody.appendChild(mkTxt25("\n\t\tThis forum post paragraph sits cleanly between double line breaks without extra vertical gaps.\n\t\t"));
+    postBody.appendChild(mkNode25("br"));
+    postBody.appendChild(mkTxt25("\n"));
+    postBody.appendChild(mkNode25("br"));
+    postBody.appendChild(mkTxt25("\n\t\t"));
+    postBody.appendChild(cardBox);
+    attachDoc(postBody);
+
+    assert.equal(shouldDescendIntoChildren(postBody, []), true);
+    assert.equal(splitMixedBlockInlineRuns(postBody, { minTextCount: 2 }), true);
+    const runsA = postBody.children.filter((c) => c.classList.contains(INLINE_RUN_CLASS));
+    assert.equal(runsA.length, 1, "Only the text paragraph should be wrapped as an inline run");
+    assert.equal(runsA[0].querySelector("br"), null, "Leading/trailing <br> tags must stay OUTSIDE .bf-inline-run");
+    assert.equal(
+      postBody.children.filter((c) => c.tagName === "BR").length,
+      4,
+      "All 4 original <br> tags must remain direct children of the post container",
+    );
+    assert.equal(
+      shouldPreserveElementNewlines(runsA[0], null),
+      false,
+      "Inline run inside white-space:normal container must NOT trigger pre-wrap preservation",
+    );
+
+    // Unwrapping restores original DOM cleanly
+    unwrapInlineRuns(postBody);
+    assert.equal(postBody.children.filter((c) => c.classList.contains(INLINE_RUN_CLASS)).length, 0);
+
+    // B) Container with NO block children — only inline media + <br><br> + multiple text paragraphs
+    const brOnlyPost = mkNode25("div");
+    const imgLink = mkNode25("a");
+    imgLink.appendChild(mkNode25("img"));
+    brOnlyPost.appendChild(imgLink);
+    brOnlyPost.appendChild(mkNode25("br"));
+    brOnlyPost.appendChild(mkTxt25("\n"));
+    brOnlyPost.appendChild(mkNode25("br"));
+    brOnlyPost.appendChild(mkTxt25("\nFirst paragraph after inline image."));
+    brOnlyPost.appendChild(mkNode25("br"));
+    brOnlyPost.appendChild(mkTxt25("\n"));
+    brOnlyPost.appendChild(mkNode25("br"));
+    brOnlyPost.appendChild(mkTxt25("\nSecond paragraph after double line break."));
+    attachDoc(brOnlyPost);
+
+    const collectedB = collectTranslatableElements(brOnlyPost, null, "zh-CN");
+    assert.equal(collectedB.length, 2, "Must split <br>-separated paragraphs even when no block child exists");
+    assert.equal(collectedB[0].querySelector("br"), null);
+    assert.equal(collectedB[1].querySelector("br"), null);
+    assert.ok(collectedB[0].textContent.includes("First paragraph"));
+    assert.ok(collectedB[1].textContent.includes("Second paragraph"));
+
+    // C) Unsplit atomic block with <br>: serializeInlineHtml preserves <br> breaks while collapsing HTML indentation,
+    //    and applyInPlaceTextReplacement distributes lines across existing text nodes without pre-wrap
+    const atomicCard = mkNode25("div");
+    const tLine1 = mkTxt25("\n  First atomic line.");
+    const tLine2 = mkTxt25("\n  Second atomic line.\n");
+    atomicCard.appendChild(tLine1);
+    atomicCard.appendChild(mkNode25("br"));
+    atomicCard.appendChild(tLine2);
+    attachDoc(atomicCard);
+
+    const atomicSer = serializeInlineHtml(atomicCard, { preserveNewlines: false });
+    assert.equal(atomicSer.serializedText, "First atomic line.\nSecond atomic line.");
+    const atomicBackup = applyInPlaceTextReplacement(atomicCard, "第一行。\n第二行。", [], "zh-CN", mockDoc25);
+    assert.equal(tLine1.nodeValue.trim(), "第一行。");
+    assert.equal(tLine2.nodeValue.trim(), "第二行。");
+    revertInPlaceTextReplacement(atomicCard, atomicBackup);
+    assert.equal(tLine1.nodeValue, "\n  First atomic line.");
+    assert.equal(tLine2.nodeValue, "\n  Second atomic line.\n");
+  } finally {
+    globalThis.getComputedStyle = prevCS25;
   }
   console.log("   OK");
 }

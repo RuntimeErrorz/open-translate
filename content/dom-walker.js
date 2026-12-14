@@ -437,7 +437,6 @@ export function shouldPreserveElementNewlines(el, siteRule = null) {
   if (cs && (cs.whiteSpace?.startsWith("pre") || cs.whiteSpace === "break-spaces")) {
     return true;
   }
-  if (el.querySelector?.("br")) return true;
   return false;
 }
 
@@ -748,12 +747,22 @@ function hasDirectNonEmptyText(el) {
   return false;
 }
 
+function isVisibleLineBreak(node, extraInlineSelectors = []) {
+  if (!node || node.nodeType !== 1 || node.tagName !== "BR") return false;
+  if (matchesSelectorDirect(node, extraInlineSelectors)) return false;
+  if (node.hidden === true || node.hasAttribute?.("hidden")) return false;
+  const cs = getSafeStyle(node);
+  if (cs && cs.display === "none") return false;
+  return true;
+}
+
 function hasBlockDescendant(el, opts = {}, depth = 0) {
   if (!el?.children?.length || depth > 4) return false;
   const { extraInlineSelectors = [], extraBlockSelectors = [] } = opts;
   for (const child of el.children) {
-    if (!isElementVisible(child)) continue;
     if (matchesSelectorDirect(child, extraInlineSelectors)) continue;
+    if (isVisibleLineBreak(child, extraInlineSelectors)) return true;
+    if (!isElementVisible(child)) continue;
     if (matchesSelectorDirect(child, extraBlockSelectors)) return true;
     if (CONTAINER_BLOCK_TAGS.has(child.tagName) && child.tagName !== "DIV") return true;
     const cs = getSafeStyle(child);
@@ -821,12 +830,14 @@ export function shouldDescendIntoChildren(
     if (matchesSelectorDirect(child, extraInlineSelectors)) continue;
     if (matchesSelectorDirect(child, extraBlockSelectors)) return true;
     if (child.shadowRoot) return true;
+    if (isVisibleLineBreak(child, extraInlineSelectors) || child.tagName === "HR") return true;
     if (CONTAINER_BLOCK_TAGS.has(child.tagName)) {
       if (child.tagName === "DIV" && isInlineLayoutDiv(child, el, inlineOpts)) continue;
       return true;
     }
+    if (hasBlockDescendant(child, inlineOpts)) return true;
     if (child.tagName?.includes("-") && child.children?.length > 0 && !matchesAnySelector(child, atomicBlockSelectors)) {
-      if (hasBlockDescendant(child, inlineOpts) || shouldDescendIntoChildren(child, atomicBlockSelectors, inlineOpts)) {
+      if (shouldDescendIntoChildren(child, atomicBlockSelectors, inlineOpts)) {
         return true;
       }
     }
@@ -919,17 +930,16 @@ function isBlockBoundaryForRun(node, parentEl, opts) {
   }
   if (node.shadowRoot && node.id !== "bilingual-flow-shadow-host") return true;
   if (BLOCK_RUN_EXCLUDE_TAGS.has(node.tagName)) return true;
-  if (matchesSelectorDirect(node, opts.extraBlockSelectors)) return true;
   if (matchesSelectorDirect(node, opts.extraInlineSelectors)) return false;
+  if (node.tagName === "BR" || node.tagName === "HR") return true;
+  if (matchesSelectorDirect(node, opts.extraBlockSelectors)) return true;
   if (node.tagName === "DIV" && isInlineLayoutDiv(node, parentEl, opts)) return false;
   if (CONTAINER_BLOCK_TAGS.has(node.tagName)) return true;
   const cs = getSafeStyle(node);
   if (cs && (isBlockFlowDisplay(cs.display) || (cs.float && cs.float !== "none") || cs.position === "absolute" || cs.position === "fixed")) {
     return true;
   }
-  if (node.tagName === "SPAN" || node.tagName === "A") {
-    if (hasBlockDescendant(node, opts)) return true;
-  }
+  if (hasBlockDescendant(node, opts)) return true;
   return false;
 }
 
@@ -960,9 +970,20 @@ export function splitMixedBlockInlineRuns(el, opts = {}) {
 
   const flush = () => {
     if (!current.length) return;
-    const hasDirectText = current.some((n) => n.nodeType === 3 && (n.nodeValue || "").trim().length > 0);
+    let start = 0;
+    let end = current.length;
+    while (start < end && current[start].nodeType === 3 && !(current[start].nodeValue || "").trim()) {
+      start += 1;
+    }
+    while (end > start && current[end - 1].nodeType === 3 && !(current[end - 1].nodeValue || "").trim()) {
+      end -= 1;
+    }
+    const trimmed = current.slice(start, end);
+    current = [];
+    if (!trimmed.length) return;
+    const hasDirectText = trimmed.some((n) => n.nodeType === 3 && (n.nodeValue || "").trim().length > 0);
     if (hasDirectText) {
-      const plain = current
+      const plain = trimmed
         .filter((n) => {
           if (n.nodeType === 3) return true;
           if (n.nodeType !== 1) return false;
@@ -973,10 +994,9 @@ export function splitMixedBlockInlineRuns(el, opts = {}) {
         .join("")
         .trim();
       if (isTranslatableText(plain, minTextCount)) {
-        runs.push(current);
+        runs.push(trimmed);
       }
     }
-    current = [];
   };
 
   for (const child of rawNodes) {
@@ -1022,13 +1042,15 @@ export function splitMixedBlockInlineRuns(el, opts = {}) {
 
 export function unwrapInlineRuns(root) {
   if (!root?.querySelectorAll) return;
-  root.querySelectorAll(`.${INLINE_RUN_CLASS}`).forEach((run) => {
-    const parent = run.parentNode;
-    if (!parent) return;
-    while (run.firstChild) parent.insertBefore(run.firstChild, run);
-    run.remove();
-    try { parent.normalize(); } catch {}
-  });
+  for (const sel of [`.${INLINE_RUN_CLASS}`, ".bf-br-segment"]) {
+    root.querySelectorAll(sel).forEach((run) => {
+      const parent = run.parentNode;
+      if (!parent) return;
+      while (run.firstChild) parent.insertBefore(run.firstChild, run);
+      run.remove();
+      try { parent.normalize(); } catch {}
+    });
+  }
 }
 
 /**
@@ -1088,7 +1110,6 @@ export function expandBrSegmentsIfNeeded(el, lineBreakMaxTextCount = 0) {
     if (hasText) {
       const span = doc.createElement("span");
       span.className = "bf-br-segment";
-      span.style.display = "inline-block";
       nodes.forEach((n) => span.appendChild(n));
       el.appendChild(span);
     } else {
@@ -1490,6 +1511,9 @@ export function serializeInlineHtml(
     if (node.nodeType === 3) return escapeHtmlText(node.nodeValue || "");
     if (node.nodeType !== 1) return "";
     if (node.classList?.contains(WRAPPER_CLASS)) return "";
+    if (node.tagName === "BR") {
+      return isVisibleLineBreak(node) ? (preserveNewlines ? "\n" : "\uE000") : "";
+    }
     if (!isElementVisible(node)) return "";
     if (
       CONTAINER_BLOCK_TAGS.has(node.tagName) &&
@@ -1517,7 +1541,6 @@ export function serializeInlineHtml(
     if (EXCLUDE_TAGS.has(node.tagName)) return "";
 
     const tag = node.tagName;
-    if (tag === "BR") return "\n";
 
     if (ignoreRichSelectors?.length && matchesAnySelector(node, ignoreRichSelectors)) {
       return Array.from(node.childNodes).map(walk).join("");
@@ -1560,7 +1583,10 @@ export function serializeInlineHtml(
         .replace(/[^\S\n]+/g, " ")
         .replace(/ *\n */g, "\n")
         .trim()
-    : rawJoined.replace(/\s+/g, " ").trim();
+    : rawJoined
+        .replace(/\s+/g, " ")
+        .replace(/ ?\uE000 ?/g, "\n")
+        .trim();
   const finalSerialized =
     tagMap.length === 0
       ? serializedText.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")

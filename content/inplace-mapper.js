@@ -270,8 +270,34 @@ export function applyInPlaceTextReplacement(
     }
   }
 
-  // Multi-node plain text (no inline tags)
+  // Multi-node plain text (no inline tags): if <br> separates text nodes and translation has lines,
+  // distribute lines across existing text nodes so native <br> tags provide line breaks without pre-wrap.
   if (sourceNodes.length > 1 && (!tagMap || tagMap.length === 0)) {
+    const hasBr = Boolean(el.querySelector?.("br"));
+    const translatedLines =
+      hasBr && plainTranslated.includes("\n")
+        ? plainTranslated
+            .split(/\n+/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : null;
+
+    if (translatedLines && translatedLines.length > 1) {
+      for (let i = 0; i < sourceNodes.length; i++) {
+        const n = sourceNodes[i];
+        const orig = n.nodeValue || "";
+        let nextVal = "";
+        if (i < sourceNodes.length - 1) {
+          nextVal = i < translatedLines.length ? preserveEdgeAndNewlines(orig, translatedLines[i]) : "";
+        } else if (i < translatedLines.length) {
+          nextVal = preserveEdgeAndNewlines(orig, translatedLines.slice(i).join(" "));
+        }
+        n.nodeValue = nextVal;
+        backup.items.push({ node: n, original: orig, mapped: nextVal });
+      }
+      return backup;
+    }
+
     const first = sourceNodes[0];
     const origFirst = first.nodeValue || "";
     const nextFirst = preserveEdgeAndNewlines(origFirst, plainTranslated);
