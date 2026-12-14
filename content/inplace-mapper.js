@@ -100,7 +100,7 @@ export function pairTextNodesStructurally(
   targetRoot,
   targetToOriginalEl = null,
 ) {
-  if (!sourceNodes.length || sourceNodes.length !== targetNodes.length) {
+  if (!sourceNodes.length || !targetNodes.length || targetNodes.length > sourceNodes.length) {
     return { ok: false, pairs: [], reason: "count-mismatch" };
   }
 
@@ -148,6 +148,49 @@ export function pairTextNodesStructurally(
       matchedByTarget.set(t, s);
       usedSources.add(s);
     }
+  }
+
+  // When sourceNodes.length > targetNodes.length (e.g. EN->ZH drops/merges a trailing root clause),
+  // allow zero-destruction in-place mapping ONLY if every inline-tagged source/target node matched 1-to-1
+  // and only surplus root-level bare text nodes need to be blanked.
+  if (sourceNodes.length > targetNodes.length) {
+    const unmatchedTaggedTarget = targetNodes.some(
+      (t) => !matchedByTarget.has(t) && t.parentElement && t.parentElement !== targetRoot,
+    );
+    const unmatchedTaggedSource = sourceNodes.some(
+      (s) => !usedSources.has(s) && s.parentElement && s.parentElement !== sourceRoot,
+    );
+    if (unmatchedTaggedTarget || unmatchedTaggedSource) {
+      return { ok: false, pairs: [], reason: "count-mismatch" };
+    }
+    const remainingRootSources = sourceNodes.filter((s) => !usedSources.has(s));
+    const pairs = [];
+    for (const t of targetNodes) {
+      const s = matchedByTarget.get(t) || remainingRootSources.shift();
+      if (!s) return { ok: false, pairs: [], reason: "unmatched-target" };
+      pairs.push({ source: s, target: t });
+    }
+    for (const surplus of remainingRootSources) {
+      pairs.push({ source: surplus, target: null });
+    }
+    // Check inversion guard on non-empty pairs
+    const activePairs = pairs.filter((p) => p.target !== null);
+    if (activePairs.length >= 2) {
+      const sLens = activePairs.map((p) => (p.source.nodeValue || "").trim().length);
+      const tLens = activePairs.map((p) => (p.target.nodeValue || "").trim().length);
+      for (let i = 0; i < activePairs.length; i++) {
+        for (let j = i + 1; j < activePairs.length; j++) {
+          const sDiff = sLens[i] - sLens[j];
+          const tDiff = tLens[i] - tLens[j];
+          const sThresh = Math.max(Math.max(sLens[i], sLens[j]) * 0.4, 15);
+          const tThresh = Math.max(Math.max(tLens[i], tLens[j]) * 0.4, 15);
+          if (Math.abs(sDiff) > sThresh && Math.abs(tDiff) > tThresh && Math.sign(sDiff) !== Math.sign(tDiff)) {
+            return { ok: false, pairs: [], reason: "length-order-inversion" };
+          }
+        }
+      }
+    }
+    return { ok: true, pairs };
   }
 
   // Pass 2: Remaining unpaired nodes in reading order
@@ -256,6 +299,11 @@ export function applyInPlaceTextReplacement(
     if (paired.ok) {
       for (const { source, target } of paired.pairs) {
         const orig = source.nodeValue || "";
+        if (!target) {
+          backup.items.push({ node: source, original: orig, mapped: "" });
+          source.nodeValue = "";
+          continue;
+        }
         const tgtVal = target.nodeValue || "";
         const parentSig = elementSignature(source.parentElement);
         if (parentSig.includes("href:") && isMention(orig) && !isMention(tgtVal)) {
@@ -317,15 +365,21 @@ export function applyInPlaceTextReplacement(
     backup.items.push({ node: n, original: n.nodeValue || "", mapped: "" });
     n.nodeValue = "";
   }
-  // Hide original stayOriginal inline spans (e.g. [1] references or <code>) that are cloned into the fallback fragment
+  // Hide original inline elements cloned into the fallback fragment so styled badges/pills/links
+  // never remain as empty ghost boxes before the translated text (never hide containers holding media/controls).
+  const hiddenSet = new Set();
   for (const spec of tagMap || []) {
-    if (spec?.stayOriginal && spec.originalEl?.style && spec.originalEl.isConnected !== false) {
-      backup.hiddenOriginals.push({
-        el: spec.originalEl,
-        prevDisplay: spec.originalEl.style.display || "",
-      });
-      spec.originalEl.style.display = "none";
+    const origEl = spec?.originalEl;
+    if (!origEl || !origEl.style || origEl.isConnected === false || hiddenSet.has(origEl)) continue;
+    if (!spec.stayOriginal && origEl.querySelector?.("img, svg, picture, video, canvas, iframe, input, button")) {
+      continue;
     }
+    hiddenSet.add(origEl);
+    backup.hiddenOriginals.push({
+      el: origEl,
+      prevDisplay: origEl.style.display || "",
+    });
+    origEl.style.display = "none";
   }
   if (doc?.createElement) {
     const wrapper = doc.createElement("font");

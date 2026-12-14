@@ -1032,10 +1032,12 @@ export function splitMixedBlockInlineRuns(el, opts = {}) {
   if (!doc?.createElement || typeof el.insertBefore !== "function") return false;
 
   for (const nodes of runs) {
-    const span = doc.createElement("span");
-    span.className = INLINE_RUN_CLASS;
-    el.insertBefore(span, nodes[0]);
-    for (const n of nodes) span.appendChild(n);
+    // Use <font> (matching official 1.35.4_0) so author CSS selectors like `div > span` / `li > span`
+    // never accidentally style synthetic inline run wrappers.
+    const runEl = doc.createElement("font");
+    runEl.className = INLINE_RUN_CLASS;
+    el.insertBefore(runEl, nodes[0]);
+    for (const n of nodes) runEl.appendChild(n);
   }
   return true;
 }
@@ -1108,10 +1110,10 @@ export function expandBrSegmentsIfNeeded(el, lineBreakMaxTextCount = 0) {
   groups.forEach((nodes, idx) => {
     const hasText = nodes.some((n) => nodeText(n).trim().length > 0);
     if (hasText) {
-      const span = doc.createElement("span");
-      span.className = "bf-br-segment";
-      nodes.forEach((n) => span.appendChild(n));
-      el.appendChild(span);
+      const seg = doc.createElement("font");
+      seg.className = "bf-br-segment";
+      nodes.forEach((n) => seg.appendChild(n));
+      el.appendChild(seg);
     } else {
       nodes.forEach((n) => el.appendChild(n));
     }
@@ -1338,13 +1340,12 @@ export function collectTranslatableElements(
     }
 
     const text = (el.textContent || "").trim();
-    if (!text) return;
-
     if (shouldDescendIntoChildren(el, ctx.atomicBlockSelectors, ctx)) {
-      splitMixedBlockInlineRuns(el, ctx.mixedOpts);
+      if (text) splitMixedBlockInlineRuns(el, ctx.mixedOpts);
       for (const child of Array.from(el.children)) walk(child);
       return;
     }
+    if (!text) return;
 
     if (ctx.brLimit > 0 && expandBrSegmentsIfNeeded(el, ctx.brLimit)) {
       for (const seg of el.querySelectorAll(":scope > .bf-br-segment")) {
@@ -1436,14 +1437,15 @@ export async function collectTranslatableElementsAsync(
         ...Array.from(el.children || []),
       ];
       for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
-    } else if ((el.textContent || "").trim()) {
+    } else if ((el.textContent || "").trim() || el.children?.length > 0) {
+      const hasText = Boolean((el.textContent || "").trim());
       if (shouldDescendIntoChildren(el, ctx.atomicBlockSelectors, ctx)) {
-        splitMixedBlockInlineRuns(el, ctx.mixedOpts);
+        if (hasText) splitMixedBlockInlineRuns(el, ctx.mixedOpts);
         const kids = Array.from(el.children || []);
         for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
-      } else if (ctx.brLimit > 0 && expandBrSegmentsIfNeeded(el, ctx.brLimit)) {
+      } else if (hasText && ctx.brLimit > 0 && expandBrSegmentsIfNeeded(el, ctx.brLimit)) {
         for (const seg of el.querySelectorAll(":scope > .bf-br-segment")) tryAdd(seg);
-      } else {
+      } else if (hasText) {
         tryAdd(el);
       }
     }
@@ -1566,8 +1568,14 @@ export function serializeInlineHtml(
       }
       const cls = node.getAttribute("class");
       if (cls) attrs.class = cls;
+      const styleAttr = node.getAttribute("style");
+      if (styleAttr) attrs.style = styleAttr;
       const title = node.getAttribute("title");
       if (title) attrs.title = title;
+      const roleAttr = node.getAttribute("role");
+      if (roleAttr) attrs.role = roleAttr;
+      const ariaLabel = node.getAttribute("aria-label");
+      if (ariaLabel) attrs["aria-label"] = ariaLabel;
 
       tagMap.push({ tag: tag.toLowerCase(), attrs, originalEl: node });
       return `<span id="${idx}">${inner}</span>`;

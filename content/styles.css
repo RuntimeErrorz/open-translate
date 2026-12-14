@@ -35,6 +35,13 @@
   font-feature-settings: normal;
 }
 
+font.bf-inline-run,
+font.bf-br-segment {
+  display: inline;
+  font: inherit;
+  color: inherit;
+}
+
 .bf-translate-inner {
   font-family: inherit;
   font-size: inherit;

@@ -2517,4 +2517,168 @@ console.log("25. Testing <br> boundary splitting, whitespace-normal preservation
   console.log("   OK");
 }
 
+console.log("26. Testing <font> inline runs, relaxed structural pairing, fallback ghost-element hiding, & flex-row dual protection...");
+{
+  const { INLINE_RUN_CLASS, splitMixedBlockInlineRuns } = await import("../content/dom-walker.js");
+  const { applyInPlaceTextReplacement, revertInPlaceTextReplacement } = await import("../content/inplace-mapper.js");
+  const { PageTranslator } = await import("../content/translator.js");
+
+  const mkEl26 = (tag, opts = {}) => {
+    const classes = new Set();
+    const attrs = { ...(opts.attrs || {}) };
+    return {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      isConnected: true,
+      style: { ...(opts.style || {}) },
+      attrs,
+      childNodes: [],
+      children: [],
+      parentNode: null,
+      parentElement: null,
+      ownerDocument: null,
+      _cs: opts.cs || { display: "block", flexDirection: "row", visibility: "visible", opacity: "1", overflow: "visible" },
+      classList: {
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        contains: (c) => classes.has(c),
+      },
+      get className() { return Array.from(classes).join(" "); },
+      set className(v) { classes.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach((x) => classes.add(x)); },
+      get textContent() { return this.childNodes.map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent)).join(""); },
+      hasAttribute(k) { return k in attrs; },
+      getAttribute(k) { return attrs[k] ?? null; },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      removeAttribute(k) { delete attrs[k]; },
+      matches() { return false; },
+      closest() { return null; },
+      querySelector(sel) {
+        if (sel.includes("img")) return this.children.find((c) => c.tagName === "IMG") || null;
+        return null;
+      },
+      getBoundingClientRect() { return { width: 300, height: 30 }; },
+      appendChild(ch) {
+        if (ch.nodeType === 11) {
+          for (const c of ch.children) this.appendChild(c);
+          return ch;
+        }
+        if (ch.parentNode) {
+          ch.parentNode.childNodes = ch.parentNode.childNodes.filter((n) => n !== ch);
+          ch.parentNode.children = ch.parentNode.children.filter((n) => n !== ch);
+        }
+        ch.parentNode = this;
+        ch.parentElement = this;
+        this.childNodes.push(ch);
+        if (ch.nodeType === 1) this.children.push(ch);
+        return ch;
+      },
+      insertBefore(ch, ref) {
+        if (ch.parentNode) {
+          ch.parentNode.childNodes = ch.parentNode.childNodes.filter((n) => n !== ch);
+          ch.parentNode.children = ch.parentNode.children.filter((n) => n !== ch);
+        }
+        ch.parentNode = this;
+        ch.parentElement = this;
+        const idx = this.childNodes.indexOf(ref);
+        if (idx >= 0) this.childNodes.splice(idx, 0, ch);
+        else this.childNodes.push(ch);
+        this.children = this.childNodes.filter((n) => n.nodeType === 1);
+        return ch;
+      },
+      remove() {},
+    };
+  };
+  const mkTxt26 = (v) => ({ nodeType: 3, isConnected: true, nodeValue: v, textContent: v, parentNode: null, parentElement: null });
+  const doc26 = {
+    createElement(tag) {
+      const n = mkEl26(tag);
+      n.ownerDocument = doc26;
+      return n;
+    },
+    createDocumentFragment() {
+      return { nodeType: 11, children: [], appendChild(c) { this.children.push(c); return c; } };
+    },
+    createTextNode(t) { return mkTxt26(t); },
+  };
+
+  const prevCS26 = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = (el) => el?._cs || { display: "block", flexDirection: "row", visibility: "visible", opacity: "1", overflow: "visible" };
+  try {
+    // 1. splitMixedBlockInlineRuns creates <font class="bf-inline-run">, never <span>
+    const box = mkEl26("div");
+    box.ownerDocument = doc26;
+    const childDiv = mkEl26("div");
+    box.appendChild(childDiv);
+    box.appendChild(mkTxt26("Standalone prose next to block child."));
+    assert.equal(splitMixedBlockInlineRuns(box, { minTextCount: 2 }), true);
+    const run = box.children.find((c) => c.classList.contains(INLINE_RUN_CLASS));
+    assert.equal(run?.tagName, "FONT", "Synthetic inline run must use <font> to avoid matching host `> span` CSS");
+
+    // 2. Relaxed structural pairing when EN->ZH drops trailing root text node (source=3, target=2)
+    const pRelax = mkEl26("p");
+    const tPre = mkTxt26("Check out ");
+    const aLive = mkEl26("a", { attrs: { href: "#guide" }, cs: { display: "inline", visibility: "visible", opacity: "1" } });
+    const tLink = mkTxt26("the official guide");
+    aLive.appendChild(tLink);
+    const tTrail = mkTxt26(" for details.");
+    pRelax.appendChild(tPre);
+    pRelax.appendChild(aLive);
+    pRelax.appendChild(tTrail);
+
+    const relaxBackup = applyInPlaceTextReplacement(
+      pRelax,
+      '详情请查看<span id="0">官方指南</span>',
+      [{ tag: "a", attrs: { href: "#guide" }, originalEl: aLive }],
+      "zh-CN",
+      doc26,
+    );
+    assert.equal(relaxBackup.mode, "structural-inplace", "Must stay in zero-destruction structural-inplace mode");
+    assert.equal(tLink.nodeValue, "官方指南");
+    assert.equal(tTrail.nodeValue, "");
+    revertInPlaceTextReplacement(pRelax, relaxBackup);
+    assert.equal(pRelax.textContent, "Check out the official guide for details.");
+
+    // 3. fallback-inline hides emptied non-media styled inline tag (zero ghost pill) & preserves media-bearing tag
+    const pFb = mkEl26("p");
+    const aPill = mkEl26("a", { attrs: { href: "#api" }, style: { display: "inline-block" }, cs: { display: "inline-block", visibility: "visible", opacity: "1" } });
+    aPill.appendChild(mkTxt26("API Docs"));
+    const aWithImg = mkEl26("a", { attrs: { href: "#img" }, style: { display: "inline-block" }, cs: { display: "inline-block", visibility: "visible", opacity: "1" } });
+    aWithImg.appendChild(mkEl26("img", { cs: { display: "inline", visibility: "visible", opacity: "1" } }));
+    aWithImg.appendChild(mkTxt26("Icon"));
+    pFb.appendChild(aPill);
+    pFb.appendChild(mkTxt26(" and "));
+    pFb.appendChild(aWithImg);
+    const fbBackup = applyInPlaceTextReplacement(
+      pFb,
+      '前导词 <span id="0">接口文档</span> 与 <span id="1">图标</span> 尾词',
+      [
+        { tag: "a", attrs: { href: "#api" }, originalEl: aPill },
+        { tag: "a", attrs: { href: "#img" }, originalEl: aWithImg },
+      ],
+      "zh-CN",
+      doc26,
+    );
+    assert.equal(fbBackup.mode, "fallback-inline");
+    assert.equal(aPill.style.display, "none", "Emptied styled inline pill must be hidden in fallback-inline");
+    assert.equal(aWithImg.style.display, "inline-block", "Media-bearing inline element must NOT be hidden");
+    revertInPlaceTextReplacement(pFb, fbBackup);
+    assert.equal(aPill.style.display, "inline-block", "Restore must recover original inline display");
+
+    // 4. _isBlockForDual returns false for horizontal flex/inline-flex/grid, true for flex-direction: column
+    const pt = new PageTranslator(async () => ({}));
+    const flexRow = mkEl26("div", { cs: { display: "flex", flexDirection: "row" } });
+    const flexCol = mkEl26("div", { cs: { display: "flex", flexDirection: "column" } });
+    const inlineFlex = mkEl26("div", { cs: { display: "inline-flex", flexDirection: "row" } });
+    const gridBox = mkEl26("div", { cs: { display: "grid" } });
+    const longText = "Long enough sentence to exceed blockMinTextCount threshold cleanly.";
+    assert.equal(pt._isBlockForDual(flexRow, longText), false);
+    assert.equal(pt._isBlockForDual(inlineFlex, longText), false);
+    assert.equal(pt._isBlockForDual(gridBox, longText), false);
+    assert.equal(pt._isBlockForDual(flexCol, longText), true);
+  } finally {
+    globalThis.getComputedStyle = prevCS26;
+  }
+  console.log("   OK");
+}
+
 console.log("\nALL TESTS PASSED!");

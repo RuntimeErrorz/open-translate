@@ -200,6 +200,8 @@ export class PageTranslator {
     this.records = new Set();
     this.shadowRoots = new Set();
     this.elementCache = new WeakMap();
+    this.pluginMutatedNodes = new WeakMap();
+    this.retranslateCounts = new WeakMap();
     this.stylesInjected = false;
     this.siteCssEl = null;
     this.customGlobalCssEl = null;
@@ -782,6 +784,7 @@ export class PageTranslator {
     this.originalTitle = null;
     this.translatedTitle = null;
     this.trackedElements.clear();
+    this.retranslateCounts = new WeakMap();
     document.documentElement.removeAttribute("data-bf-state");
     document.documentElement.removeAttribute("data-bf-mask");
     this._notifyStats();
@@ -964,7 +967,106 @@ export class PageTranslator {
     if (targets.length) rec.clampTargets = targets;
   }
 
+  _markPluginMutation(el) {
+    if (!el || typeof el !== "object") return;
+    const prev = this.pluginMutatedNodes.get(el) || 0;
+    this.pluginMutatedNodes.set(el, prev + 1);
+    setTimeout(() => {
+      const cur = this.pluginMutatedNodes.get(el) || 0;
+      if (cur <= 1) this.pluginMutatedNodes.delete(el);
+      else this.pluginMutatedNodes.set(el, cur - 1);
+    }, 0);
+  }
+
+  _isPluginMutation(node) {
+    let cur = node;
+    for (let depth = 0; depth < 12 && cur; depth++) {
+      if (this.pluginMutatedNodes.get(cur) > 0) return true;
+      if (cur.parentElement) cur = cur.parentElement;
+      else if (cur.parentNode && cur.parentNode.nodeType === 1) cur = cur.parentNode;
+      else {
+        const rn = cur.getRootNode?.();
+        cur = rn?.host && rn.host.nodeType === 1 ? rn.host : null;
+      }
+    }
+    return false;
+  }
+
+  _readLiveElementText(el) {
+    if (!el) return "";
+    const parts = [];
+    const walk = (n) => {
+      if (!n) return;
+      if (n.nodeType === 3) {
+        parts.push(n.nodeValue || "");
+        return;
+      }
+      if (n.nodeType !== 1) return;
+      if (n.classList?.contains(WRAPPER_CLASS) && !n.classList?.contains("bf-translation-only-fallback")) {
+        return;
+      }
+      for (const ch of n.childNodes || []) walk(ch);
+    };
+    walk(el);
+    return parts.join("").replace(/\s+/g, " ").trim();
+  }
+
+  _detachStaleRecord(rec) {
+    if (!rec) return;
+    if (rec.el) this._markPluginMutation(rec.el);
+    if (rec.undoHighlights) {
+      rec.undoHighlights();
+      rec.undoHighlights = null;
+    }
+    if (rec.preFormattedAdded && rec.el?.classList) {
+      rec.el.classList.remove("bf-preformatted", "bf-preserve-whitespace");
+      rec.preFormattedAdded = false;
+    }
+    if (rec.inPlaceBackup) {
+      for (const item of rec.inPlaceBackup.items || []) {
+        // Restore only nodes that still hold our translated string; never clobber fresh host-mutated text!
+        if (item.node?.isConnected && item.node.nodeValue === item.mapped) {
+          item.node.nodeValue = item.original;
+        }
+      }
+      for (const h of rec.inPlaceBackup.hiddenOriginals || []) {
+        if (h.el?.isConnected && h.el.style) {
+          h.el.style.display = h.prevDisplay;
+        }
+      }
+      if (rec.inPlaceBackup.fallbackWrapper?.isConnected) {
+        rec.inPlaceBackup.fallbackWrapper.remove();
+      }
+      if (rec.el?.isConnected) {
+        if (rec.inPlaceBackup.prevLang === null) rec.el.removeAttribute("lang");
+        else rec.el.setAttribute("lang", rec.inPlaceBackup.prevLang);
+        if (rec.inPlaceBackup.addedTranslationOnlyAttr) {
+          rec.el.removeAttribute("data-bf-translation-only");
+        }
+      }
+      rec.inPlaceBackup = null;
+    }
+    if (rec.wrapper?.isConnected) {
+      rec.wrapper.remove();
+    }
+    rec.wrapper = null;
+    this._clearClampTargets(rec);
+    if (rec.el?.isConnected) {
+      rec.el.removeAttribute(WALKED_ATTR);
+      rec.el.removeAttribute(QUEUED_ATTR);
+      rec.el.removeAttribute(TRANSLATED_ATTR);
+      rec.el.removeAttribute("data-bf-translation-only");
+      rec.el.removeAttribute("data-bf-editing");
+    }
+    this.records.delete(rec);
+    if (rec.el) {
+      this.trackedElements.delete(rec.el);
+      this.elementCache.delete(rec.el);
+    }
+  }
+
   _revertRecord(rec) {
+    if (rec?.el) this._markPluginMutation(rec.el);
     if (rec.undoHighlights) {
       rec.undoHighlights();
       rec.undoHighlights = null;
@@ -1080,6 +1182,7 @@ export class PageTranslator {
 
   _applyRecordMode(rec, mode) {
     if (!rec.el.isConnected || !rec.translated) return;
+    this._markPluginMutation(rec.el);
 
     if (rec.undoHighlights) {
       rec.undoHighlights();
@@ -1095,6 +1198,7 @@ export class PageTranslator {
       rec.inPlaceBackup = null;
     }
     if (rec.wrapper?.isConnected) {
+      this._markPluginMutation(rec.el);
       rec.wrapper.remove();
       rec.wrapper = null;
     }
@@ -1127,6 +1231,7 @@ export class PageTranslator {
         const hl = applyTermHighlightsToElement(rec.el, highlightTerms);
         rec.undoHighlights = hl.undo;
       }
+      rec.appliedLiveNorm = normalizeCompare(this._readLiveElementText(rec.el));
       return;
     }
 
@@ -1199,6 +1304,7 @@ export class PageTranslator {
     rec.wrapper = wrapper;
     rec.el.setAttribute(TRANSLATED_ATTR, "1");
     this._unlockTruncatedAncestors(rec, "dual", beforeMetrics);
+    rec.appliedLiveNorm = normalizeCompare(this._readLiveElementText(rec.el));
   }
 
   async _translatePageTitle(gen) {
@@ -1254,6 +1360,7 @@ export class PageTranslator {
     this.moTimer = null;
     this.moFirstQueuedAt = 0;
     const addedNodes = new Set();
+    const dirtyWalkedElements = new Set();
     const moGen = this.generation;
 
     const getMoIgnoreSelectors = () => {
@@ -1282,12 +1389,52 @@ export class PageTranslator {
       if (!this.active || moGen !== this.generation) return;
       const rawSnapshot = Array.from(addedNodes);
       addedNodes.clear();
+      const dirtySnapshot = Array.from(dirtyWalkedElements);
+      dirtyWalkedElements.clear();
+
+      // Detect SPA/framework in-place text reuse inside already-translated containers (matching 1.35.4_0 dirty roots)
+      const retranslateTargets = [];
+      for (const dirtyEl of dirtySnapshot) {
+        if (!dirtyEl?.isConnected) continue;
+        if (
+          dirtyEl.getAttribute?.("data-bf-editing") === "true" ||
+          dirtyEl.querySelector?.('[data-bf-editing="true"]')
+        ) {
+          continue;
+        }
+        let rec = null;
+        for (const r of this.records) {
+          if (r.el === dirtyEl) {
+            rec = r;
+            break;
+          }
+        }
+        if (!rec || !rec.translated) continue;
+        const liveNorm = normalizeCompare(this._readLiveElementText(dirtyEl));
+        const expectedTrans = normalizeCompare(rec.translated);
+        const expectedOrig = normalizeCompare(rec.text);
+        if (
+          !liveNorm ||
+          (rec.appliedLiveNorm && liveNorm === rec.appliedLiveNorm) ||
+          liveNorm === expectedTrans ||
+          liveNorm === expectedOrig
+        ) {
+          continue;
+        }
+        const count = this.retranslateCounts.get(dirtyEl) || 0;
+        if (count >= 4) continue;
+        this.retranslateCounts.set(dirtyEl, count + 1);
+        this._detachStaleRecord(rec);
+        retranslateTargets.push(dirtyEl);
+      }
 
       // Filter disconnected / boundary-ancestor nodes FIRST, then deduplicate nested descendants.
       // Containers with an already-translated descendant (e.g. live chat lists or panels receiving
       // new sibling messages) remain eligible so collectTranslatableElementsAsync can skip walked
       // siblings while discovering newly added ones.
-      const eligible = rawSnapshot.filter((n) => n.isConnected && !hasTranslationBoundaryAncestor(n));
+      const eligible = [...rawSnapshot, ...retranslateTargets].filter(
+        (n) => n.isConnected && !hasTranslationBoundaryAncestor(n),
+      );
       const snapshot = eligible.filter(
         (n) => !eligible.some((other) => other !== n && other.contains?.(n)),
       );
@@ -1335,7 +1482,7 @@ export class PageTranslator {
         else for (const el of els) this._observeElement(el);
       }
 
-      if (addedNodes.size > 0 && !this.moTimer && this.active && moGen === this.generation) {
+      if ((addedNodes.size > 0 || dirtyWalkedElements.size > 0) && !this.moTimer && this.active && moGen === this.generation) {
         this.moFirstQueuedAt = Date.now();
         this.moTimer = setTimeout(flushMutations, 120);
       }
@@ -1414,8 +1561,19 @@ export class PageTranslator {
         }
         if (allInternal) continue;
         // Catch late React/Polymer hydration into an existing empty container (e.g. X tweetText / YouTube comment / Reddit post)
+        // AND host JS in-place text updates inside an already-translated element (SPA DOM reuse).
         const tgt = m.target?.nodeType === 3 ? m.target.parentElement : m.target;
         if (tgt && tgt.nodeType === 1 && tgt !== document.body && tgt !== document.documentElement) {
+          if (this._isPluginMutation(tgt)) continue;
+          if (tgt.classList?.contains(WRAPPER_CLASS) || tgt.closest?.(`.${WRAPPER_CLASS}`)) continue;
+          const walkedEl = tgt.hasAttribute?.(WALKED_ATTR) ? tgt : tgt.closest?.(`[${WALKED_ATTR}]`);
+          if (walkedEl) {
+            if (!dirtyWalkedElements.has(walkedEl)) {
+              dirtyWalkedElements.add(walkedEl);
+              addedAny = true;
+            }
+            continue;
+          }
           if (!hasTranslationBoundaryAncestor(tgt) && !matchesMoIgnore(tgt, moIgnore)) {
             const activeArea = this._effectiveArea(this.config, this.siteRule);
             const ruleSelectors =
@@ -1591,9 +1749,20 @@ export class PageTranslator {
     }
     if (this.siteRule?.extraInlineSelectors?.some((s) => { try { return el.matches?.(s); } catch { return false; } })) return false;
     if (this.siteRule?.extraBlockSelectors?.some((s) => { try { return el.matches?.(s); } catch { return false; } })) return true;
-    if (el.tagName === "DIV" && typeof getComputedStyle === "function") {
+    if (typeof getComputedStyle === "function") {
       try {
-        if (isInlineDisplayStyle(getComputedStyle(el))) return false;
+        const cs = getComputedStyle(el);
+        if (cs) {
+          if (el.tagName === "DIV" && isInlineDisplayStyle(cs)) return false;
+          const d = String(cs.display || "").toLowerCase();
+          // Inside horizontal flex / inline-flex / grid containers, inserting <br> + block-wrapper
+          // turns the translation into a broken horizontal flex/grid item; match 1.35.4_0 by rendering inline.
+          if (d === "inline-flex" || d === "grid" || d === "inline-grid") return false;
+          if (d === "flex") {
+            const dir = String(cs.flexDirection || "row").toLowerCase();
+            if (!dir.startsWith("column")) return false;
+          }
+        }
       } catch {}
     }
     if (!BLOCK_DUAL_TAGS.has(el.tagName)) return false;
@@ -1725,6 +1894,7 @@ export class PageTranslator {
       return;
     }
 
+    this._markPluginMutation(el);
     const spinnerWrap = this._createWrapper(targetLang);
     const spinner = document.createElement("span");
     spinner.className = "bf-translate-loading-spinner";
@@ -1849,6 +2019,7 @@ export class PageTranslator {
     const translated = String(rawTranslated || "").trim();
 
     if (rec.wrapper?.isConnected) {
+      this._markPluginMutation(rec.el);
       rec.wrapper.remove();
       rec.wrapper = null;
     }
