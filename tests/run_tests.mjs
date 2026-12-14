@@ -1968,4 +1968,335 @@ console.log("22. Twitch chat main-area/all-area, emote atomicity, ARIA role=log,
   console.log("   OK");
 }
 
+// 23. Visible aria-hidden="true" duplicate-link wrappers (WSJ flexcard abstracts & WCAG card links)
+console.log("23. Testing visible aria-hidden='true' card-link abstracts (WSJ) & CSS visual-hiding guards...");
+{
+  const { resolveMergedSiteRule } = await import("../shared/site-rules.js");
+  const {
+    collectTranslatableElementsAsync,
+    resolveTranslationRoots,
+  } = await import("../content/dom-walker.js");
+  const wsjRule = resolveMergedSiteRule("https://www.wsj.com/");
+  const mkWsjEl = (tag, { attrs = {}, text = "", children = [], style = null, rect = { width: 358, height: 34 } } = {}) => {
+    const attrMap = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      id: attrs.id || "",
+      className: attrs.class || "",
+      hidden: Boolean(attrs.hidden),
+      isConnected: true,
+      parentElement: null,
+      parentNode: null,
+      children: [],
+      childNodes: [],
+      _style: style || { display: "block", visibility: "visible", opacity: "1", overflow: "visible", overflowY: "visible" },
+      getBoundingClientRect: () => rect,
+      getAttribute: (k) => (attrMap.has(k) ? attrMap.get(k) : null),
+      hasAttribute: (k) => attrMap.has(k),
+      setAttribute: (k, v) => attrMap.set(k, String(v)),
+      removeAttribute: (k) => attrMap.delete(k),
+      classList: {
+        contains: (c) => String(attrMap.get("class") || "").split(/\s+/).includes(c),
+        add: () => {},
+        remove: () => {},
+      },
+      get textContent() {
+        return el.childNodes.map((n) => (n.nodeType === 3 ? n.nodeValue : n.textContent)).join("");
+      },
+      matches(sel) {
+        return sel.split(",").map((s) => s.trim()).filter(Boolean).some((s) => {
+          if (s.toLowerCase() === el.tagName.toLowerCase()) return true;
+          const attrEq = s.match(/^\[([a-z0-9-]+)=['"]?([^'"\]]+)['"]?\]$/i);
+          if (attrEq) return el.getAttribute(attrEq[1]) === attrEq[2];
+          if (s.startsWith(".")) return el.classList.contains(s.slice(1));
+          return false;
+        });
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur) {
+          if (cur.matches(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      contains(other) {
+        let cur = other;
+        while (cur) {
+          if (cur === el) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (node) => {
+          for (const ch of node.children || []) {
+            if (ch.matches(sel)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(el);
+        return out;
+      },
+      querySelector(sel) { return el.querySelectorAll(sel)[0] || null; },
+      appendChild(child) {
+        child.parentElement = el;
+        child.parentNode = el;
+        el.childNodes.push(child);
+        if (child.nodeType === 1) el.children.push(child);
+        return child;
+      },
+    };
+    if (text) el.childNodes.push({ nodeType: 3, nodeValue: text, parentElement: el, parentNode: el, isConnected: true });
+    for (const ch of children) el.appendChild(ch);
+    return el;
+  };
+
+  const prevCS23 = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = (el) => el?._style || { display: "block", visibility: "visible", opacity: "1", overflow: "visible", overflowY: "visible" };
+  try {
+    const headlineSpan = mkWsjEl("span", { text: "How a Botched Strike on a U.K. Air Base Signals a New Phase in Iran's Covert War", style: { display: "inline", visibility: "visible", opacity: "1" } });
+    const headlineLink = mkWsjEl("a", { attrs: { class: "CardLink" }, children: [headlineSpan], style: { display: "inline", visibility: "visible", opacity: "1" } });
+    const headlineH3 = mkWsjEl("h3", { children: [headlineLink], rect: { width: 358, height: 64 } });
+
+    const abstractP = mkWsjEl("p", {
+      attrs: { "data-testid": "flexcard-text", class: "css-l79pis" },
+      text: "The U.S. is on high alert as Tehran broadens its targets in its campaign against the West.",
+      style: { display: "block", visibility: "visible", opacity: "1", overflow: "visible" },
+      rect: { width: 358, height: 34 },
+    });
+    const abstractSpan = mkWsjEl("span", {
+      attrs: { class: "css-17x5lw" },
+      children: [abstractP],
+      style: { display: "flex", visibility: "visible", opacity: "1", overflow: "visible" },
+      rect: { width: 358, height: 34 },
+    });
+    const abstractLink = mkWsjEl("a", {
+      attrs: { class: "e1sf124z12 css-1q30lhz-CardLink", "data-fclink": "", "aria-hidden": "true" },
+      children: [abstractSpan],
+      style: { display: "flex", visibility: "visible", opacity: "1", overflow: "visible" },
+      rect: { width: 358, height: 34 },
+    });
+    const abstractWrap = mkWsjEl("div", { attrs: { class: "css-1f38a5e" }, children: [abstractLink], rect: { width: 358, height: 34 } });
+
+    // Visually hidden elements must still be skipped even without aria-hidden
+    const srOnly = mkWsjEl("span", {
+      text: "Screen reader only hidden label",
+      style: { display: "block", visibility: "visible", opacity: "1", clipPath: "inset(50%)", overflow: "hidden" },
+      rect: { width: 1, height: 1 },
+    });
+    const cvHidden = mkWsjEl("p", {
+      text: "Content visibility hidden paragraph",
+      style: { display: "block", visibility: "visible", opacity: "1", contentVisibility: "hidden" },
+      rect: { width: 300, height: 20 },
+    });
+    const ariaAndDisplayNone = mkWsjEl("div", {
+      attrs: { "aria-hidden": "true" },
+      children: [mkWsjEl("p", { text: "Hidden modal copy that must not translate" })],
+      style: { display: "none", visibility: "visible", opacity: "1" },
+      rect: { width: 0, height: 0 },
+    });
+
+    const styledStack = mkWsjEl("div", {
+      attrs: { class: "e1sf124z9 css-xgdeql-StyledStack" },
+      children: [headlineH3, abstractWrap, srOnly, cvHidden, ariaAndDisplayNone],
+      style: { display: "flex", visibility: "visible", opacity: "1" },
+      rect: { width: 358, height: 186 },
+    });
+    const contentsWrap = mkWsjEl("div", {
+      children: [styledStack],
+      style: { display: "contents", visibility: "visible", opacity: "1" },
+      rect: { width: 0, height: 0 },
+    });
+    const mainEl = mkWsjEl("main", { children: [contentsWrap], rect: { width: 1200, height: 900 } });
+    const headerEl = mkWsjEl("header", { children: [mkWsjEl("a", { text: "The Wall Street Journal" })] });
+    const wsjBody = mkWsjEl("body", { children: [headerEl, mainEl], rect: { width: 1200, height: 1200 } });
+    const wsjDoc = { body: wsjBody, querySelectorAll: (sel) => wsjBody.querySelectorAll(sel) };
+
+    const mainRoots = resolveTranslationRoots(wsjDoc, wsjRule, "main");
+    assert.deepEqual(mainRoots, [mainEl], "WSJ main-area root resolves to <main>");
+
+    const collectedMain = await collectTranslatableElementsAsync(mainEl, wsjRule, "zh-CN", { translationArea: "main" });
+    assert.ok(collectedMain.includes(headlineH3), "WSJ headline must be collected in main mode");
+    assert.ok(collectedMain.includes(abstractP), "WSJ abstract inside visible a[aria-hidden='true'] must be collected in main mode");
+    assert.equal(collectedMain.includes(srOnly), false, "clip-path: inset(50%) sr-only label must remain excluded");
+    assert.equal(collectedMain.includes(cvHidden), false, "content-visibility: hidden paragraph must remain excluded");
+    assert.equal(collectedMain.some((n) => n.textContent.includes("Hidden modal copy")), false, "display: none aria-hidden container must remain excluded");
+
+    const collectedAll = await collectTranslatableElementsAsync(wsjBody, wsjRule, "zh-CN", { translationArea: "all" });
+    assert.ok(collectedAll.includes(abstractP), "WSJ abstract inside visible a[aria-hidden='true'] must also be collected in whole-page mode");
+
+    // Verify in-place replacement works cleanly on the WSJ abstract <p> and reverts cleanly
+    const backup = applyInPlaceTextReplacement(
+      abstractP,
+      "随着德黑兰扩大针对西方的袭击目标，美国处于高度戒备状态。",
+      [],
+      "zh-CN",
+      null,
+      { excludeSelectors: wsjRule.excludeSelectors },
+    );
+    assert.equal(abstractP.textContent, "随着德黑兰扩大针对西方的袭击目标，美国处于高度戒备状态。");
+    revertInPlaceTextReplacement(abstractP, backup);
+    assert.equal(abstractP.textContent, "The U.S. is on high alert as Tehran broadens its targets in its campaign against the West.");
+
+    // Verify site-specific [aria-hidden=true] exclude rules (e.g. WhatsApp) still exclude aria-hidden elements
+    const waRule = resolveMergedSiteRule("https://web.whatsapp.com/");
+    const waHidden = mkWsjEl("span", { attrs: { "aria-hidden": "true" }, text: "Decorative WhatsApp icon text", style: { display: "inline", visibility: "visible", opacity: "1" } });
+    const waBox = mkWsjEl("div", { attrs: { class: "copyable-text" }, children: [waHidden] });
+    const waCollected = await collectTranslatableElementsAsync(waBox, waRule, "zh-CN", { translationArea: "main" });
+    assert.equal(waCollected.includes(waHidden), false, "Site rules explicitly excluding [aria-hidden=true] (WhatsApp) must still be respected");
+  } finally {
+    globalThis.getComputedStyle = prevCS23;
+  }
+  console.log("   OK");
+}
+
+// 24. CSS Display Level 3 block-flow, native checkVisibility + display:contents exemption, ancestor opacity:0, & PermitGate priority/abort
+console.log("24. Testing Display Level 3 block-flow, ancestor visibility, & PermitGate priority/abort...");
+{
+  const { isBlockFlowDisplay, isElementVisible, collectTranslatableElementsAsync } = await import("../content/dom-walker.js");
+  const { PermitGate } = await import("../background/permit-gate.js");
+
+  // A) Non-inline exclusion display check (surpasses 1.35.4_0 BGe + CSS Display Level 3)
+  for (const blk of ["block", "flex", "grid", "flow-root", "-webkit-box", "table", "table-caption", "table-header-group", "table-row-group", "table-footer-group", "list-item", "block flex", "block grid"]) {
+    assert.equal(isBlockFlowDisplay(blk), true, `${blk} must be recognized as block-flow`);
+  }
+  for (const inl of ["", "none", "inline", "inline-block", "inline-flex", "inline-grid", "inline-table", "contents", "ruby", "ruby-base", "ruby-text", "math", "inline-math", "inline flex", "inline grid"]) {
+    assert.equal(isBlockFlowDisplay(inl), false, `${inl || "(empty)"} must NOT be recognized as block-flow`);
+  }
+
+  // B) Ancestor opacity:0 / content-visibility:hidden guard + native checkVisibility with display:contents exemption
+  const prevCS24 = globalThis.getComputedStyle;
+  const mkVisEl = (tag, { attrs = {}, text = "", children = [], style = {}, rect = { width: 200, height: 24 }, checkVisibility = null } = {}) => {
+    const attrMap = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      id: attrs.id || "",
+      className: attrs.class || "",
+      hidden: Boolean(attrs.hidden),
+      isConnected: true,
+      parentElement: null,
+      parentNode: null,
+      children: [],
+      childNodes: [],
+      _style: { display: "block", visibility: "visible", opacity: "1", overflow: "visible", ...style },
+      getBoundingClientRect: () => rect,
+      ...(checkVisibility ? { checkVisibility } : {}),
+      getAttribute: (k) => (attrMap.has(k) ? attrMap.get(k) : null),
+      hasAttribute: (k) => attrMap.has(k),
+      setAttribute: (k, v) => attrMap.set(k, String(v)),
+      removeAttribute: (k) => attrMap.delete(k),
+      classList: { contains: (c) => String(attrMap.get("class") || "").split(/\s+/).includes(c) },
+      get textContent() { return el.childNodes.map((n) => (n.nodeType === 3 ? n.nodeValue : n.textContent)).join(""); },
+      matches(sel) {
+        return sel.split(",").map((s) => s.trim()).filter(Boolean).some((s) => {
+          if (s.startsWith(".")) return el.classList.contains(s.slice(1));
+          return s.toLowerCase() === el.tagName.toLowerCase();
+        });
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur) { if (cur.matches(sel)) return cur; cur = cur.parentElement; }
+        return null;
+      },
+      contains(other) {
+        let cur = other;
+        while (cur) { if (cur === el) return true; cur = cur.parentElement; }
+        return false;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => { for (const ch of n.children || []) { if (ch.matches(sel)) out.push(ch); walk(ch); } };
+        walk(el);
+        return out;
+      },
+      querySelector(sel) { return el.querySelectorAll(sel)[0] || null; },
+      appendChild(child) {
+        child.parentElement = el;
+        child.parentNode = el;
+        el.childNodes.push(child);
+        if (child.nodeType === 1) el.children.push(child);
+        return child;
+      },
+    };
+    if (text) el.childNodes.push({ nodeType: 3, nodeValue: text, parentElement: el, parentNode: el, isConnected: true });
+    for (const ch of children) el.appendChild(ch);
+    return el;
+  };
+
+  globalThis.getComputedStyle = (el) => el?._style || { display: "block", visibility: "visible", opacity: "1", overflow: "visible" };
+  try {
+    // Selector-targeted child under opacity:0 ancestor must be filtered even though child's own opacity is "1" & rect is non-zero
+    const childUnderOpacity0 = mkVisEl("p", { attrs: { class: "target-p" }, text: "Invisible under faded parent overlay" });
+    const fadedParent = mkVisEl("div", { children: [childUnderOpacity0], style: { opacity: "0" } });
+    const visibleChild = mkVisEl("p", { attrs: { class: "target-p" }, text: "Visible paragraph inside display contents wrapper" });
+    // Real Chromium returns false for checkVisibility() on display:contents — must STILL be visible!
+    const contentsParent = mkVisEl("div", {
+      children: [visibleChild],
+      style: { display: "contents" },
+      rect: { width: 0, height: 0 },
+      checkVisibility: () => false,
+    });
+    const root24 = mkVisEl("main", { children: [fadedParent, contentsParent] });
+
+    assert.equal(isElementVisible(contentsParent), true, "display: contents wrapper must NOT be rejected even if checkVisibility() returns false");
+    assert.equal(isElementVisible(childUnderOpacity0, { checkAncestors: true }), false, "Child under opacity:0 ancestor must be detected as invisible");
+
+    const selectorRule = { selectors: [".target-p"], excludeSelectors: [], stayOriginalSelectors: [] };
+    const found = await collectTranslatableElementsAsync(root24, selectorRule, "zh-CN", { translationArea: "main" });
+    assert.equal(found.includes(childUnderOpacity0), false, "Selector jump must skip descendants under opacity:0 ancestors");
+    assert.equal(found.includes(visibleChild), true, "Selector jump must keep visible descendants inside display:contents");
+
+    // Native checkVisibility() returning false on a regular display:block child hides it immediately
+    const nativeHidden = mkVisEl("p", {
+      text: "Hidden by native checkVisibility",
+      checkVisibility: () => false,
+    });
+    assert.equal(isElementVisible(nativeHidden), false, "Native checkVisibility() === false must hide non-contents elements");
+  } finally {
+    globalThis.getComputedStyle = prevCS24;
+  }
+
+  // C) PermitGate: high priority preemption + instant AbortSignal cancellation (queue & rate-limit pacing)
+  {
+    const gate = new PermitGate();
+    const order = [];
+    const first = await gate.acquire("svc", { limit: 1, minIntervalMs: 0 });
+
+    const pNormal = gate.acquire("svc", { limit: 1, priority: "normal" }).then((o) => { order.push("normal"); return o; });
+    const ac = new AbortController();
+    const pAborted = gate.acquire("svc", { limit: 1, priority: "normal", signal: ac.signal });
+    const pHigh = gate.acquire("svc", { limit: 1, priority: "high" }).then((o) => { order.push("high"); return o; });
+
+    // Abort queued entry immediately
+    ac.abort(new Error("user cancelled"));
+    await assert.rejects(pAborted, /user cancelled/);
+    assert.equal(gate.snapshot()[0].waiting, 2, "Aborted waiter must be immediately removed from queue");
+
+    // Releasing slot must grant high-priority waiter BEFORE normal waiter
+    gate.release("svc", first);
+    const highOwner = await pHigh;
+    assert.deepEqual(order, ["high"], "High-priority interactive request must preempt queued normal batch");
+    gate.release("svc", highOwner);
+    const normalOwner = await pNormal;
+    assert.deepEqual(order, ["high", "normal"]);
+    gate.release("svc", normalOwner);
+
+    // Abort during minIntervalMs wait must release acquired slot cleanly (no slot leak)
+    const paced1 = await gate.acquire("paced", { limit: 1, minIntervalMs: 120 });
+    gate.release("paced", paced1);
+    const ac2 = new AbortController();
+    const paced2Promise = gate.acquire("paced", { limit: 1, minIntervalMs: 120, signal: ac2.signal });
+    setTimeout(() => ac2.abort(new Error("aborted during pacing")), 15);
+    await assert.rejects(paced2Promise, /aborted during pacing/);
+    const snap = gate.snapshot().find((b) => b.key === "paced");
+    assert.equal(snap.inFlight, 0, "Slot must be released cleanly when aborted during minIntervalMs wait");
+    assert.equal(snap.waiting, 0);
+  }
+  console.log("   OK");
+}
+
 console.log("\nALL TESTS PASSED!");

@@ -1,7 +1,33 @@
 /**
  * Cross-tab per-service concurrency permit gate & minimum-interval rate limiter.
- * Automatically reclaims in-flight and queued slots when a tab navigates or closes.
+ * Supports:
+ * - Two-tier priority queues ("high" for interactive hover/selection/input vs "normal" for page batches)
+ * - Instant AbortSignal cancellation while queued or waiting for minIntervalMs pacing
+ * - Automatic reclamation of in-flight and queued slots when a tab navigates or closes
  */
+
+function createAbortError(signal) {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const err = new Error(typeof signal?.reason === "string" && signal.reason ? signal.reason : "Translation cancelled");
+  err.name = "AbortError";
+  return err;
+}
+
+function abortableWait(ms, signal) {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) return Promise.reject(createAbortError(signal));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  });
+}
 
 export class PermitGate {
   constructor() {
@@ -20,6 +46,7 @@ export class PermitGate {
         inFlight: 0,
         lastDispatchAt: 0,
         activeOwners: new Map(),
+        highQueue: [],
         queue: [],
       };
       this.buckets.set(id, bucket);
@@ -30,27 +57,48 @@ export class PermitGate {
     return bucket;
   }
 
-  async acquire(key, { limit = 4, minIntervalMs = 0, tabId = null, ownerId = null } = {}) {
+  async acquire(key, { limit = 4, minIntervalMs = 0, tabId = null, ownerId = null, priority = "normal", signal = null } = {}) {
+    if (signal?.aborted) throw createAbortError(signal);
     const bucket = this._getBucket(key, limit, minIntervalMs);
     const resolvedOwner = ownerId || `own_${this.nextOwnerSeq++}`;
+    const targetQueue = priority === "high" ? bucket.highQueue : bucket.queue;
 
     if (bucket.inFlight >= bucket.limit) {
       await new Promise((resolve, reject) => {
-        bucket.queue.push({ resolve, reject, tabId, ownerId: resolvedOwner });
+        const entry = { resolve, reject, tabId, ownerId: resolvedOwner, signal, onAbort: null };
+        if (signal) {
+          entry.onAbort = () => {
+            const idx = targetQueue.indexOf(entry);
+            if (idx >= 0) targetQueue.splice(idx, 1);
+            reject(createAbortError(signal));
+          };
+          signal.addEventListener("abort", entry.onAbort, { once: true });
+        }
+        targetQueue.push(entry);
       });
     } else {
       bucket.inFlight += 1;
       bucket.activeOwners.set(resolvedOwner, { tabId, acquiredAt: Date.now() });
     }
 
-    // Respect per-service minimum dispatch interval
+    // Respect per-service minimum dispatch interval (abortable, releasing slot cleanly if cancelled)
     if (bucket.minIntervalMs > 0) {
       const now = Date.now();
       const waitMs = Math.max(0, bucket.lastDispatchAt + bucket.minIntervalMs - now);
       bucket.lastDispatchAt = now + waitMs;
       if (waitMs > 0) {
-        await new Promise((r) => setTimeout(r, waitMs));
+        try {
+          await abortableWait(waitMs, signal);
+        } catch (err) {
+          this.release(key, resolvedOwner);
+          throw err;
+        }
       }
+    }
+
+    if (signal?.aborted) {
+      this.release(key, resolvedOwner);
+      throw createAbortError(signal);
     }
 
     return resolvedOwner;
@@ -67,8 +115,15 @@ export class PermitGate {
   }
 
   _drain(bucket) {
-    while (bucket.inFlight < bucket.limit && bucket.queue.length > 0) {
-      const next = bucket.queue.shift();
+    while (bucket.inFlight < bucket.limit && (bucket.highQueue.length > 0 || bucket.queue.length > 0)) {
+      const next = bucket.highQueue.length > 0 ? bucket.highQueue.shift() : bucket.queue.shift();
+      if (next.signal && next.onAbort) {
+        next.signal.removeEventListener("abort", next.onAbort);
+      }
+      if (next.signal?.aborted) {
+        next.reject(createAbortError(next.signal));
+        continue;
+      }
       bucket.inFlight += 1;
       bucket.activeOwners.set(next.ownerId, { tabId: next.tabId, acquiredAt: Date.now() });
       next.resolve();
@@ -77,16 +132,22 @@ export class PermitGate {
 
   releaseTab(tabId) {
     if (!Number.isInteger(tabId)) return;
-    for (const bucket of this.buckets.values()) {
+    const pruneQueue = (queue) => {
       const remaining = [];
-      for (const item of bucket.queue) {
+      for (const item of queue) {
         if (item.tabId === tabId) {
+          if (item.signal && item.onAbort) item.signal.removeEventListener("abort", item.onAbort);
           item.reject(new Error("Tab closed or navigated while waiting for permit"));
         } else {
           remaining.push(item);
         }
       }
-      bucket.queue = remaining;
+      return remaining;
+    };
+
+    for (const bucket of this.buckets.values()) {
+      bucket.highQueue = pruneQueue(bucket.highQueue);
+      bucket.queue = pruneQueue(bucket.queue);
 
       let freed = 0;
       for (const [ownerId, meta] of bucket.activeOwners.entries()) {
@@ -107,7 +168,8 @@ export class PermitGate {
       key: b.key,
       limit: b.limit,
       inFlight: b.inFlight,
-      waiting: b.queue.length,
+      waiting: b.highQueue.length + b.queue.length,
+      highWaiting: b.highQueue.length,
     }));
   }
 }

@@ -46,6 +46,9 @@ import {
 } from "./dom-walker.js";
 import { applyInPlaceTextReplacement, revertInPlaceTextReplacement } from "./inplace-mapper.js";
 
+const HIDDEN_INLINE_STYLE_RE =
+  /display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\.0+)?(?:\s*;|\s*$)|content-visibility\s*:\s*hidden/i;
+
 const BLOCK_DUAL_TAGS = new Set([
   "P", "H1", "H2", "H3", "H4", "H5", "H6", "BLOCKQUOTE", "LI", "FIGCAPTION", "DD", "DT", "DIV",
 ]);
@@ -503,12 +506,15 @@ export class PageTranslator {
     window.addEventListener("bf:urlchange", notifyIfChanged);
     window.addEventListener("popstate", notifyIfChanged);
     window.addEventListener("hashchange", notifyIfChanged);
+    const navApi = typeof window.navigation?.addEventListener === "function" ? window.navigation : null;
+    navApi?.addEventListener("navigatesuccess", notifyIfChanged);
     this.urlUnsub = () => {
       clearTimeout(timer);
       clearTimeout(this.spaRescanTimer);
       window.removeEventListener("bf:urlchange", notifyIfChanged);
       window.removeEventListener("popstate", notifyIfChanged);
       window.removeEventListener("hashchange", notifyIfChanged);
+      navApi?.removeEventListener("navigatesuccess", notifyIfChanged);
     };
   }
 
@@ -848,7 +854,8 @@ export class PageTranslator {
       subtree: true,
       characterData: true,
       attributes: true,
-      attributeFilter: ["hidden", "aria-hidden"],
+      attributeOldValue: true,
+      attributeFilter: ["hidden", "aria-hidden", "style"],
     });
   }
 
@@ -1376,12 +1383,17 @@ export class PageTranslator {
             attrTarget?.nodeType === 1 &&
             attrTarget !== document.body &&
             attrTarget !== document.documentElement &&
-            !attrTarget.hasAttribute("hidden") &&
-            attrTarget.getAttribute("aria-hidden") !== "true" &&
             !hasTranslationBoundaryAncestor(attrTarget) &&
             !matchesMoIgnore(attrTarget, moIgnore)
           ) {
-            queueNode(attrTarget);
+            if (m.attributeName === "style") {
+              // O(1) guard: only rescan when an inline style previously hid this container (ignores 60fps transform/layout animations)
+              if (HIDDEN_INLINE_STYLE_RE.test(m.oldValue || "") && !HIDDEN_INLINE_STYLE_RE.test(attrTarget.getAttribute("style") || "")) {
+                queueNode(attrTarget);
+              }
+            } else if (!attrTarget.hasAttribute("hidden") && attrTarget.getAttribute("aria-hidden") !== "true") {
+              queueNode(attrTarget);
+            }
           }
           continue;
         }
@@ -1443,7 +1455,8 @@ export class PageTranslator {
       subtree: true,
       characterData: true,
       attributes: true,
-      attributeFilter: ["hidden", "aria-hidden"],
+      attributeOldValue: true,
+      attributeFilter: ["hidden", "aria-hidden", "style"],
     });
   }
 

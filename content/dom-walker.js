@@ -36,12 +36,37 @@ const CONTAINER_BLOCK_TAGS = new Set([
 ]);
 
 const NON_SPLITTING_DIV_DISPLAYS = new Set([
-  "inline", "inline-block", "inline-flex", "inline-grid", "contents", "ruby", "ruby-text",
+  "inline",
+  "inline-block",
+  "inline-flex",
+  "inline-grid",
+  "inline-table",
+  "contents",
+  "ruby",
+  "ruby-base",
+  "ruby-base-container",
+  "ruby-text",
+  "ruby-text-container",
+  "math",
+  "inline-math",
+  "inline flow",
+  "inline flow-root",
+  "inline flex",
+  "inline grid",
+  "inline table",
 ]);
 
-const BLOCK_FLOW_DISPLAYS = new Set([
-  "block", "flex", "grid", "table", "table-row", "table-cell", "list-item",
-]);
+/**
+ * Non-inline exclusion check (surpasses 1.35.4_0 `BGe` + CSS Display Level 3 multi-keyword values):
+ * any rendered CSS `display` value outside inline/ruby/contents/none establishes block/grid/flex/table flow.
+ */
+export function isBlockFlowDisplay(display) {
+  if (!display) return false;
+  const d = String(display).trim().toLowerCase();
+  if (!d || d === "none" || NON_SPLITTING_DIV_DISPLAYS.has(d)) return false;
+  if (d.startsWith("inline ") || d.startsWith("inline-")) return false;
+  return true;
+}
 
 const BLOCK_RUN_EXCLUDE_TAGS = new Set([
   "IFRAME", "VIDEO", "AUDIO", "CANVAS", "INPUT", "TEXTAREA", "SELECT", "OPTION", "OBJECT", "EMBED", "PRE", "SCRIPT", "STYLE", "NOSCRIPT",
@@ -522,34 +547,81 @@ function getSafeStyle(el) {
   }
 }
 
-function isElementVisible(el, { checkZeroRect = true } = {}) {
+function nextParentOrShadowHost(el) {
+  if (!el) return null;
+  if (el.parentElement) return el.parentElement;
+  const rn = el.getRootNode?.();
+  return rn?.host && rn.host.nodeType === 1 ? rn.host : null;
+}
+
+function isVisuallyHiddenStyle(style) {
+  if (!style) return false;
+  if (
+    style.display === "none" ||
+    style.visibility === "hidden" ||
+    style.visibility === "collapse" ||
+    style.opacity === "0" ||
+    style.contentVisibility === "hidden"
+  ) {
+    return true;
+  }
+  if (style.clip === "rect(0px, 0px, 0px, 0px)" || /^inset\(\s*(?:50|100)%\s*\)$/i.test(style.clipPath || "")) {
+    return true;
+  }
+  return false;
+}
+
+export function isElementVisible(el, { checkZeroRect = true, checkAncestors = false } = {}) {
   if (!el || el.nodeType !== 1) return false;
-  if (el.hidden === true || el.getAttribute?.("aria-hidden") === "true") return false;
+  if (el.hidden === true || el.hasAttribute?.("hidden")) return false;
   const style = getSafeStyle(el);
-  if (style) {
-    if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse" || style.opacity === "0") {
-      return false;
-    }
-    if (style.clip === "rect(0px, 0px, 0px, 0px)") return false;
-    if (style.display !== "contents" && typeof el.getBoundingClientRect === "function") {
-      const rect = el.getBoundingClientRect();
-      const clipped =
-        style.overflow === "hidden" ||
-        style.overflow === "clip" ||
-        style.overflowY === "hidden" ||
-        style.overflowY === "clip";
-      if ((rect.width <= 1 || rect.height <= 1) && clipped) {
+  const isContents = style?.display === "contents";
+  if (isVisuallyHiddenStyle(style)) return false;
+
+  // Native Chromium C++ visibility check covers ancestor display:none / opacity:0 / visibility:hidden / content-visibility:hidden
+  // across Shadow DOM boundaries. Skip for `display: contents` because Chromium's checkVisibility() returns false for boxless wrappers.
+  let usedNativeCheck = false;
+  if (!isContents && typeof el.checkVisibility === "function") {
+    try {
+      usedNativeCheck = true;
+      if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) {
         return false;
       }
-      if (rect.width === 0 && rect.height === 0) {
-        // Container elements (especially unstyled inline Web Components or wrappers around floated/fixed/absolute children)
-        // can report a 0x0 rect while their descendants are fully visible when overflow is not clipped.
-        if (checkZeroRect || clipped || (!el.children?.length && !el.shadowRoot)) {
-          return false;
-        }
+    } catch {
+      usedNativeCheck = false;
+    }
+  }
+
+  if (style && !isContents && typeof el.getBoundingClientRect === "function") {
+    const rect = el.getBoundingClientRect();
+    const clipped =
+      style.overflow === "hidden" ||
+      style.overflow === "clip" ||
+      style.overflowY === "hidden" ||
+      style.overflowY === "clip";
+    if ((rect.width <= 1 || rect.height <= 1) && clipped) {
+      return false;
+    }
+    if (rect.width === 0 && rect.height === 0) {
+      // Container elements (especially unstyled inline Web Components or wrappers around floated/fixed/absolute children)
+      // can report a 0x0 rect while their descendants are fully visible when overflow is not clipped.
+      if (checkZeroRect || clipped || (!el.children?.length && !el.shadowRoot)) {
+        return false;
       }
     }
   }
+
+  if (checkAncestors && !usedNativeCheck) {
+    let cur = nextParentOrShadowHost(el);
+    while (cur && cur.nodeType === 1) {
+      if (cur.hidden === true || cur.hasAttribute?.("hidden")) return false;
+      const cs = getSafeStyle(cur);
+      if (isVisuallyHiddenStyle(cs)) return false;
+      if (cur.tagName === "BODY" || cur.tagName === "HTML") break;
+      cur = nextParentOrShadowHost(cur);
+    }
+  }
+
   return true;
 }
 
@@ -600,7 +672,9 @@ export function resolveTranslationRoots(doc, siteRule = null, translationArea = 
   const mainSel = siteRule?.mainFrameSelector || (siteRule?.containerSelectors?.length ? siteRule.containerSelectors.join(", ") : "");
   if (mainSel) {
     try {
-      const matched = Array.from(doc.querySelectorAll(mainSel)).filter(isElementVisible);
+      const matched = Array.from(doc.querySelectorAll(mainSel)).filter((el) =>
+        isElementVisible(el, { checkAncestors: true }),
+      );
       if (matched.length > 0) return dedupeNestedRoots(matched);
     } catch {}
   }
@@ -610,7 +684,7 @@ export function resolveTranslationRoots(doc, siteRule = null, translationArea = 
   for (const sel of ["main", "[role='main']", "article", "#main-content", "#content", ".post-content", ".article-content"]) {
     try {
       const els = Array.from(doc.querySelectorAll(sel)).filter(
-        (el) => isElementVisible(el) && (el.textContent || "").trim().length >= 120,
+        (el) => isElementVisible(el, { checkAncestors: true }) && (el.textContent || "").trim().length >= 120,
       );
       if (els.length > 0) {
         semanticCandidates.push(...els);
@@ -621,7 +695,7 @@ export function resolveTranslationRoots(doc, siteRule = null, translationArea = 
   if (semanticCandidates.length > 0) {
     try {
       const liveLogs = Array.from(doc.querySelectorAll("[role='log']")).filter((el) => {
-        if (!isElementVisible(el)) return false;
+        if (!isElementVisible(el, { checkAncestors: true })) return false;
         if (typeof el.getBoundingClientRect === "function") {
           const rect = el.getBoundingClientRect();
           if (rect.width < 120 || rect.height < 80) return false;
@@ -685,7 +759,7 @@ function hasBlockDescendant(el, opts = {}, depth = 0) {
     const cs = getSafeStyle(child);
     if (child.tagName === "DIV") {
       if (!isInlineDisplayStyle(cs)) return true;
-    } else if (cs && BLOCK_FLOW_DISPLAYS.has(cs.display)) {
+    } else if (cs && isBlockFlowDisplay(cs.display)) {
       return true;
     }
     if (hasBlockDescendant(child, opts, depth + 1)) return true;
@@ -771,7 +845,7 @@ export function shouldDescendIntoChildren(
     if (child.tagName === "DIV" && isInlineLayoutDiv(child, el, inlineOpts)) continue;
     const cs = getSafeStyle(child);
     if (cs) {
-      if (BLOCK_FLOW_DISPLAYS.has(cs.display)) return true;
+      if (isBlockFlowDisplay(cs.display)) return true;
       if (cs.float && cs.float !== "none") return true;
       if (cs.position === "absolute" || cs.position === "fixed") return true;
     }
@@ -850,7 +924,7 @@ function isBlockBoundaryForRun(node, parentEl, opts) {
   if (node.tagName === "DIV" && isInlineLayoutDiv(node, parentEl, opts)) return false;
   if (CONTAINER_BLOCK_TAGS.has(node.tagName)) return true;
   const cs = getSafeStyle(node);
-  if (cs && (BLOCK_FLOW_DISPLAYS.has(cs.display) || (cs.float && cs.float !== "none") || cs.position === "absolute" || cs.position === "fixed")) {
+  if (cs && (isBlockFlowDisplay(cs.display) || (cs.float && cs.float !== "none") || cs.position === "absolute" || cs.position === "fixed")) {
     return true;
   }
   if (node.tagName === "SPAN" || node.tagName === "A") {
@@ -1127,7 +1201,7 @@ export function resolveHoverTranslatableElement(targetEl, siteRule = null, opts 
     if (mouseExclude.length && matchesAnySelector(el, mouseExclude)) return false;
     const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
     if (ctx.isExcluded(el, isPreLike)) return false;
-    if (!isElementVisible(el)) return false;
+    if (!isElementVisible(el, { checkAncestors: true })) return false;
     const text = (el.innerText ?? el.textContent ?? "").trim();
     if (!text || text.length > 5000) return false;
     return ctx.canTranslateElement(el);
@@ -1208,7 +1282,7 @@ export function collectTranslatableElements(
     if (hasTranslationBoundaryAncestor(el, seen) || hasTranslationBoundaryDescendant(el, seen)) return;
     const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
     if (ctx.isExcluded(el, isPreLike)) return;
-    if (!isElementVisible(el)) return;
+    if (!isElementVisible(el, { checkAncestors: true })) return;
     if (shouldSkipRepetitiveWidget(el)) return;
     if (!ctx.canTranslateElement(el)) return;
 
@@ -1221,7 +1295,7 @@ export function collectTranslatableElements(
     if (hasTranslationBoundaryAncestor(el, seen)) return;
     const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
     if (ctx.isExcluded(el, isPreLike)) return;
-    if (!isElementVisible(el, { checkZeroRect: false })) return;
+    if (!isElementVisible(el, { checkZeroRect: false, checkAncestors: ctx.useRuleSelectors || el === root })) return;
 
     if (ctx.translationArea === "main" && el !== root && el.matches?.(MAIN_AREA_CHROME_SELECTOR)) {
       return;
@@ -1311,7 +1385,7 @@ export async function collectTranslatableElementsAsync(
     if (hasTranslationBoundaryAncestor(el, seen) || hasTranslationBoundaryDescendant(el, seen)) return;
     const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
     if (ctx.isExcluded(el, isPreLike)) return;
-    if (!isElementVisible(el)) return;
+    if (!isElementVisible(el, { checkAncestors: true })) return;
     if (shouldSkipRepetitiveWidget(el)) return;
     if (!ctx.canTranslateElement(el)) return;
 
@@ -1325,7 +1399,7 @@ export async function collectTranslatableElementsAsync(
     if (!el || el.nodeType !== 1 || hasTranslationBoundaryAncestor(el, seen)) continue;
     const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
     if (ctx.isExcluded(el, isPreLike)) continue;
-    if (!isElementVisible(el, { checkZeroRect: false })) continue;
+    if (!isElementVisible(el, { checkZeroRect: false, checkAncestors: ctx.useRuleSelectors || el === root })) continue;
 
     if (ctx.translationArea === "main" && el !== root && el.matches?.(MAIN_AREA_CHROME_SELECTOR)) continue;
 

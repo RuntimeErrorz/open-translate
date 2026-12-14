@@ -165,15 +165,26 @@ async function handleTranslateBatch(data, sender, externalSignal = null, onParti
 
   const { key, controller } = registerController(tabId, data.requestId);
   const abortForward = () => controller.abort(externalSignal?.reason);
-  externalSignal?.addEventListener("abort", abortForward, { once: true });
+  if (externalSignal?.aborted) controller.abort(externalSignal.reason);
+  else externalSignal?.addEventListener("abort", abortForward, { once: true });
 
-  const ownerId = await permitGate.acquire(providerId, {
-    limit: providerCfg.limit || 5,
-    minIntervalMs: providerCfg.minIntervalMs || 0,
-    tabId,
-  });
+  const isInteractiveScene =
+    data.priority === "high" ||
+    scene === "selection" ||
+    scene === "mouseHover" ||
+    scene === "inputBox" ||
+    scene === "screenshotArea";
 
+  let ownerId = null;
   try {
+    ownerId = await permitGate.acquire(providerId, {
+      limit: providerCfg.limit || 5,
+      minIntervalMs: providerCfg.minIntervalMs || 0,
+      tabId,
+      priority: isInteractiveScene ? "high" : "normal",
+      signal: controller.signal,
+    });
+
     const { translations: translatedMisses, providerId: actualProviderId } = await translateTextsWithMeta(
       missTexts,
       config,
@@ -199,10 +210,11 @@ async function handleTranslateBatch(data, sender, externalSignal = null, onParti
     const cacheWrites = [];
     for (let j = 0; j < missIndices.length; j++) {
       const idx = missIndices[j];
-      const out = translatedMisses[j] ?? missTexts[j];
+      const rawOut = translatedMisses[j];
+      const out = rawOut ?? missTexts[j];
       results[idx] = out;
-      if (useCache && out) {
-        cacheWrites.push({ text: missTexts[j], translatedText: out });
+      if (useCache && typeof rawOut === "string" && rawOut.trim()) {
+        cacheWrites.push({ text: missTexts[j], translatedText: rawOut });
       }
     }
     if (cacheWrites.length) {
@@ -222,7 +234,7 @@ async function handleTranslateBatch(data, sender, externalSignal = null, onParti
   } finally {
     externalSignal?.removeEventListener("abort", abortForward);
     releaseController(key);
-    permitGate.release(providerId, ownerId);
+    if (ownerId !== null) permitGate.release(providerId, ownerId);
   }
 }
 
