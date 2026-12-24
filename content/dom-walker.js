@@ -813,6 +813,30 @@ export function isInlineLayoutDiv(
   return hasInlineProseContext(parent, el, opts);
 }
 
+function isFlexOrGridBlockifiedInline(child, parentEl, parentStyle, opts = {}) {
+  if (!child || child.nodeType !== 1 || !parentStyle) return false;
+  const parentDisp = String(parentStyle.display || "").toLowerCase();
+  if (parentDisp !== "inline-flex" && parentDisp !== "flex" && parentDisp !== "inline-grid") return false;
+  if (CONTAINER_BLOCK_TAGS.has(child.tagName)) return false;
+  if (matchesSelectorDirect(child, opts.extraBlockSelectors)) return false;
+  const cs = getSafeStyle(child);
+  if (cs && ((cs.float && cs.float !== "none") || cs.position === "absolute" || cs.position === "fixed")) {
+    return false;
+  }
+  if (parentDisp === "inline-flex" || parentDisp === "inline-grid") {
+    return true;
+  }
+  // CSS Flexbox blockifies inline children of `display: flex` (including nested `inline-flex`
+  // whose own parent is flex/grid). For horizontal flex rows, phrasing children next to direct
+  // text (e.g. `<time class="inline-flex">Dec 17<span> | </span>20:58:02 PST</time>`) or inline
+  // icon SVGs are flex-item-blockified rather than vertical prose block boundaries.
+  const dir = String(parentStyle.flexDirection || "row").toLowerCase();
+  if (!dir.startsWith("row")) return false;
+  if (child.tagName === "SVG") return true;
+  if (hasDirectNonEmptyText(parentEl)) return true;
+  return false;
+}
+
 export function shouldDescendIntoChildren(
   el,
   atomicBlockSelectors = [],
@@ -851,9 +875,11 @@ export function shouldDescendIntoChildren(
     return !hasDirectText;
   }
 
+  const selfStyle = getSafeStyle(el);
   for (const child of children) {
     if (matchesSelectorDirect(child, extraInlineSelectors)) continue;
     if (child.tagName === "DIV" && isInlineLayoutDiv(child, el, inlineOpts)) continue;
+    if (isFlexOrGridBlockifiedInline(child, el, selfStyle, inlineOpts)) continue;
     const cs = getSafeStyle(child);
     if (cs) {
       if (isBlockFlowDisplay(cs.display)) return true;
@@ -862,7 +888,6 @@ export function shouldDescendIntoChildren(
     }
   }
 
-  const selfStyle = getSafeStyle(el);
   const isFlexOrGrid =
     selfStyle &&
     (selfStyle.display === "flex" ||
@@ -917,7 +942,7 @@ export function shouldDescendIntoChildren(
   return false;
 }
 
-function isBlockBoundaryForRun(node, parentEl, opts) {
+function isBlockBoundaryForRun(node, parentEl, opts, parentStyle = null) {
   if (!node || node.nodeType !== 1) return true;
   if (
     node.classList?.contains(WRAPPER_CLASS) ||
@@ -935,6 +960,9 @@ function isBlockBoundaryForRun(node, parentEl, opts) {
   if (matchesSelectorDirect(node, opts.extraBlockSelectors)) return true;
   if (node.tagName === "DIV" && isInlineLayoutDiv(node, parentEl, opts)) return false;
   if (CONTAINER_BLOCK_TAGS.has(node.tagName)) return true;
+  if (isFlexOrGridBlockifiedInline(node, parentEl, parentStyle || getSafeStyle(parentEl), opts)) {
+    return hasBlockDescendant(node, opts);
+  }
   const cs = getSafeStyle(node);
   if (cs && (isBlockFlowDisplay(cs.display) || (cs.float && cs.float !== "none") || cs.position === "absolute" || cs.position === "fixed")) {
     return true;
@@ -944,19 +972,22 @@ function isBlockBoundaryForRun(node, parentEl, opts) {
 }
 
 /**
- * Wraps contiguous mixed text + inline nodes alongside block children into <span class="bf-inline-run">
- * so prose next to nested lists, quotes, or divs is never dropped during child descent.
+ * Pure read-only planner for contiguous mixed text + inline nodes alongside block children.
+ * Separating planning from DOM insertion prevents interleaved style/layout thrashing on
+ * large pages with complex CSS (:has() / Tailwind v4).
  */
-export function splitMixedBlockInlineRuns(el, opts = {}) {
-  if (!el || el.nodeType !== 1 || !el.childNodes?.length) return false;
+function planMixedBlockInlineRuns(el, opts = {}) {
+  if (!el || el.nodeType !== 1 || !el.childNodes?.length) return [];
   if (
     el.classList?.contains(INLINE_RUN_CLASS) ||
     el.classList?.contains("bf-br-segment") ||
-    el.classList?.contains(WRAPPER_CLASS)
+    el.classList?.contains(WRAPPER_CLASS) ||
+    el.hasAttribute?.(WALKED_ATTR) ||
+    el.hasAttribute?.(QUEUED_ATTR)
   ) {
-    return false;
+    return [];
   }
-  if (!hasDirectNonEmptyText(el)) return false;
+  if (!hasDirectNonEmptyText(el)) return [];
 
   const {
     excludeSelectors = [],
@@ -965,6 +996,7 @@ export function splitMixedBlockInlineRuns(el, opts = {}) {
     minTextCount = 2,
   } = opts;
   const rawNodes = Array.from(el.childNodes);
+  const parentStyle = getSafeStyle(el);
   const runs = [];
   let current = [];
 
@@ -1008,7 +1040,7 @@ export function splitMixedBlockInlineRuns(el, opts = {}) {
       flush();
       continue;
     }
-    if (isBlockBoundaryForRun(child, el, opts)) {
+    if (isBlockBoundaryForRun(child, el, opts, parentStyle)) {
       flush();
       continue;
     }
@@ -1026,20 +1058,35 @@ export function splitMixedBlockInlineRuns(el, opts = {}) {
     current.push(child);
   }
   flush();
+  return runs;
+}
 
-  if (!runs.length) return false;
-  const doc = el.ownerDocument || document;
-  if (!doc?.createElement || typeof el.insertBefore !== "function") return false;
+function applyMixedBlockInlineRuns(el, runs) {
+  if (!runs?.length) return [];
+  const doc = el?.ownerDocument || document;
+  if (!doc?.createElement || typeof el.insertBefore !== "function") return [];
 
+  const created = [];
   for (const nodes of runs) {
+    if (!nodes?.length || nodes[0]?.parentNode !== el) continue;
     // Use <font> (matching official 1.35.4_0) so author CSS selectors like `div > span` / `li > span`
     // never accidentally style synthetic inline run wrappers.
     const runEl = doc.createElement("font");
     runEl.className = INLINE_RUN_CLASS;
     el.insertBefore(runEl, nodes[0]);
     for (const n of nodes) runEl.appendChild(n);
+    created.push(runEl);
   }
-  return true;
+  return created;
+}
+
+/**
+ * Wraps contiguous mixed text + inline nodes alongside block children into <font class="bf-inline-run">
+ * so prose next to nested lists, quotes, or divs is never dropped during child descent.
+ */
+export function splitMixedBlockInlineRuns(el, opts = {}) {
+  const runs = planMixedBlockInlineRuns(el, opts);
+  return applyMixedBlockInlineRuns(el, runs).length > 0;
 }
 
 export function unwrapInlineRuns(root) {
@@ -1079,21 +1126,16 @@ export function shouldSkipRepetitiveWidget(el) {
   return false;
 }
 
-/**
- * Split multi-line `<br>` containers when `lineBreakMaxTextCount > 0` so each visual line
- * is translated cleanly as an independent block instead of one massive merged blob.
- */
-export function expandBrSegmentsIfNeeded(el, lineBreakMaxTextCount = 0) {
-  if (!lineBreakMaxTextCount || lineBreakMaxTextCount <= 0) return false;
+function planBrSegments(el, lineBreakMaxTextCount = 0) {
+  if (!lineBreakMaxTextCount || lineBreakMaxTextCount <= 0) return null;
   const brs = el.querySelectorAll?.("br");
-  if (!brs || brs.length === 0) return false;
+  if (!brs || brs.length === 0) return null;
   const totalLen = (el.textContent || "").trim().length;
-  if (totalLen <= lineBreakMaxTextCount) return false;
+  if (totalLen <= lineBreakMaxTextCount) return null;
   // Check only direct-child BRs to avoid corrupting nested inline markup
   const hasDirectBr = Array.from(el.childNodes || []).some((n) => n.nodeType === 1 && n.tagName === "BR");
-  if (!hasDirectBr) return false;
+  if (!hasDirectBr) return null;
 
-  const doc = el.ownerDocument || document;
   const groups = [[]];
   for (const child of Array.from(el.childNodes)) {
     if (child.nodeType === 1 && child.tagName === "BR") {
@@ -1104,8 +1146,15 @@ export function expandBrSegmentsIfNeeded(el, lineBreakMaxTextCount = 0) {
   }
   const nodeText = (n) => (n?.nodeType === 3 ? n.nodeValue : n?.textContent) || "";
   const nonEmpty = groups.filter((g) => g.some((n) => nodeText(n).trim().length > 0));
-  if (nonEmpty.length < 2) return false;
+  if (nonEmpty.length < 2) return null;
+  return groups;
+}
 
+function applyBrSegments(el, groups) {
+  if (!groups?.length) return [];
+  const doc = el.ownerDocument || document;
+  const nodeText = (n) => (n?.nodeType === 3 ? n.nodeValue : n?.textContent) || "";
+  const created = [];
   el.textContent = "";
   groups.forEach((nodes, idx) => {
     const hasText = nodes.some((n) => nodeText(n).trim().length > 0);
@@ -1114,12 +1163,23 @@ export function expandBrSegmentsIfNeeded(el, lineBreakMaxTextCount = 0) {
       seg.className = "bf-br-segment";
       nodes.forEach((n) => seg.appendChild(n));
       el.appendChild(seg);
+      created.push(seg);
     } else {
       nodes.forEach((n) => el.appendChild(n));
     }
     if (idx < groups.length - 1) el.appendChild(doc.createElement("br"));
   });
-  return true;
+  return created;
+}
+
+/**
+ * Split multi-line `<br>` containers when `lineBreakMaxTextCount > 0` so each visual line
+ * is translated cleanly as an independent block instead of one massive merged blob.
+ */
+export function expandBrSegmentsIfNeeded(el, lineBreakMaxTextCount = 0) {
+  const groups = planBrSegments(el, lineBreakMaxTextCount);
+  if (!groups) return false;
+  return applyBrSegments(el, groups).length > 0;
 }
 
 function createRuleWalkerContext(siteRule = null, targetLanguage = "zh-CN", opts = {}) {
@@ -1287,6 +1347,86 @@ export function resolveHoverTranslatableElement(targetEl, siteRule = null, opts 
   return null;
 }
 
+function createSeenTracker() {
+  const seen = new Set();
+  const seenAncestors = new WeakSet();
+  return {
+    seen,
+    has(el) {
+      return seen.has(el);
+    },
+    hasDescendant(el) {
+      if (!el) return false;
+      if (seenAncestors.has(el)) return true;
+      return Boolean(el.querySelector?.(`[${WALKED_ATTR}], [${QUEUED_ATTR}], .${WRAPPER_CLASS}`));
+    },
+    add(el) {
+      if (!el || seen.has(el)) return;
+      seen.add(el);
+      let cur = nextParentOrShadowHost(el);
+      while (cur && cur.nodeType === 1) {
+        if (seenAncestors.has(cur)) break;
+        seenAncestors.add(cur);
+        cur = nextParentOrShadowHost(cur);
+      }
+    },
+  };
+}
+
+function finalizeDeferredWalkEntries(orderedEntries, ctx, tracker) {
+  // Phase 2a: pure read-only planning (zero DOM mutations while reading styles!)
+  const plannedWrites = [];
+  for (let i = 0; i < orderedEntries.length; i++) {
+    const entry = orderedEntries[i];
+    if (entry.kind === "mixed") {
+      const runs = planMixedBlockInlineRuns(entry.el, ctx.mixedOpts);
+      if (runs.length > 0) plannedWrites.push({ slot: i, kind: "mixed", el: entry.el, runs });
+    } else if (entry.kind === "br") {
+      const groups = planBrSegments(entry.el, ctx.brLimit);
+      if (groups) plannedWrites.push({ slot: i, kind: "br", el: entry.el, groups });
+    }
+  }
+
+  // Phase 2b: pure write-only DOM wrapping (zero style/layout reads between writes!)
+  const createdBySlot = new Map();
+  for (const job of plannedWrites) {
+    if (job.kind === "mixed") {
+      const created = applyMixedBlockInlineRuns(job.el, job.runs);
+      if (created.length > 0) createdBySlot.set(job.slot, created);
+    } else if (job.kind === "br") {
+      const created = applyBrSegments(job.el, job.groups);
+      if (created.length > 0) createdBySlot.set(job.slot, created);
+    }
+  }
+
+  // Phase 3: read-only validation of newly wrapped segments in exact DOM order
+  const results = [];
+  const validateAndAccept = (el) => {
+    if (!el || tracker.has(el)) return false;
+    if (hasTranslationBoundaryAncestor(el, tracker.seen) || tracker.hasDescendant(el)) return false;
+    if (ctx.isExcluded(el, false)) return false;
+    if (!isElementVisible(el, { checkAncestors: true })) return false;
+    if (shouldSkipRepetitiveWidget(el)) return false;
+    if (!ctx.canTranslateElement(el)) return false;
+    tracker.add(el);
+    return true;
+  };
+
+  for (let i = 0; i < orderedEntries.length; i++) {
+    const entry = orderedEntries[i];
+    if (entry.kind === "el") {
+      results.push(entry.el);
+    } else {
+      const created = createdBySlot.get(i);
+      if (!created) continue;
+      for (const node of created) {
+        if (validateAndAccept(node)) results.push(node);
+      }
+    }
+  }
+  return results;
+}
+
 export function collectTranslatableElements(
   root = document.body,
   siteRule = null,
@@ -1297,25 +1437,25 @@ export function collectTranslatableElements(
   const { onShadowRoot = null } = opts;
   const ctx = createRuleWalkerContext(siteRule, targetLanguage, opts);
 
-  const results = [];
-  const seen = new Set();
+  const tracker = createSeenTracker();
+  const orderedEntries = [];
 
   const tryAdd = (el) => {
-    if (!el || seen.has(el)) return;
-    if (hasTranslationBoundaryAncestor(el, seen) || hasTranslationBoundaryDescendant(el, seen)) return;
+    if (!el || tracker.has(el)) return;
+    if (hasTranslationBoundaryAncestor(el, tracker.seen) || tracker.hasDescendant(el)) return;
     const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
     if (ctx.isExcluded(el, isPreLike)) return;
     if (!isElementVisible(el, { checkAncestors: true })) return;
     if (shouldSkipRepetitiveWidget(el)) return;
     if (!ctx.canTranslateElement(el)) return;
 
-    seen.add(el);
-    results.push(el);
+    tracker.add(el);
+    orderedEntries.push({ kind: "el", el });
   };
 
   function walk(el) {
     if (!el || el.nodeType !== 1) return;
-    if (hasTranslationBoundaryAncestor(el, seen)) return;
+    if (hasTranslationBoundaryAncestor(el, tracker.seen)) return;
     const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
     if (ctx.isExcluded(el, isPreLike)) return;
     if (!isElementVisible(el, { checkZeroRect: false, checkAncestors: ctx.useRuleSelectors || el === root })) return;
@@ -1332,7 +1472,7 @@ export function collectTranslatableElements(
     if (el.shadowRoot && el.id !== "bilingual-flow-shadow-host") {
       onShadowRoot?.(el.shadowRoot);
       if (hasDirectNonEmptyText(el)) {
-        splitMixedBlockInlineRuns(el, ctx.mixedOpts);
+        orderedEntries.push({ kind: "mixed", el });
       }
       for (const sChild of Array.from(el.shadowRoot.children || [])) walk(sChild);
       for (const lChild of Array.from(el.children || [])) walk(lChild);
@@ -1341,16 +1481,16 @@ export function collectTranslatableElements(
 
     const text = (el.textContent || "").trim();
     if (shouldDescendIntoChildren(el, ctx.atomicBlockSelectors, ctx)) {
-      if (text) splitMixedBlockInlineRuns(el, ctx.mixedOpts);
+      if (text && hasDirectNonEmptyText(el)) {
+        orderedEntries.push({ kind: "mixed", el });
+      }
       for (const child of Array.from(el.children)) walk(child);
       return;
     }
     if (!text) return;
 
-    if (ctx.brLimit > 0 && expandBrSegmentsIfNeeded(el, ctx.brLimit)) {
-      for (const seg of el.querySelectorAll(":scope > .bf-br-segment")) {
-        tryAdd(seg);
-      }
+    if (ctx.brLimit > 0 && el.querySelectorAll?.("br")?.length > 0 && planBrSegments(el, ctx.brLimit)) {
+      orderedEntries.push({ kind: "br", el });
       return;
     }
 
@@ -1360,15 +1500,17 @@ export function collectTranslatableElements(
   if (ctx.useRuleSelectors) {
     const targets = collectUniqueSelectorTargets(root, siteRule.selectors, onShadowRoot);
     for (const el of targets) walk(el);
-    if (results.length > 0 || opts.strictSelectors) return results;
+    const finalized = finalizeDeferredWalkEntries(orderedEntries, ctx, tracker);
+    if (finalized.length > 0 || opts.strictSelectors) return finalized;
   }
 
   if (!hasTranslationBoundaryAncestor(root)) walk(root);
-  return results;
+  return finalizeDeferredWalkEntries(orderedEntries, ctx, tracker);
 }
 
 /**
- * Time-sliced non-blocking DOM walker (yields every ~16ms so 10k-node pages never freeze UI).
+ * Time-sliced non-blocking DOM walker (yields every ~14ms so 10k-node pages never freeze UI).
+ * Uses a 3-phase read -> write -> validate pipeline so DOM mutations never thrash CSS style recalc.
  */
 export async function collectTranslatableElementsAsync(
   root = document.body,
@@ -1384,8 +1526,8 @@ export async function collectTranslatableElementsAsync(
   } = opts;
   const ctx = createRuleWalkerContext(siteRule, targetLanguage, opts);
 
-  const results = [];
-  const seen = new Set();
+  const tracker = createSeenTracker();
+  const orderedEntries = [];
   const stack = [];
 
   if (ctx.useRuleSelectors) {
@@ -1394,7 +1536,7 @@ export async function collectTranslatableElementsAsync(
       stack.push(...targets);
       stack.reverse();
     } else if (opts.strictSelectors) {
-      return results;
+      return [];
     } else if (!hasTranslationBoundaryAncestor(root)) {
       stack.push(root);
     }
@@ -1403,22 +1545,22 @@ export async function collectTranslatableElementsAsync(
   }
 
   const tryAdd = (el) => {
-    if (!el || seen.has(el)) return;
-    if (hasTranslationBoundaryAncestor(el, seen) || hasTranslationBoundaryDescendant(el, seen)) return;
+    if (!el || tracker.has(el)) return;
+    if (hasTranslationBoundaryAncestor(el, tracker.seen) || tracker.hasDescendant(el)) return;
     const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
     if (ctx.isExcluded(el, isPreLike)) return;
     if (!isElementVisible(el, { checkAncestors: true })) return;
     if (shouldSkipRepetitiveWidget(el)) return;
     if (!ctx.canTranslateElement(el)) return;
 
-    seen.add(el);
-    results.push(el);
+    tracker.add(el);
+    orderedEntries.push({ kind: "el", el });
   };
 
   let sliceStart = typeof performance !== "undefined" ? performance.now() : Date.now();
   while (stack.length > 0) {
     const el = stack.pop();
-    if (!el || el.nodeType !== 1 || hasTranslationBoundaryAncestor(el, seen)) continue;
+    if (!el || el.nodeType !== 1 || hasTranslationBoundaryAncestor(el, tracker.seen)) continue;
     const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
     if (ctx.isExcluded(el, isPreLike)) continue;
     if (!isElementVisible(el, { checkZeroRect: false, checkAncestors: ctx.useRuleSelectors || el === root })) continue;
@@ -1430,7 +1572,7 @@ export async function collectTranslatableElementsAsync(
     } else if (el.shadowRoot && el.id !== "bilingual-flow-shadow-host") {
       onShadowRoot?.(el.shadowRoot);
       if (hasDirectNonEmptyText(el)) {
-        splitMixedBlockInlineRuns(el, ctx.mixedOpts);
+        orderedEntries.push({ kind: "mixed", el });
       }
       const kids = [
         ...Array.from(el.shadowRoot.children || []),
@@ -1440,11 +1582,13 @@ export async function collectTranslatableElementsAsync(
     } else if ((el.textContent || "").trim() || el.children?.length > 0) {
       const hasText = Boolean((el.textContent || "").trim());
       if (shouldDescendIntoChildren(el, ctx.atomicBlockSelectors, ctx)) {
-        if (hasText) splitMixedBlockInlineRuns(el, ctx.mixedOpts);
+        if (hasText && hasDirectNonEmptyText(el)) {
+          orderedEntries.push({ kind: "mixed", el });
+        }
         const kids = Array.from(el.children || []);
         for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
-      } else if (hasText && ctx.brLimit > 0 && expandBrSegmentsIfNeeded(el, ctx.brLimit)) {
-        for (const seg of el.querySelectorAll(":scope > .bf-br-segment")) tryAdd(seg);
+      } else if (hasText && ctx.brLimit > 0 && el.querySelectorAll?.("br")?.length > 0 && planBrSegments(el, ctx.brLimit)) {
+        orderedEntries.push({ kind: "br", el });
       } else if (hasText) {
         tryAdd(el);
       }
@@ -1457,7 +1601,7 @@ export async function collectTranslatableElementsAsync(
     }
   }
 
-  return results;
+  return finalizeDeferredWalkEntries(orderedEntries, ctx, tracker);
 }
 
 export function collectElementTextNodes(

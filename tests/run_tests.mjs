@@ -2681,4 +2681,127 @@ console.log("26. Testing <font> inline runs, relaxed structural pairing, fallbac
   console.log("   OK");
 }
 
+// 27. Flex-blockified inline phrasing children & 3-phase deferred inline-run walk
+console.log("27. Testing flex-blockified inline phrasing protection & deferred 3-phase DOM walk...");
+{
+  const { collectTranslatableElements, shouldDescendIntoChildren } = await import("../content/dom-walker.js");
+  const prevCS27 = globalThis.getComputedStyle;
+  try {
+    const styleMap = new WeakMap();
+    const mkEl27 = (tag, cs = { display: "block", visibility: "visible", opacity: "1" }) => {
+      const el = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        id: "",
+        className: "",
+        childNodes: [],
+        children: [],
+        parentElement: null,
+        parentNode: null,
+        isConnected: true,
+        style: {},
+        attrs: {},
+        classList: { contains: (c) => el.className.split(/\s+/).includes(c) },
+        getAttribute(k) { return this.attrs[k] ?? null; },
+        hasAttribute(k) { return k in this.attrs; },
+        setAttribute(k, v) { this.attrs[k] = String(v); },
+        removeAttribute(k) { delete this.attrs[k]; },
+        matches() { return false; },
+        closest() { return null; },
+        querySelector() { return null; },
+        querySelectorAll() { return []; },
+        contains(n) {
+          let cur = n;
+          while (cur) { if (cur === this) return true; cur = cur.parentElement || cur.parentNode; }
+          return false;
+        },
+        getBoundingClientRect() { return { width: 120, height: 24, top: 0, bottom: 24 }; },
+        get textContent() { return this.childNodes.map((n) => n.nodeType === 3 ? n.nodeValue : n.textContent).join(""); },
+        appendChild(n) {
+          if (n.parentNode) {
+            n.parentNode.childNodes = n.parentNode.childNodes.filter((c) => c !== n);
+            n.parentNode.children = n.parentNode.children.filter((c) => c !== n);
+          }
+          n.parentNode = this;
+          n.parentElement = this;
+          this.childNodes.push(n);
+          if (n.nodeType === 1) this.children.push(n);
+          return n;
+        },
+        insertBefore(n, ref) {
+          const idx = this.childNodes.indexOf(ref);
+          if (idx < 0) return this.appendChild(n);
+          n.parentNode = this;
+          n.parentElement = this;
+          this.childNodes.splice(idx, 0, n);
+          if (n.nodeType === 1) {
+            const refElIdx = this.children.indexOf(ref);
+            if (refElIdx >= 0) this.children.splice(refElIdx, 0, n);
+            else this.children.push(n);
+          }
+          return n;
+        },
+      };
+      el.ownerDocument = {
+        createElement(t) { return mkEl27(t, { display: "inline", visibility: "visible", opacity: "1" }); },
+      };
+      styleMap.set(el, cs);
+      return el;
+    };
+    const mkTxt27 = (val) => ({ nodeType: 3, nodeValue: val, parentNode: null, parentElement: null });
+    globalThis.getComputedStyle = (el) => styleMap.get(el) || { display: "block", visibility: "visible", opacity: "1" };
+
+    // Nested inline-flex <time> blockified to display:flex; row with blockified <span> | </span>
+    const timeEl = mkEl27("time", { display: "flex", flexDirection: "row", visibility: "visible", opacity: "1" });
+    timeEl.appendChild(mkTxt27("Dec 17"));
+    const sepSpan = mkEl27("span", { display: "block", visibility: "visible", opacity: "1" });
+    sepSpan.appendChild(mkTxt27(" | "));
+    timeEl.appendChild(sepSpan);
+    timeEl.appendChild(mkTxt27("20:58:02 PST"));
+    assert.equal(shouldDescendIntoChildren(timeEl), false, "Horizontal flex <time> with direct text + inline <span> must stay atomic");
+
+    // flex-direction: column MUST still descend into stacked <span> children
+    const colBox = mkEl27("div", { display: "flex", flexDirection: "column", visibility: "visible", opacity: "1" });
+    colBox.appendChild(mkTxt27("Header"));
+    const stackedSpan = mkEl27("span", { display: "block", visibility: "visible", opacity: "1" });
+    stackedSpan.appendChild(mkTxt27("Subline"));
+    colBox.appendChild(stackedSpan);
+    assert.equal(shouldDescendIntoChildren(colBox), true, "Vertical flex-col must still split stacked children");
+
+    // Deferred 3-phase walk: read-only phase completes before any insertBefore runs, preserving DOM order
+    const root27 = mkEl27("main", { display: "block", visibility: "visible", opacity: "1" });
+    const mixed = mkEl27("div", { display: "block", visibility: "visible", opacity: "1" });
+    mixed.appendChild(mkTxt27("Lead inline prose "));
+    const nestedP = mkEl27("p", { display: "block", visibility: "visible", opacity: "1" });
+    nestedP.appendChild(mkTxt27("Nested paragraph inside mixed block."));
+    mixed.appendChild(nestedP);
+    mixed.appendChild(mkTxt27(" Trailing inline prose."));
+    const tailP = mkEl27("p", { display: "block", visibility: "visible", opacity: "1" });
+    tailP.appendChild(mkTxt27("Final sibling paragraph."));
+    root27.appendChild(mixed);
+    root27.appendChild(tailP);
+
+    const events = [];
+    const origInsert = mixed.insertBefore.bind(mixed);
+    mixed.insertBefore = (n, ref) => { events.push("write"); return origInsert(n, ref); };
+    const origRect = tailP.getBoundingClientRect.bind(tailP);
+    tailP.getBoundingClientRect = () => { events.push("read-tail"); return origRect(); };
+
+    const collected = collectTranslatableElements(root27, null, "zh-CN", { translationArea: "main" });
+    const firstWrite = events.indexOf("write");
+    const lastTailRead = events.indexOf("read-tail");
+    assert.ok(firstWrite > lastTailRead && lastTailRead >= 0, "Mixed inline-run DOM writes must happen after read-only walk completes");
+    assert.equal(collected.length, 4, "Should collect lead run, nested <p>, trailing run, and tail <p>");
+    const texts = collected.map((el) => el.textContent.trim());
+    assert.ok(texts.includes("Lead inline prose"));
+    assert.ok(texts.includes("Nested paragraph inside mixed block."));
+    assert.ok(texts.includes("Trailing inline prose."));
+    assert.ok(texts.includes("Final sibling paragraph."));
+    assert.equal(texts[3], "Final sibling paragraph.");
+  } finally {
+    globalThis.getComputedStyle = prevCS27;
+  }
+  console.log("   OK");
+}
+
 console.log("\nALL TESTS PASSED!");

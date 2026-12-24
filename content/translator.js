@@ -198,6 +198,7 @@ export class PageTranslator {
     this.activePorts = new Set();
     this.trackedElements = new Set();
     this.records = new Set();
+    this.recordByEl = new Map();
     this.shadowRoots = new Set();
     this.elementCache = new WeakMap();
     this.pluginMutatedNodes = new WeakMap();
@@ -668,13 +669,14 @@ export class PageTranslator {
 
   enqueueImmediateElements(elements) {
     this.immediateMode = true;
+    const eligible = [];
     for (const el of elements) {
       if (!el?.isConnected || this._hasActiveRelation(el)) continue;
       el.removeAttribute(QUEUED_ATTR);
       this.io?.unobserve(el);
-      this._enqueueElement(el, false);
+      eligible.push(el);
     }
-    this._flushQueue();
+    this._enqueueElementsBatch(eligible, { immediate: true });
   }
 
   async translateToPageEndNow(config) {
@@ -745,6 +747,7 @@ export class PageTranslator {
       } catch {}
     }
     this.records.clear();
+    this.recordByEl.clear();
 
     const cleanRoot = (r) => {
       if (!r?.querySelectorAll) return;
@@ -837,12 +840,12 @@ export class PageTranslator {
     this.ensureStyles();
     document.documentElement.setAttribute("data-bf-theme", this._effectiveTheme(config, this.siteRule));
 
-    for (const rec of this.records) {
-      if (rec.el === el) {
-        this._revertRecord(rec);
-        this.records.delete(rec);
-        return;
-      }
+    const existing = this.recordByEl.get(el);
+    if (existing) {
+      this._revertRecord(existing);
+      this.records.delete(existing);
+      this.recordByEl.delete(el);
+      return;
     }
     this._enqueueElement(el, true, "dual", scene);
   }
@@ -1060,6 +1063,7 @@ export class PageTranslator {
     }
     this.records.delete(rec);
     if (rec.el) {
+      if (this.recordByEl.get(rec.el) === rec) this.recordByEl.delete(rec.el);
       this.trackedElements.delete(rec.el);
       this.elementCache.delete(rec.el);
     }
@@ -1344,11 +1348,13 @@ export class PageTranslator {
         const visible = entries
           .filter((e) => e.isIntersecting)
           .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+        const batchEls = [];
         for (const entry of visible) {
           const el = entry.target;
           this.io?.unobserve(el);
-          this._enqueueElement(el, false);
+          batchEls.push(el);
         }
+        if (batchEls.length) this._enqueueElementsBatch(batchEls, { immediate: false });
       },
       { rootMargin: "320px 0px 320px 0px", threshold: 0.01 },
     );
@@ -1402,13 +1408,7 @@ export class PageTranslator {
         ) {
           continue;
         }
-        let rec = null;
-        for (const r of this.records) {
-          if (r.el === dirtyEl) {
-            rec = r;
-            break;
-          }
-        }
+        const rec = this.recordByEl.get(dirtyEl);
         if (!rec || !rec.translated) continue;
         const liveNorm = normalizeCompare(this._readLiveElementText(dirtyEl));
         const expectedTrans = normalizeCompare(rec.translated);
@@ -1775,22 +1775,19 @@ export class PageTranslator {
     return `${providerId}|${this.config?.targetLanguage || ""}|${this.config?.activeExpertId || ""}|${serializedText}`;
   }
 
-  _enqueueElement(el, immediate = false, forcedMode = null, scene = "webpage") {
-    if (!el || !el.isConnected) return;
-    el.removeAttribute(QUEUED_ATTR);
-    if (hasTranslationBoundaryAncestor(el) || hasTranslationBoundaryDescendant(el)) return;
-    for (const existing of this.records) {
-      if (existing.el?.isConnected && (existing.el === el || existing.el.contains(el) || el.contains(existing.el))) {
-        return;
-      }
+  _prepareRecord(el, forcedMode = null, scene = "webpage", seenInBatch = null) {
+    if (!el || !el.isConnected) return null;
+    if (this.recordByEl.has(el)) return null;
+    if (hasTranslationBoundaryAncestor(el) || hasTranslationBoundaryDescendant(el)) return null;
+    if (seenInBatch) {
+      if (seenInBatch.has(el)) return null;
+      seenInBatch.add(el);
     }
-    el.setAttribute(WALKED_ATTR, "1");
-    const sourceTypography = this._measureSourceLeafTypography(el);
 
+    const sourceTypography = this._measureSourceLeafTypography(el);
     const preserveNewlines =
       this.config?.enablePreLineTranslation !== false &&
       shouldPreserveElementNewlines(el, this.siteRule);
-
     const preLineActive =
       this.config?.enablePreLineTranslation !== false &&
       (this.siteRule?.isTransformPreTagNewLine === true || this.siteRule?.advanceTransformPreTagNewLine === true) &&
@@ -1803,10 +1800,7 @@ export class PageTranslator {
       const rawText = el.textContent || "";
       preLines = splitPreLikeText(rawText);
       const nonEmpty = preLines.map((l) => l.text).filter(Boolean);
-      if (!nonEmpty.length) {
-        el.removeAttribute(WALKED_ATTR);
-        return;
-      }
+      if (!nonEmpty.length) return null;
       serializedText = nonEmpty.join("\n");
     } else {
       const useRich = this.config?.enableRichInlineTags !== false && this.siteRule?.enableRichTranslate !== false;
@@ -1831,8 +1825,7 @@ export class PageTranslator {
       (minWordCount > 1 && countEffectiveWords(plainSource) < minWordCount) ||
       isAlreadyTargetLanguage(plainSource, targetLang, this.config?.translationLanguagePairs || [])
     ) {
-      el.removeAttribute(WALKED_ATTR);
-      return;
+      return null;
     }
 
     let effectiveForcedMode = forcedMode;
@@ -1854,64 +1847,101 @@ export class PageTranslator {
 
     const mode = effectiveForcedMode || this._effectiveMode(this.config, this.siteRule);
     const cacheKey = this._cacheKeyFor(serializedText);
-    const rec = {
-      el,
-      text: serializedText,
-      preLines,
-      preserveNewlines,
-      tagMap,
-      sourceTypography,
-      targetLang,
-      isBlock: this._isBlockForDual(el, serializedText),
-      forcedMode: effectiveForcedMode,
-      scene,
-      cacheKey,
-      gen: this.generation,
-      translated: null,
-      hasError: false,
-      wrapper: null,
-      inPlaceBackup: null,
+    return {
+      mode,
+      rec: {
+        el,
+        text: serializedText,
+        preLines,
+        preserveNewlines,
+        tagMap,
+        sourceTypography,
+        targetLang,
+        isBlock: this._isBlockForDual(el, serializedText),
+        forcedMode: effectiveForcedMode,
+        scene,
+        cacheKey,
+        gen: this.generation,
+        translated: null,
+        hasError: false,
+        wrapper: null,
+        inPlaceBackup: null,
+      },
     };
-    this.records.add(rec);
+  }
 
-    // Check inline edit override first, then element memory WeakMap cache
-    const editedOverride = loadEditOverride(serializedText, targetLang);
-    if (editedOverride) {
-      rec.translated = editedOverride;
-      this.elementCache.set(el, { key: cacheKey, translated: editedOverride });
-      this._applyRecordMode(rec, mode);
-      this._notifyStats();
-      return;
+  _enqueueElementsBatch(elements, { immediate = false, forcedMode = null, scene = "webpage" } = {}) {
+    if (!elements?.length) return;
+    // Phase 1: pure read-only preparation (avoids interleaved DOM spinner write -> getComputedStyle thrash)
+    const prepared = [];
+    const seenInBatch = new Set();
+    for (const el of elements) {
+      if (!el?.isConnected) continue;
+      el.removeAttribute(QUEUED_ATTR);
+      const item = this._prepareRecord(el, forcedMode, scene, seenInBatch);
+      if (item) prepared.push(item);
     }
+    if (!prepared.length) return;
 
-    const memHit = this.elementCache.get(el);
-    if (memHit && memHit.key === cacheKey) {
-      rec.translated = memHit.translated;
-      if (normalizeCompare(rec.translated) !== normalizeCompare(serializedText)) {
-        this._applyRecordMode(rec, mode);
-        this._notifyStats();
+    // Phase 2: write-only registration & spinner injection
+    let queuedAny = false;
+    let appliedCached = false;
+    const cacheHitsToApply = [];
+    for (const { rec, mode } of prepared) {
+      if (!rec.el.isConnected || this.recordByEl.has(rec.el)) continue;
+      rec.el.setAttribute(WALKED_ATTR, "1");
+      this.records.add(rec);
+      this.recordByEl.set(rec.el, rec);
+
+      const editedOverride = loadEditOverride(rec.text, rec.targetLang);
+      if (editedOverride) {
+        rec.translated = editedOverride;
+        this.elementCache.set(rec.el, { key: rec.cacheKey, translated: editedOverride });
+        cacheHitsToApply.push({ rec, mode });
+        continue;
       }
-      return;
+
+      const memHit = this.elementCache.get(rec.el);
+      if (memHit && memHit.key === rec.cacheKey) {
+        rec.translated = memHit.translated;
+        if (normalizeCompare(rec.translated) !== normalizeCompare(rec.text)) {
+          cacheHitsToApply.push({ rec, mode });
+        }
+        continue;
+      }
+
+      this._markPluginMutation(rec.el);
+      const spinnerWrap = this._createWrapper(rec.targetLang);
+      const spinner = document.createElement("span");
+      spinner.className = "bf-translate-loading-spinner";
+      spinnerWrap.appendChild(spinner);
+      rec.el.appendChild(spinnerWrap);
+      rec.wrapper = spinnerWrap;
+
+      this.pendingQueue.push(rec);
+      queuedAny = true;
     }
 
-    this._markPluginMutation(el);
-    const spinnerWrap = this._createWrapper(targetLang);
-    const spinner = document.createElement("span");
-    spinner.className = "bf-translate-loading-spinner";
-    spinnerWrap.appendChild(spinner);
-    el.appendChild(spinnerWrap);
-    rec.wrapper = spinnerWrap;
+    for (const { rec, mode } of cacheHitsToApply) {
+      this._applyRecordMode(rec, mode);
+      appliedCached = true;
+    }
+    if (appliedCached) this._notifyStats();
 
-    this.pendingQueue.push(rec);
-
-    if (immediate) {
-      this._flushQueue();
-    } else if (!this.flushTimer) {
-      this.flushTimer = setTimeout(() => {
-        this.flushTimer = null;
+    if (queuedAny) {
+      if (immediate) {
         this._flushQueue();
-      }, 25);
+      } else if (!this.flushTimer) {
+        this.flushTimer = setTimeout(() => {
+          this.flushTimer = null;
+          this._flushQueue();
+        }, 25);
+      }
     }
+  }
+
+  _enqueueElement(el, immediate = false, forcedMode = null, scene = "webpage") {
+    this._enqueueElementsBatch([el], { immediate, forcedMode, scene });
   }
 
   async _flushQueue() {
@@ -2045,12 +2075,14 @@ export class PageTranslator {
       };
       this.records.delete(rec);
       this.records.add(plainRec);
+      this.recordByEl.set(rec.el, plainRec);
       plainRetries.push(plainRec);
       return;
     }
 
     if (!transPlain || normalizeCompare(translated) === normalizeCompare(rec.text)) {
       this.records.delete(rec);
+      if (this.recordByEl.get(rec.el) === rec) this.recordByEl.delete(rec.el);
       return;
     }
 
