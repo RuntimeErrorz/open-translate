@@ -2804,4 +2804,202 @@ console.log("27. Testing flex-blockified inline phrasing protection & deferred 3
   console.log("   OK");
 }
 
+// 28. Per-walk WeakMap style cache, unclipped layout-read guard, & batched _applyRecordsBatch
+console.log("28. Testing per-walk style cache, unclipped layout-read guard, & batched _applyRecordsBatch...");
+{
+  const { withStyleCache, isElementVisible } = await import("../content/dom-walker.js");
+  const { PageTranslator } = await import("../content/translator.js");
+  const prevCS28 = globalThis.getComputedStyle;
+  try {
+    let csCalls = 0;
+    const node = {
+      nodeType: 1,
+      tagName: "P",
+      id: "",
+      className: "",
+      hidden: false,
+      isConnected: true,
+      parentElement: null,
+      children: [],
+      childNodes: [],
+      attrs: {},
+      classList: { contains: () => false },
+      hasAttribute: () => false,
+      getAttribute: (k) => node.attrs[k] ?? null,
+      setAttribute: (k, v) => { node.attrs[k] = String(v); },
+      removeAttribute: (k) => { delete node.attrs[k]; },
+      getBoundingClientRect: () => ({ width: 200, height: 24 }),
+    };
+    globalThis.getComputedStyle = () => {
+      csCalls += 1;
+      return { display: "block", visibility: "visible", opacity: "1", overflow: "visible", overflowY: "visible", whiteSpace: "normal", webkitLineClamp: "none" };
+    };
+
+    // Inside withStyleCache, repeated checks hit WeakMap cache with zero host expando properties
+    withStyleCache(() => {
+      isElementVisible(node);
+      isElementVisible(node);
+      isElementVisible(node);
+    });
+    assert.equal(csCalls, 1, "withStyleCache should invoke getComputedStyle only once per element");
+    assert.equal("immersiveTranslateComputedStyle" in node, false, "Must not pollute host DOM nodes with expando properties");
+
+    // Outside withStyleCache, cache is cleared and fresh style is queried
+    isElementVisible(node);
+    assert.equal(csCalls, 2, "Style cache must be released after withStyleCache exits");
+
+    // _measureAncestorsBefore skips scrollHeight/clientHeight layout reads on unclipped ancestors
+    let layoutReads = 0;
+    const unclipped = {
+      ...node,
+      get clientHeight() { layoutReads += 1; return 24; },
+      get scrollHeight() { layoutReads += 1; return 24; },
+      get clientWidth() { layoutReads += 1; return 200; },
+      get scrollWidth() { layoutReads += 1; return 200; },
+    };
+    const pt28 = new PageTranslator(async () => ({}));
+    const mUnclipped = pt28._measureAncestorsBefore(unclipped, new WeakMap());
+    assert.equal(mUnclipped.size, 0, "Unclipped ancestor should not allocate metrics entry");
+    assert.equal(layoutReads, 0, "Unclipped ancestor must trigger 0 layout reads");
+
+    // _applyRecordsBatch separates Phase B reads from Phase C writes across all records
+    const order = [];
+    const origMeasure = pt28._measureAncestorsBefore.bind(pt28);
+    pt28._measureAncestorsBefore = (el, sc) => {
+      order.push(`read:${el.id}`);
+      return origMeasure(el, sc);
+    };
+    const prevDoc28 = globalThis.document;
+    try {
+      const mkDomNode = (id) => {
+        const el = {
+          nodeType: 1,
+          tagName: "P",
+          id,
+          className: "",
+          isConnected: true,
+          hidden: false,
+          parentElement: null,
+          childNodes: [],
+          children: [],
+          style: {},
+          attrs: {},
+          classList: { contains: () => false, add: () => {}, remove: () => {} },
+          hasAttribute: (k) => k in el.attrs,
+          getAttribute: (k) => el.attrs[k] ?? null,
+          setAttribute: (k, v) => { el.attrs[k] = String(v); },
+          removeAttribute: (k) => { delete el.attrs[k]; },
+          appendChild: (c) => { order.push(`write:${id}`); el.childNodes.push(c); return c; },
+          insertBefore: (c) => { order.push(`write:${id}`); el.childNodes.unshift(c); return c; },
+          addEventListener: () => {},
+        };
+        return el;
+      };
+      globalThis.document = {
+        createElement: (t) => ({
+          tagName: t.toUpperCase(),
+          className: "",
+          style: {},
+          attrs: {},
+          childNodes: [],
+          setAttribute(k, v) { this.attrs[k] = String(v); },
+          appendChild(c) { this.childNodes.push(c); return c; },
+          addEventListener() {},
+        }),
+        createTextNode: (v) => ({ nodeType: 3, nodeValue: v }),
+      };
+      pt28.config = { translationPosition: "after", enableEditTranslation: false };
+      const r1 = { el: mkDomNode("r1"), text: "One", translated: "一", tagMap: [], targetLang: "zh-CN", isBlock: true, wrapper: null };
+      const r2 = { el: mkDomNode("r2"), text: "Two", translated: "二", tagMap: [], targetLang: "zh-CN", isBlock: true, wrapper: null };
+      pt28._applyRecordsBatch([{ rec: r1, mode: "dual" }, { rec: r2, mode: "dual" }]);
+      assert.deepEqual(order, ["read:r1", "read:r2", "write:r1", "write:r2"], "All reads must finish before any write in _applyRecordsBatch");
+    } finally {
+      globalThis.document = prevDoc28;
+    }
+  } finally {
+    globalThis.getComputedStyle = prevCS28;
+  }
+  console.log("   OK");
+}
+
+// 29. Structural batchPattern, skipIgnoreSelectors, contentVisibilityAuto, & 1.36.5_0 web rules
+console.log("29. Testing batchPattern, skipIgnoreSelectors, contentVisibilityAuto, & synced 1.36.5_0 web rules...");
+{
+  const { detectBatchPatternIndices, isExcludedElement, isElementVisible } = await import("../content/dom-walker.js");
+  const { findSiteRule, validateSiteRules } = await import("../shared/site-rules.js");
+
+  // 1. batchPattern skips repetitive metric/price/code slots while protecting <p> prose & role="log"
+  const mkNode = (tag, text, parent = null, role = null) => ({
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    parentElement: parent,
+    getAttribute: (k) => (k === "role" ? role : null),
+    closest: (sel) => {
+      if (role && sel.includes(role)) return true;
+      return parent?.closest?.(sel) || null;
+    },
+    textContent: text,
+  });
+  const grid = mkNode("div", "");
+  const cardItems = ["$12.00", "$24.50", "$99.00", "$149.00", "42%", "200ms"].map((t) => mkNode("span", t, grid));
+  const articleEl = mkNode("article", "");
+  const proseItems = [
+    mkNode("p", "This is a full English sentence that must never be skipped.", articleEl),
+    mkNode("p", "Another complete paragraph with clear punctuation and context.", articleEl),
+    mkNode("p", "Third paragraph confirming prose protection across articles.", articleEl),
+    mkNode("p", "Fourth paragraph ensuring batchPattern never filters body copy.", articleEl),
+  ];
+  const logParent = mkNode("div", "", null, "log");
+  const logItems = ["OK", "v1.0", "123ms", "DONE", "200", "ACK"].map((t) => mkNode("div", t, logParent));
+  const all = [...cardItems, ...proseItems, ...logItems];
+  const skipped = detectBatchPatternIndices(all);
+  assert.equal(skipped.size, 6, `Expected 6 repetitive metric slots skipped, got ${skipped.size}`);
+  for (let i = 0; i < 6; i++) assert.equal(skipped.has(i), true, `Metric index ${i} should be skipped`);
+  for (let i = 6; i < all.length; i++) assert.equal(skipped.has(i), false, `Protected index ${i} must not be skipped`);
+
+  // 2. skipIgnoreSelectors rescues element from notranslate / excludeSelectors
+  const rescuedEl = {
+    nodeType: 1,
+    tagName: "DIV",
+    isContentEditable: false,
+    classList: { contains: (c) => c === "notranslate" },
+    getAttribute: (k) => (k === "translate" ? "no" : null),
+    closest: () => null,
+    matches: (sel) => sel === ".keep-translating" || sel === ".notranslate",
+  };
+  assert.equal(isExcludedElement(rescuedEl, [".notranslate"], []), true);
+  assert.equal(
+    isExcludedElement(rescuedEl, [".notranslate"], [], { skipIgnoreSelectors: [".keep-translating"] }),
+    false,
+    "skipIgnoreSelectors must rescue explicitly matched element",
+  );
+
+  // 3. contentVisibilityAuto forwarded to native checkVisibility
+  let capturedCvOpts = null;
+  const cvEl = {
+    nodeType: 1,
+    tagName: "SECTION",
+    hidden: false,
+    hasAttribute: () => false,
+    checkVisibility: (opts) => {
+      capturedCvOpts = opts;
+      return true;
+    },
+    getBoundingClientRect: () => ({ width: 300, height: 100 }),
+  };
+  assert.equal(isElementVisible(cvEl, { contentVisibilityAuto: true }), true);
+  assert.equal(capturedCvOpts?.contentVisibilityAuto, true);
+
+  // 4. Synced 1.36.5_0 pure-web rules resolve & validate cleanly
+  assert.equal(findSiteRule("https://englio.ai/article/demo")?.id, "englio");
+  assert.equal(findSiteRule("https://sive.rs/book")?.enableDeferredRender, true);
+  assert.equal(findSiteRule("https://supreme.justia.com/cases/")?.enableDeferredRender, true);
+  assert.equal(findSiteRule("https://api.rubyonrails.org/classes/String.html")?.id, "rubyonrails");
+  assert.equal(
+    validateSiteRules({ matches: ["example.com"], skipIgnoreSelectors: [".ok"], mutationExcludeContainsSelectors: [".spinner"] }).ok,
+    true,
+  );
+  console.log("   OK");
+}
+
 console.log("\nALL TESTS PASSED!");

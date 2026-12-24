@@ -42,7 +42,7 @@ function preserveEdgeAndNewlines(original, replacement) {
     .join("");
 }
 
-function collectCleanTextNodes(root, opts = {}) {
+export function collectCleanTextNodes(root, opts = {}) {
   const nodes = collectElementTextNodes(root, opts);
   while (nodes.length && isEllipsisOrNbsp(nodes[nodes.length - 1])) {
     nodes.pop();
@@ -240,11 +240,13 @@ export function applyInPlaceTextReplacement(
   doc = globalThis.document,
   filterOpts = {}
 ) {
-  const sourceNodes = collectCleanTextNodes(el, {
-    checkVisibility: el?.isConnected !== false,
-    excludeSelectors: filterOpts.excludeSelectors || [],
-    stayOriginalSelectors: filterOpts.stayOriginalSelectors || [],
-  });
+  const sourceNodes = Array.isArray(filterOpts.precollectedSourceNodes)
+    ? filterOpts.precollectedSourceNodes
+    : collectCleanTextNodes(el, {
+        checkVisibility: el?.isConnected !== false,
+        excludeSelectors: filterOpts.excludeSelectors || [],
+        stayOriginalSelectors: filterOpts.stayOriginalSelectors || [],
+      });
   const plainTranslated = stripTags(translatedText).trim();
   const prevLang = el.hasAttribute("lang") ? el.getAttribute("lang") : null;
   const backup = {

@@ -829,7 +829,7 @@ const KNOWN_VALID_RULE_ARRAY_FIELDS = [
   "injectedCss", "additionalInjectedCss", "removeInjectedCss", "immediatelyInjectedCss",
   "excludeTags", "removeExcludeTags", "stayOriginalTags", "removeStayOriginalTags",
   "inlineTags", "allBlockTags", "excludeRegexps", "noTranslateRegexp",
-  "waitForSelectors",
+  "waitForSelectors", "skipIgnoreSelectors", "mutationExcludeContainsSelectors",
 ];
 
 /**

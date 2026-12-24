@@ -107,14 +107,22 @@ async function init() {
       toggleBtnKbd.hidden = !effectiveToggleKey;
     }
     if (active) {
-      statsText.textContent = t("popup.stats", {
+      const baseStats = t("popup.stats", {
         count: status.translatedCount || 0,
         errors: status.errorCount || 0,
         provider: status.providerId || config.activeProvider,
       });
+      const diagParts = [];
+      if (status.siteRuleId) diagParts.push(status.siteRuleId);
+      if (Number.isFinite(status.lastWalkMs) && status.lastWalkMs >= 0) diagParts.push(`${status.lastWalkMs}ms`);
+      if (status.skippedByPattern > 0) diagParts.push(`-${status.skippedByPattern}`);
+      if (status.deferredPending > 0) diagParts.push(`+${status.deferredPending}待挂`);
+      statsText.textContent = diagParts.length ? `${baseStats} · ${diagParts.join(" · ")}` : baseStats;
+      statsText.title = `规则: ${status.siteRuleId || "general"} | 样式: ${status.styleInjectionMode || "link"} | 扫描: ${status.lastWalkMs ?? 0}ms (${status.lastWalkCount ?? 0} 项) | 重复过滤: ${status.skippedByPattern ?? 0} | 待挂载: ${status.deferredPending ?? 0}`;
       statsText.hidden = false;
     } else {
       statsText.textContent = "";
+      statsText.title = "";
       statsText.hidden = true;
     }
   };

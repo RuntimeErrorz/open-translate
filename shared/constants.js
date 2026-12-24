@@ -200,6 +200,7 @@ export const DEFAULT_CONFIG = {
   translationMask: false,
   enableEditTranslation: true,
   translateToPageEndImmediately: false,
+  enableDeferredRender: false,
   immediateConcurrency: 4,
   lineBreakMaxTextCount: 0,
   enablePreLineTranslation: true,

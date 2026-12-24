@@ -9473,5 +9473,115 @@ export const GENERATED_SITE_RULES = Object.freeze([
     "matches": [
       "*://*.atlassian.net/wiki/*"
     ]
+  },
+  {
+    "id": "englio",
+    "matches": [
+      "https://englio.ai/article/*"
+    ],
+    "mainFrameSelector": "article, main, p[data-article-start]"
+  },
+  {
+    "id": "sellercentral-amazon-message",
+    "matches": [
+      "https://sellercentral.amazon.*/messaging/inbox*"
+    ],
+    "mainFrameSelector": "#case-messages"
+  },
+  {
+    "id": "linkedin-learning",
+    "matches": [
+      "www.linkedin.com/learning/*"
+    ],
+    "additionalInjectedCss": [
+      ".linked-area *,.e2049567 {max-height: unset !important;-webkit-line-clamp:unset;}"
+    ]
+  },
+  {
+    "id": "longPage",
+    "matches": [
+      "neuralnetworksanddeeplearning.com",
+      "www.alphapolis.co.jp",
+      "sive.rs"
+    ],
+    "enableDeferredRender": true
+  },
+  {
+    "id": "justia",
+    "matches": [
+      "supreme.justia.com"
+    ],
+    "enableDeferredRender": true
+  },
+  {
+    "id": "rubyonrails",
+    "matches": [
+      "api.rubyonrails.org"
+    ],
+    "additionalExcludeSelectors": [
+      ".tree .content > h1"
+    ]
+  },
+  {
+    "id": "radix-ui",
+    "matches": [
+      "www.radix-ui.com"
+    ],
+    "additionalExcludeSelectors": [
+      ".rt-ScrollAreaViewport"
+    ]
+  },
+  {
+    "id": "alphasquare",
+    "matches": [
+      "alphasquare.co.kr"
+    ],
+    "additionalExcludeSelectors": [
+      "header:not(#main-header)",
+      "#main-header > :not(.main-search)"
+    ]
+  },
+  {
+    "id": "fix-nav2header",
+    "matches": [
+      "www.acea.auto",
+      "news.cgtn.com"
+    ],
+    "additionalExcludeSelectors": [
+      "aside",
+      "[class*='Sidebar']",
+      "#sidenav",
+      "nav",
+      "header",
+      "[class^='header-v3']"
+    ]
+  },
+  {
+    "id": "strict-fix-nav2header",
+    "matches": [
+      "www.talkclassical.com"
+    ],
+    "additionalExcludeSelectors": [
+      "aside",
+      "#sidenav",
+      "nav",
+      "header"
+    ]
+  },
+  {
+    "id": "htmlLangFirst",
+    "selectorMatches": [
+      "html[lang=he-IL]",
+      "html[lang=nl-NL]",
+      "html[lang=ar-SA]",
+      "html[lang=fa-IR]",
+      "html[lang=fi]",
+      "html[lang=fi-FI]"
+    ],
+    "pageLangDetectWeight": {
+      "html": 2,
+      "body": 1,
+      "tab": 1
+    }
   }
 ]);

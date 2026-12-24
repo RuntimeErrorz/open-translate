@@ -175,6 +175,53 @@ const server = http.createServer((req, res) => {
     res.end(FIXTURE_HTML);
     return;
   }
+  if (urlPath === "/stress.html") {
+    const hasRules = Array.from({ length: 180 }, (_, i) =>
+      `.s-card:has([data-s-tag="${i}"]) .s-meta { color: #9ecbff; }`
+    ).join("\n");
+    const stressCards = Array.from({ length: 180 }, (_, i) =>
+      `<figure class="s-card"><figcaption class="s-meta"><span class="inline-flex"><time class="inline-flex" datetime="2026-12-17">Dec 17<span aria-hidden="true" class="sep"> | </span>20:58:${String(i % 60).padStart(2, "0")} PST</time></span></figcaption>` +
+      `<blockquote data-s-tag="${i}"><p>Stress paragraph number ${i} verifying deferred DOM walking and batched translation rendering under complex CSS selectors.</p><p>Follow-up detail paragraph ${i} inside a figure caption container with many sibling cards.</p></blockquote></figure>`
+    ).join("\n");
+    res.writeHead(200, { "Content-Type": MIME[".html"] });
+    res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Stress Fixture</title><link rel="stylesheet" href="/content/styles.css"><style>
+      .inline-flex { display: inline-flex; align-items: center; }
+      .s-card { margin: 8px 0; padding: 8px; }
+      .s-meta { display: flex; gap: 8px; }
+      ${hasRules}
+    </style></head><body><main id="main">${stressCards}</main></body></html>`);
+    return;
+  }
+  if (urlPath === "/modern.html") {
+    const offscreenBlocks = Array.from({ length: 24 }, (_, i) =>
+      `<section style="content-visibility: auto; contain-intrinsic-size: 0 220px; margin: 24px 0;"><p id="cv-p-${i}">Offscreen content-visibility auto paragraph number ${i} verifying deferredRender lazy DOM mounting and full translation coverage.</p></section>`
+    ).join("\n");
+    const metricBadges = ["v1.2.0", "v2.4.1", "200ms", "14.2k", "AAPL", "NVDA"]
+      .map((v) => `<span class="metric">${v}</span>`).join("");
+    res.writeHead(200, { "Content-Type": MIME[".html"] });
+    res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Modern Engine Fixture</title>
+      <style>
+        body { margin: 0; padding: 16px; font: 15px/1.5 system-ui, sans-serif; }
+        .metrics { display: flex; gap: 12px; }
+        .metric { padding: 4px 8px; border: 1px solid #ccc; }
+      </style></head><body>
+      <main id="main">
+        <article><p id="top-prose">Opening article paragraph rendered with adoptedStyleSheets shared across document and open Shadow DOM.</p></article>
+        <div class="metrics">${metricBadges}</div>
+        <div id="modern-shadow-host"></div>
+        <div style="height: 1800px;"></div>
+        ${offscreenBlocks}
+      </main>
+      <script>
+        const h = document.getElementById("modern-shadow-host");
+        const sr = h.attachShadow({ mode: "open" });
+        const sp = document.createElement("p");
+        sp.id = "modern-shadow-p";
+        sp.textContent = "Shadow DOM paragraph sharing the exact same adopted CSSStyleSheet instance.";
+        sr.appendChild(sp);
+      </script></body></html>`);
+    return;
+  }
   const safePath = path.resolve(WORKSPACE, "." + urlPath);
   if (!safePath.startsWith(WORKSPACE) || !fs.existsSync(safePath)) {
     res.writeHead(404);
@@ -509,7 +556,168 @@ try {
   assert.equal(d.restored.arch9ClampAttr, null);
   console.log("  [OK] 9. line-clamp unlock in dual mode & clean restore");
 
-  console.log("\nALL 9 REAL-BROWSER CHROMIUM E2E LAYOUT TESTS PASSED!");
+  // 10. Real-Chromium Stress Gate: 180 Tailwind-style :has() rules + 180 nested inline-flex <time> cards + immediateToEnd
+  await cdp("Page.navigate", { url: `http://127.0.0.1:${port}/stress.html` });
+  await new Promise((r) => setTimeout(r, 800));
+  const stressEval = await cdp("Runtime.evaluate", {
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `
+      (async () => {
+        window.chrome = { runtime: { getURL: (p) => '/' + p.replace(/^\\/+/, '') } };
+        const walker = await import('/content/dom-walker.js');
+        const { PageTranslator } = await import('/content/translator.js');
+        const { mergeConfig } = await import('/shared/constants.js');
+        const main = document.querySelector('main');
+
+        const tWalk = performance.now();
+        const els = walker.collectTranslatableElements(main, null, 'zh-CN', { translationArea: 'main' });
+        const walkMs = Math.round(performance.now() - tWalk);
+        const timeFontRuns = document.querySelectorAll('time font.bf-inline-run').length;
+
+        let rpcBatches = 0;
+        let rpcItems = 0;
+        const pt = new PageTranslator(async (method, data) => {
+          if (method === 'translateBatch') {
+            rpcBatches += 1;
+            rpcItems += data.texts.length;
+            return { providerId: 'mock', translations: data.texts.map((t) => '【译】' + t) };
+          }
+          return true;
+        });
+        const cfg = mergeConfig({
+          translationMode: 'dual',
+          translationArea: 'main',
+          targetLanguage: 'zh-CN',
+          activeProvider: 'mock',
+          batchSize: 12,
+          immediateConcurrency: 4,
+          enableRichInlineTags: true,
+        });
+
+        const tImm = performance.now();
+        await pt.start(cfg, { immediateToEnd: true });
+        const deadline = performance.now() + 5000;
+        while ((pt.inFlightBatches > 0 || pt.pendingQueue.length > 0 || pt.flushTimer !== null) && performance.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        const immMs = Math.round(performance.now() - tImm);
+        const stats = pt.getStats();
+        const extra = { recordsSize: pt.records.size, rpcBatches, rpcItems, pending: pt.pendingQueue.length, inFlight: pt.inFlightBatches };
+
+        const tMode = performance.now();
+        pt.setMode('translation');
+        const modeMs = Math.round(performance.now() - tMode);
+
+        const tRestore = performance.now();
+        pt.restore();
+        const restoreMs = Math.round(performance.now() - tRestore);
+        const leftovers = document.querySelectorAll('.bf-translate-wrapper, [data-bf-walked], [data-bf-queued], [data-bf-translated], font.bf-inline-run').length;
+
+        return { walkCount: els.length, walkMs, timeFontRuns, immMs, translatedCount: stats.translatedCount, modeMs, restoreMs, leftovers, extra };
+      })()
+    `,
+  });
+  if (stressEval.exceptionDetails) {
+    throw new Error("Stress evaluation failed: " + JSON.stringify(stressEval.exceptionDetails, null, 2));
+  }
+  const st = stressEval.result.value;
+  assert.equal(st.timeFontRuns, 0, "Nested inline-flex <time> must not be split into <font> runs");
+  assert.ok(st.walkMs < 1500, `Stress DOM walk too slow: ${st.walkMs}ms (limit 1500ms)`);
+  assert.ok(st.translatedCount >= 500, `Expected >= 500 translated nodes in stress fixture, got ${st.translatedCount} (walkCount=${st.walkCount}, immMs=${st.immMs}, stats=${JSON.stringify(st)})`);
+  assert.ok(st.immMs < 3500, `Stress immediateToEnd too slow: ${st.immMs}ms (limit 3500ms)`);
+  assert.ok(st.modeMs < 2000, `Stress setMode('translation') too slow: ${st.modeMs}ms (limit 2000ms)`);
+  assert.ok(st.restoreMs < 1500, `Stress restore() too slow: ${st.restoreMs}ms (limit 1500ms)`);
+  assert.equal(st.leftovers, 0, "Stress restore() must leave 0 extension artifacts");
+  console.log(`  [OK] 10. Stress gate (180 :has() + 180 nested inline-flex <time>, ${st.translatedCount} nodes): walk=${st.walkMs}ms, imm=${st.immMs}ms, mode=${st.modeMs}ms, restore=${st.restoreMs}ms`);
+
+  // 11. Modern Engine Parity+ Gate: shared adoptedStyleSheets (doc + Shadow DOM), batchPattern filter, & deferredRender
+  await cdp("Page.navigate", { url: `http://127.0.0.1:${port}/modern.html` });
+  await new Promise((r) => setTimeout(r, 500));
+  const modernEval = await cdp("Runtime.evaluate", {
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `
+      (async () => {
+        window.chrome = { runtime: { getURL: (p) => '/' + p.replace(/^\\/+/, '') } };
+        const { PageTranslator } = await import('/content/translator.js');
+        const { mergeConfig } = await import('/shared/constants.js');
+        const pt = new PageTranslator(async (method, data) => {
+          if (method === 'translateBatch') {
+            return { providerId: 'mock', translations: data.texts.map((t) => '【译】' + t) };
+          }
+          return true;
+        });
+        const cfg = mergeConfig({
+          translationMode: 'dual',
+          translationArea: 'main',
+          targetLanguage: 'zh-CN',
+          activeProvider: 'mock',
+          enableDeferredRender: true,
+          enableRichInlineTags: true,
+        });
+        await pt.start(cfg, { immediateToEnd: true });
+        const deadline = performance.now() + 4000;
+        while ((pt.inFlightBatches > 0 || pt.pendingQueue.length > 0 || pt.flushTimer !== null) && performance.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        await new Promise((r) => setTimeout(r, 120));
+
+        const shadowRoot = document.getElementById('modern-shadow-host').shadowRoot;
+        const docSheets = document.adoptedStyleSheets || [];
+        const srSheets = shadowRoot.adoptedStyleSheets || [];
+        const sharedSameInstance = Boolean(
+          docSheets.length > 0 && srSheets.length > 0 && docSheets.some((s) => srSheets.includes(s))
+        );
+        const linkCount = document.querySelectorAll('#bf-translate-styles').length + shadowRoot.querySelectorAll('#bf-translate-styles').length;
+        const statsBeforeScroll = pt.getStats();
+        const metricTranslated = Array.from(document.querySelectorAll('.metric')).filter((m) => m.querySelector('.bf-translate-wrapper')).length;
+        const topProseTranslated = Boolean(document.getElementById('top-prose').querySelector('.bf-translate-wrapper'));
+        const shadowTranslated = Boolean(shadowRoot.getElementById('modern-shadow-p').querySelector('.bf-translate-wrapper'));
+
+        // Scroll to bottom to verify deferredRender mounts offscreen translations lazily
+        const offscreenEl = document.getElementById('cv-p-20');
+        offscreenEl.scrollIntoView();
+        await new Promise((r) => setTimeout(r, 250));
+        const offscreenMountedAfterScroll = Boolean(offscreenEl.querySelector('.bf-translate-wrapper'));
+        const statsAfterScroll = pt.getStats();
+
+        pt.restore();
+        const leftovers = document.querySelectorAll('.bf-translate-wrapper, [data-bf-walked], [data-bf-translated]').length;
+        return {
+          styleInjectionMode: statsBeforeScroll.styleInjectionMode,
+          sharedSameInstance,
+          linkCount,
+          skippedByPattern: statsBeforeScroll.skippedByPattern,
+          metricTranslated,
+          topProseTranslated,
+          shadowTranslated,
+          deferredBefore: statsBeforeScroll.deferredPending,
+          deferredAfter: statsAfterScroll.deferredPending,
+          offscreenMountedAfterScroll,
+          leftovers,
+        };
+      })()
+    `,
+  });
+  if (modernEval.exceptionDetails) {
+    throw new Error("Modern gate failed: " + JSON.stringify(modernEval.exceptionDetails, null, 2));
+  }
+  const md = modernEval.result.value;
+  assert.equal(md.styleInjectionMode, "adopted", "Should use adoptedStyleSheets in Chromium");
+  assert.equal(md.sharedSameInstance, true, "Document and Shadow DOM must share the exact same CSSStyleSheet instance");
+  assert.equal(md.linkCount, 0, "Should inject 0 <link> style tags when adoptedStyleSheets is active");
+  assert.ok(md.skippedByPattern >= 6, `batchPattern must skip >= 6 metric badges, got ${md.skippedByPattern}`);
+  assert.equal(md.metricTranslated, 0, "Repetitive metric badges must remain untranslated");
+  assert.equal(md.topProseTranslated, true, "Article prose must translate");
+  assert.equal(md.shadowTranslated, true, "Shadow DOM paragraph must translate");
+  assert.ok(md.deferredBefore > 0, `deferredRender should defer offscreen nodes before scroll, got ${md.deferredBefore}`);
+  assert.equal(md.offscreenMountedAfterScroll, true, "deferredRender must mount offscreen translation upon scrolling into view");
+  assert.ok(md.deferredAfter < md.deferredBefore, "deferredPending count must decrease after scrolling");
+  assert.equal(md.leftovers, 0);
+  console.log(`  [OK] 11. Modern gate: adoptedStyleSheets (shared=1 sheet, 0 <link>), batchPattern (skipped=${md.skippedByPattern}), deferredRender (${md.deferredBefore}->${md.deferredAfter})`);
+
+  console.log("\nALL 11 REAL-BROWSER CHROMIUM E2E LAYOUT, STRESS & MODERN ENGINE TESTS PASSED!");
 } finally {
   try { ws?.close(); } catch {}
   try { chromeProc.kill(); } catch {}

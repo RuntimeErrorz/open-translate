@@ -508,14 +508,16 @@ export function isExcludedElement(
     excludeTagSet = EXCLUDE_TAGS,
     allowNotranslate = false,
     includeSelectors = [],
+    skipIgnoreSelectors = [],
   } = {},
 ) {
   if (!el || el.nodeType !== 1) return true;
   if (!(allowPre && el.tagName === "PRE") && excludeTagSet.has(el.tagName)) return true;
   if (el.isContentEditable) return true;
   if (el.classList?.contains(WRAPPER_CLASS) || el.closest?.(`.${WRAPPER_CLASS}`)) return true;
-  if (!allowNotranslate && (el.getAttribute?.("translate") === "no" || el.classList?.contains("notranslate"))) return true;
-  const closestIgnore = allowNotranslate
+  const rescuedBySkipIgnore = skipIgnoreSelectors?.length && matchesSelectorDirect(el, skipIgnoreSelectors);
+  if (!allowNotranslate && !rescuedBySkipIgnore && (el.getAttribute?.("translate") === "no" || el.classList?.contains("notranslate"))) return true;
+  const closestIgnore = allowNotranslate || rescuedBySkipIgnore
     ? "svg, math, [contenteditable='true']"
     : "svg, math, [translate='no'], .notranslate, [contenteditable='true']";
   if (allowPre && el.tagName === "PRE") {
@@ -527,22 +529,40 @@ export function isExcludedElement(
     const closestSel = ancestorBlockTags.length ? `${ancestorBlockTags.join(", ")}, ${closestIgnore}` : closestIgnore;
     if (el.closest?.(closestSel)) return true;
   }
-  if (matchesAnySelector(el, stayOriginalSelectors)) return true;
-  if (matchesSelectorRegexes(el, excludeSelectorsRegexes)) return true;
+  if (!rescuedBySkipIgnore && matchesAnySelector(el, stayOriginalSelectors)) return true;
+  if (!rescuedBySkipIgnore && matchesSelectorRegexes(el, excludeSelectorsRegexes)) return true;
   if (matchesAnySelector(el, excludeSelectors)) {
-    // Match official 1.35.4_0 iE(): explicit rule `selectors` directly matching el override soft `excludeSelectors`
+    // Match official 1.35.4_0 iE(): explicit rule `selectors` / `skipIgnoreSelectors` directly matching el override soft `excludeSelectors`
+    if (rescuedBySkipIgnore) return false;
     if (includeSelectors?.length && matchesSelectorDirect(el, includeSelectors)) return false;
     return true;
   }
   return false;
 }
 
+let activeStyleCache = null;
+
 function getSafeStyle(el) {
-  if (typeof getComputedStyle !== "function") return null;
+  if (!el || typeof getComputedStyle !== "function") return null;
+  if (activeStyleCache && activeStyleCache.has(el)) {
+    return activeStyleCache.get(el);
+  }
   try {
-    return getComputedStyle(el);
+    const cs = getComputedStyle(el);
+    if (activeStyleCache && cs) activeStyleCache.set(el, cs);
+    return cs;
   } catch {
     return null;
+  }
+}
+
+export function withStyleCache(fn) {
+  const prev = activeStyleCache;
+  activeStyleCache = new WeakMap();
+  try {
+    return fn();
+  } finally {
+    activeStyleCache = prev;
   }
 }
 
@@ -570,7 +590,10 @@ function isVisuallyHiddenStyle(style) {
   return false;
 }
 
-export function isElementVisible(el, { checkZeroRect = true, checkAncestors = false } = {}) {
+export function isElementVisible(
+  el,
+  { checkZeroRect = true, checkAncestors = false, contentVisibilityAuto = false } = {},
+) {
   if (!el || el.nodeType !== 1) return false;
   if (el.hidden === true || el.hasAttribute?.("hidden")) return false;
   const style = getSafeStyle(el);
@@ -579,11 +602,16 @@ export function isElementVisible(el, { checkZeroRect = true, checkAncestors = fa
 
   // Native Chromium C++ visibility check covers ancestor display:none / opacity:0 / visibility:hidden / content-visibility:hidden
   // across Shadow DOM boundaries. Skip for `display: contents` because Chromium's checkVisibility() returns false for boxless wrappers.
+  // When `contentVisibilityAuto: true` is requested (lazy viewport scan paired with `contentvisibilityautostatechange`),
+  // Chromium skips offscreen `content-visibility: auto` subtrees until they scroll near the viewport.
   let usedNativeCheck = false;
   if (!isContents && typeof el.checkVisibility === "function") {
     try {
       usedNativeCheck = true;
-      if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) {
+      const cvOpts = contentVisibilityAuto
+        ? { checkOpacity: true, checkVisibilityCSS: true, contentVisibilityAuto: true }
+        : { checkOpacity: true, checkVisibilityCSS: true };
+      if (!el.checkVisibility(cvOpts)) {
         return false;
       }
     } catch {
@@ -1102,6 +1130,83 @@ export function unwrapInlineRuns(root) {
   }
 }
 
+const BATCH_BOILERPLATE_RE =
+  /^(?:v?\d+(?:\.\d+){0,3}[a-z]?|\$?\d[\d,.\s]*[%$€£¥kmbKMB+]?|[\d/:.\-\s]+(?:am|pm|utc|pst|est|gmt)?|[A-Z]{2,6}\d{0,4}|[a-z0-9_-]{1,12}\.(?:js|ts|py|go|rs|json|md|css|html)|[+-]?\d+(?:\.\d+)?\s*(?:ms|s|m|h|d|kb|mb|gb|tb|px|rem|em|pt|%))$/i;
+
+const BATCH_PROTECTED_PROSE_TAGS = new Set(["P", "H1", "H2", "H3", "H4", "H5", "H6", "BLOCKQUOTE"]);
+
+function batchStructureKey(el) {
+  const parts = [];
+  let cur = el;
+  for (let i = 0; i < 4 && cur && cur.nodeType === 1; i++) {
+    parts.push(cur.tagName);
+    if (cur.tagName === "BODY" || cur.tagName === "MAIN" || cur.tagName === "ARTICLE") break;
+    cur = cur.parentElement;
+  }
+  return parts.reverse().join(">");
+}
+
+function isBatchPatternBoilerplateText(text) {
+  const s = String(text || "").trim();
+  if (!s || s.length > 36) return false;
+  if (BATCH_BOILERPLATE_RE.test(s)) return true;
+  if (countEffectiveWords(s) <= 2 && s.length <= 14 && /^[A-Z0-9\s/·•|_-]+$/.test(s)) return true;
+  if (s.length <= 10 && /\d/.test(s) && !/[.!?。！？]/.test(s)) return true;
+  return false;
+}
+
+/**
+ * Structural repetition (`batchPattern`) detector surpassing official `1.36.5_0`:
+ * groups candidates by DOM ancestor/tag path and skips repetitive UI token slots
+ * (prices, metrics, version tags, short codes, uppercase badges, timestamps) while
+ * protecting real prose, headings, chat logs (`role="log"`), and feeds (`role="feed"`).
+ */
+export function detectBatchPatternIndices(
+  elements = [],
+  { minConsecutiveCount = 4, confidenceThreshold = 0.75 } = {},
+) {
+  const skipped = new Set();
+  if (!Array.isArray(elements) || elements.length < minConsecutiveCount) return skipped;
+
+  const groups = new Map();
+  for (let i = 0; i < elements.length; i++) {
+    const el = elements[i];
+    if (!el || el.nodeType !== 1) continue;
+    if (BATCH_PROTECTED_PROSE_TAGS.has(el.tagName)) continue;
+    const role = el.getAttribute?.("role");
+    if (role === "log" || role === "feed" || el.closest?.("[role='log'], [role='feed'], article")) continue;
+    const key = batchStructureKey(el);
+    let list = groups.get(key);
+    if (!list) {
+      list = [];
+      groups.set(key, list);
+    }
+    list.push({ index: i, text: (el.textContent || "").trim() });
+  }
+
+  for (const entries of groups.values()) {
+    if (entries.length < minConsecutiveCount) continue;
+    let boilerplateHits = 0;
+    let proseHits = 0;
+    for (const item of entries) {
+      if (item.text.length > 36 || (/[.!?。！？]/.test(item.text) && countEffectiveWords(item.text) >= 5)) {
+        proseHits += 1;
+      } else if (isBatchPatternBoilerplateText(item.text)) {
+        boilerplateHits += 1;
+      }
+    }
+    if (proseHits > 0 && proseHits / entries.length >= 0.25) continue;
+    if (boilerplateHits / entries.length >= confidenceThreshold) {
+      for (const item of entries) {
+        if (isBatchPatternBoilerplateText(item.text) || item.text.length <= 20) {
+          skipped.add(item.index);
+        }
+      }
+    }
+  }
+  return skipped;
+}
+
 /**
  * Guard against repetitive UI badge/tag lists (25+ sibling tiny tokens like tag clouds or pagination).
  */
@@ -1188,6 +1293,8 @@ function createRuleWalkerContext(siteRule = null, targetLanguage = "zh-CN", opts
     configuredPairs = [],
     enablePreLineTranslation = false,
     lineBreakMaxTextCount = 0,
+    checkContentVisibilityAuto = false,
+    enableBatchPattern = true,
   } = opts;
   const isWholePage = translationArea !== "main";
   const useRuleSelectors = !isWholePage && Boolean(siteRule?.selectors?.length);
@@ -1200,6 +1307,7 @@ function createRuleWalkerContext(siteRule = null, targetLanguage = "zh-CN", opts
   const extraBlockSelectors = siteRule?.extraBlockSelectors || [];
   const excludeSelectorsRegexes = isWholePage ? [] : siteRule?.excludeSelectorsRegexes || [];
   const includeSelectors = useRuleSelectors ? siteRule?.selectors || [] : [];
+  const skipIgnoreSelectors = siteRule?.skipIgnoreSelectors || [];
   const excludeTagSet = resolveRuleExcludeTagSet(siteRule);
   const allowNotranslate = Boolean(siteRule?.allowNotranslate);
   const rawMinTextCount = siteRule?.paragraphMinTextCount ?? 2;
@@ -1220,6 +1328,7 @@ function createRuleWalkerContext(siteRule = null, targetLanguage = "zh-CN", opts
     isWholePage,
     useRuleSelectors,
     includeSelectors,
+    skipIgnoreSelectors,
     targetLanguage,
     configuredPairs,
     excludeSelectors,
@@ -1235,6 +1344,8 @@ function createRuleWalkerContext(siteRule = null, targetLanguage = "zh-CN", opts
     noTranslateRegexes,
     preLineActive,
     brLimit,
+    checkContentVisibilityAuto: Boolean(checkContentVisibilityAuto),
+    enableBatchPattern: Boolean(enableBatchPattern && siteRule?.enableBatchPatternDetection !== false),
     mixedOpts: {
       excludeSelectors,
       stayOriginalSelectors,
@@ -1250,10 +1361,20 @@ function createRuleWalkerContext(siteRule = null, targetLanguage = "zh-CN", opts
         excludeTagSet,
         allowNotranslate,
         includeSelectors,
+        skipIgnoreSelectors,
       });
     },
     canTranslateElement(el) {
-      const text = (el.innerText ?? el.textContent ?? "").trim();
+      let text = (el.innerText ?? el.textContent ?? "").trim();
+      // In Chromium, `innerText` returns "" inside offscreen `content-visibility: auto` subtrees
+      // because layout/paint is skipped. Fall back to `textContent` ONLY when skipped by CV:auto.
+      if (
+        !text &&
+        typeof el.checkVisibility === "function" &&
+        !el.checkVisibility({ contentVisibilityAuto: true })
+      ) {
+        text = (el.textContent || "").trim();
+      }
       if (!isTranslatableText(text, minTextCount, noTranslateRegexes, minWordCount)) return false;
       if (isAlreadyTargetLanguage(text, targetLanguage, configuredPairs)) return false;
       return true;
@@ -1373,19 +1494,21 @@ function createSeenTracker() {
   };
 }
 
-function finalizeDeferredWalkEntries(orderedEntries, ctx, tracker) {
+function finalizeDeferredWalkEntries(orderedEntries, ctx, tracker, onStats = null) {
   // Phase 2a: pure read-only planning (zero DOM mutations while reading styles!)
   const plannedWrites = [];
-  for (let i = 0; i < orderedEntries.length; i++) {
-    const entry = orderedEntries[i];
-    if (entry.kind === "mixed") {
-      const runs = planMixedBlockInlineRuns(entry.el, ctx.mixedOpts);
-      if (runs.length > 0) plannedWrites.push({ slot: i, kind: "mixed", el: entry.el, runs });
-    } else if (entry.kind === "br") {
-      const groups = planBrSegments(entry.el, ctx.brLimit);
-      if (groups) plannedWrites.push({ slot: i, kind: "br", el: entry.el, groups });
+  withStyleCache(() => {
+    for (let i = 0; i < orderedEntries.length; i++) {
+      const entry = orderedEntries[i];
+      if (entry.kind === "mixed") {
+        const runs = planMixedBlockInlineRuns(entry.el, ctx.mixedOpts);
+        if (runs.length > 0) plannedWrites.push({ slot: i, kind: "mixed", el: entry.el, runs });
+      } else if (entry.kind === "br") {
+        const groups = planBrSegments(entry.el, ctx.brLimit);
+        if (groups) plannedWrites.push({ slot: i, kind: "br", el: entry.el, groups });
+      }
     }
-  }
+  });
 
   // Phase 2b: pure write-only DOM wrapping (zero style/layout reads between writes!)
   const createdBySlot = new Map();
@@ -1399,32 +1522,42 @@ function finalizeDeferredWalkEntries(orderedEntries, ctx, tracker) {
     }
   }
 
-  // Phase 3: read-only validation of newly wrapped segments in exact DOM order
-  const results = [];
+  // Phase 3: read-only validation of newly wrapped segments (fresh style cache after Phase 2b writes)
+  const rawResults = [];
   const validateAndAccept = (el) => {
     if (!el || tracker.has(el)) return false;
     if (hasTranslationBoundaryAncestor(el, tracker.seen) || tracker.hasDescendant(el)) return false;
     if (ctx.isExcluded(el, false)) return false;
-    if (!isElementVisible(el, { checkAncestors: true })) return false;
+    if (!isElementVisible(el, { checkAncestors: true, contentVisibilityAuto: ctx.checkContentVisibilityAuto })) return false;
     if (shouldSkipRepetitiveWidget(el)) return false;
     if (!ctx.canTranslateElement(el)) return false;
     tracker.add(el);
     return true;
   };
 
-  for (let i = 0; i < orderedEntries.length; i++) {
-    const entry = orderedEntries[i];
-    if (entry.kind === "el") {
-      results.push(entry.el);
-    } else {
-      const created = createdBySlot.get(i);
-      if (!created) continue;
-      for (const node of created) {
-        if (validateAndAccept(node)) results.push(node);
+  withStyleCache(() => {
+    for (let i = 0; i < orderedEntries.length; i++) {
+      const entry = orderedEntries[i];
+      if (entry.kind === "el") {
+        rawResults.push(entry.el);
+      } else {
+        const created = createdBySlot.get(i);
+        if (!created) continue;
+        for (const node of created) {
+          if (validateAndAccept(node)) rawResults.push(node);
+        }
       }
     }
+  });
+
+  if (!ctx.enableBatchPattern) {
+    onStats?.({ skippedByPattern: 0 });
+    return rawResults;
   }
-  return results;
+  const skipped = detectBatchPatternIndices(rawResults);
+  onStats?.({ skippedByPattern: skipped.size });
+  if (skipped.size === 0) return rawResults;
+  return rawResults.filter((_, idx) => !skipped.has(idx));
 }
 
 export function collectTranslatableElements(
@@ -1434,7 +1567,7 @@ export function collectTranslatableElements(
   opts = {},
 ) {
   if (!root) return [];
-  const { onShadowRoot = null } = opts;
+  const { onShadowRoot = null, onStats = null } = opts;
   const ctx = createRuleWalkerContext(siteRule, targetLanguage, opts);
 
   const tracker = createSeenTracker();
@@ -1445,7 +1578,7 @@ export function collectTranslatableElements(
     if (hasTranslationBoundaryAncestor(el, tracker.seen) || tracker.hasDescendant(el)) return;
     const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
     if (ctx.isExcluded(el, isPreLike)) return;
-    if (!isElementVisible(el, { checkAncestors: true })) return;
+    if (!isElementVisible(el, { checkAncestors: true, contentVisibilityAuto: ctx.checkContentVisibilityAuto })) return;
     if (shouldSkipRepetitiveWidget(el)) return;
     if (!ctx.canTranslateElement(el)) return;
 
@@ -1458,7 +1591,7 @@ export function collectTranslatableElements(
     if (hasTranslationBoundaryAncestor(el, tracker.seen)) return;
     const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
     if (ctx.isExcluded(el, isPreLike)) return;
-    if (!isElementVisible(el, { checkZeroRect: false, checkAncestors: ctx.useRuleSelectors || el === root })) return;
+    if (!isElementVisible(el, { checkZeroRect: false, checkAncestors: ctx.useRuleSelectors || el === root, contentVisibilityAuto: ctx.checkContentVisibilityAuto })) return;
 
     if (ctx.translationArea === "main" && el !== root && el.matches?.(MAIN_AREA_CHROME_SELECTOR)) {
       return;
@@ -1499,13 +1632,17 @@ export function collectTranslatableElements(
 
   if (ctx.useRuleSelectors) {
     const targets = collectUniqueSelectorTargets(root, siteRule.selectors, onShadowRoot);
-    for (const el of targets) walk(el);
-    const finalized = finalizeDeferredWalkEntries(orderedEntries, ctx, tracker);
+    withStyleCache(() => {
+      for (const el of targets) walk(el);
+    });
+    const finalized = finalizeDeferredWalkEntries(orderedEntries, ctx, tracker, onStats);
     if (finalized.length > 0 || opts.strictSelectors) return finalized;
   }
 
-  if (!hasTranslationBoundaryAncestor(root)) walk(root);
-  return finalizeDeferredWalkEntries(orderedEntries, ctx, tracker);
+  if (!hasTranslationBoundaryAncestor(root)) {
+    withStyleCache(() => walk(root));
+  }
+  return finalizeDeferredWalkEntries(orderedEntries, ctx, tracker, onStats);
 }
 
 /**
@@ -1521,6 +1658,7 @@ export async function collectTranslatableElementsAsync(
   if (!root) return [];
   const {
     onShadowRoot = null,
+    onStats = null,
     sliceBudgetMs = 14,
     schedulerPriority = "user-visible",
   } = opts;
@@ -1536,6 +1674,7 @@ export async function collectTranslatableElementsAsync(
       stack.push(...targets);
       stack.reverse();
     } else if (opts.strictSelectors) {
+      onStats?.({ skippedByPattern: 0 });
       return [];
     } else if (!hasTranslationBoundaryAncestor(root)) {
       stack.push(root);
@@ -1549,7 +1688,7 @@ export async function collectTranslatableElementsAsync(
     if (hasTranslationBoundaryAncestor(el, tracker.seen) || tracker.hasDescendant(el)) return;
     const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
     if (ctx.isExcluded(el, isPreLike)) return;
-    if (!isElementVisible(el, { checkAncestors: true })) return;
+    if (!isElementVisible(el, { checkAncestors: true, contentVisibilityAuto: ctx.checkContentVisibilityAuto })) return;
     if (shouldSkipRepetitiveWidget(el)) return;
     if (!ctx.canTranslateElement(el)) return;
 
@@ -1558,50 +1697,58 @@ export async function collectTranslatableElementsAsync(
   };
 
   let sliceStart = typeof performance !== "undefined" ? performance.now() : Date.now();
-  while (stack.length > 0) {
-    const el = stack.pop();
-    if (!el || el.nodeType !== 1 || hasTranslationBoundaryAncestor(el, tracker.seen)) continue;
-    const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
-    if (ctx.isExcluded(el, isPreLike)) continue;
-    if (!isElementVisible(el, { checkZeroRect: false, checkAncestors: ctx.useRuleSelectors || el === root })) continue;
+  const prevCache = activeStyleCache;
+  activeStyleCache = new WeakMap();
+  try {
+    while (stack.length > 0) {
+      const el = stack.pop();
+      if (!el || el.nodeType !== 1 || hasTranslationBoundaryAncestor(el, tracker.seen)) continue;
+      const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
+      if (ctx.isExcluded(el, isPreLike)) continue;
+      if (!isElementVisible(el, { checkZeroRect: false, checkAncestors: ctx.useRuleSelectors || el === root, contentVisibilityAuto: ctx.checkContentVisibilityAuto })) continue;
 
-    if (ctx.translationArea === "main" && el !== root && el.matches?.(MAIN_AREA_CHROME_SELECTOR)) continue;
+      if (ctx.translationArea === "main" && el !== root && el.matches?.(MAIN_AREA_CHROME_SELECTOR)) continue;
 
-    if (isPreLike) {
-      tryAdd(el);
-    } else if (el.shadowRoot && el.id !== "bilingual-flow-shadow-host") {
-      onShadowRoot?.(el.shadowRoot);
-      if (hasDirectNonEmptyText(el)) {
-        orderedEntries.push({ kind: "mixed", el });
-      }
-      const kids = [
-        ...Array.from(el.shadowRoot.children || []),
-        ...Array.from(el.children || []),
-      ];
-      for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
-    } else if ((el.textContent || "").trim() || el.children?.length > 0) {
-      const hasText = Boolean((el.textContent || "").trim());
-      if (shouldDescendIntoChildren(el, ctx.atomicBlockSelectors, ctx)) {
-        if (hasText && hasDirectNonEmptyText(el)) {
+      if (isPreLike) {
+        tryAdd(el);
+      } else if (el.shadowRoot && el.id !== "bilingual-flow-shadow-host") {
+        onShadowRoot?.(el.shadowRoot);
+        if (hasDirectNonEmptyText(el)) {
           orderedEntries.push({ kind: "mixed", el });
         }
-        const kids = Array.from(el.children || []);
+        const kids = [
+          ...Array.from(el.shadowRoot.children || []),
+          ...Array.from(el.children || []),
+        ];
         for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
-      } else if (hasText && ctx.brLimit > 0 && el.querySelectorAll?.("br")?.length > 0 && planBrSegments(el, ctx.brLimit)) {
-        orderedEntries.push({ kind: "br", el });
-      } else if (hasText) {
-        tryAdd(el);
+      } else if ((el.textContent || "").trim() || el.children?.length > 0) {
+        const hasText = Boolean((el.textContent || "").trim());
+        if (shouldDescendIntoChildren(el, ctx.atomicBlockSelectors, ctx)) {
+          if (hasText && hasDirectNonEmptyText(el)) {
+            orderedEntries.push({ kind: "mixed", el });
+          }
+          const kids = Array.from(el.children || []);
+          for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+        } else if (hasText && ctx.brLimit > 0 && el.querySelectorAll?.("br")?.length > 0 && planBrSegments(el, ctx.brLimit)) {
+          orderedEntries.push({ kind: "br", el });
+        } else if (hasText) {
+          tryAdd(el);
+        }
+      }
+
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (now - sliceStart >= sliceBudgetMs && stack.length > 0) {
+        activeStyleCache = prevCache;
+        await yieldToHostScheduler(schedulerPriority);
+        activeStyleCache = new WeakMap();
+        sliceStart = typeof performance !== "undefined" ? performance.now() : Date.now();
       }
     }
-
-    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-    if (now - sliceStart >= sliceBudgetMs && stack.length > 0) {
-      await yieldToHostScheduler(schedulerPriority);
-      sliceStart = typeof performance !== "undefined" ? performance.now() : Date.now();
-    }
+  } finally {
+    activeStyleCache = prevCache;
   }
 
-  return finalizeDeferredWalkEntries(orderedEntries, ctx, tracker);
+  return finalizeDeferredWalkEntries(orderedEntries, ctx, tracker, onStats);
 }
 
 export function collectElementTextNodes(
