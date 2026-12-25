@@ -89,6 +89,25 @@ function textNodeSignature(textNode, rootBoundary) {
   return `${parentSig}|tidx:${tidx}`;
 }
 
+function hasLengthOrderInversion(pairs) {
+  const activePairs = pairs.filter((p) => p.target !== null);
+  if (activePairs.length < 2) return false;
+  const sLens = activePairs.map((p) => (p.source.nodeValue || "").trim().length);
+  const tLens = activePairs.map((p) => (p.target.nodeValue || "").trim().length);
+  for (let i = 0; i < activePairs.length; i++) {
+    for (let j = i + 1; j < activePairs.length; j++) {
+      const sDiff = sLens[i] - sLens[j];
+      const tDiff = tLens[i] - tLens[j];
+      const sThresh = Math.max(Math.max(sLens[i], sLens[j]) * 0.4, 15);
+      const tThresh = Math.max(Math.max(tLens[i], tLens[j]) * 0.4, 15);
+      if (Math.abs(sDiff) > sThresh && Math.abs(tDiff) > tThresh && Math.sign(sDiff) !== Math.sign(tDiff)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Structural pairing with Exact Original-Element Identity + Length-Order Inversion Guard
  * (surpasses Immersive Translate's `lrt` when stayOriginal/emote/media siblings sit between inline spans).
@@ -173,22 +192,8 @@ export function pairTextNodesStructurally(
     for (const surplus of remainingRootSources) {
       pairs.push({ source: surplus, target: null });
     }
-    // Check inversion guard on non-empty pairs
-    const activePairs = pairs.filter((p) => p.target !== null);
-    if (activePairs.length >= 2) {
-      const sLens = activePairs.map((p) => (p.source.nodeValue || "").trim().length);
-      const tLens = activePairs.map((p) => (p.target.nodeValue || "").trim().length);
-      for (let i = 0; i < activePairs.length; i++) {
-        for (let j = i + 1; j < activePairs.length; j++) {
-          const sDiff = sLens[i] - sLens[j];
-          const tDiff = tLens[i] - tLens[j];
-          const sThresh = Math.max(Math.max(sLens[i], sLens[j]) * 0.4, 15);
-          const tThresh = Math.max(Math.max(tLens[i], tLens[j]) * 0.4, 15);
-          if (Math.abs(sDiff) > sThresh && Math.abs(tDiff) > tThresh && Math.sign(sDiff) !== Math.sign(tDiff)) {
-            return { ok: false, pairs: [], reason: "length-order-inversion" };
-          }
-        }
-      }
+    if (hasLengthOrderInversion(pairs)) {
+      return { ok: false, pairs: [], reason: "length-order-inversion" };
     }
     return { ok: true, pairs };
   }
@@ -202,21 +207,8 @@ export function pairTextNodesStructurally(
     pairs.push({ source: s, target: t });
   }
 
-  // Length-Order Inversion Guard: detect when translation drastically swapped unequal phrases across tags
-  if (pairs.length >= 2) {
-    const sLens = pairs.map((p) => (p.source.nodeValue || "").trim().length);
-    const tLens = pairs.map((p) => (p.target.nodeValue || "").trim().length);
-    for (let i = 0; i < pairs.length; i++) {
-      for (let j = i + 1; j < pairs.length; j++) {
-        const sDiff = sLens[i] - sLens[j];
-        const tDiff = tLens[i] - tLens[j];
-        const sThresh = Math.max(Math.max(sLens[i], sLens[j]) * 0.4, 15);
-        const tThresh = Math.max(Math.max(tLens[i], tLens[j]) * 0.4, 15);
-        if (Math.abs(sDiff) > sThresh && Math.abs(tDiff) > tThresh && Math.sign(sDiff) !== Math.sign(tDiff)) {
-          return { ok: false, pairs: [], reason: "length-order-inversion" };
-        }
-      }
-    }
+  if (hasLengthOrderInversion(pairs)) {
+    return { ok: false, pairs: [], reason: "length-order-inversion" };
   }
 
   return { ok: true, pairs };

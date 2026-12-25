@@ -31,16 +31,31 @@
     "open.weixin.qq.com",
   ];
 
-  // Cross-instance deduplication in same browsing context
+  // Same-document duplicate-instance retirement handshake (scopes by document-level DOM marker so
+  // sibling tabs on the same origin never retire each other, while stale extension reloads yield cleanly).
+  let retired = false;
+  const instanceId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+  const docEl = document.documentElement;
+  if (docEl) docEl.dataset.bfGuardInstance = instanceId;
   try {
-    const channelId = Math.random().toString(36).slice(2);
     const bc = new BroadcastChannel("open-translate-handshake");
     bc.addEventListener("message", (ev) => {
-      if (ev.data?.type === "ping" && ev.data.sender !== channelId) {
-        bc.postMessage({ type: "pong", sender: channelId, href: location.href });
+      const msg = ev.data;
+      if (!msg || msg.sender === instanceId || msg.href !== location.href) return;
+      if (msg.type === "ping") {
+        // Only retire if this message came from a newer instance in the EXACT SAME document
+        if (document.documentElement?.dataset?.bfGuardInstance === msg.sender) {
+          retired = true;
+          try { bc.close(); } catch {}
+          return;
+        }
+        bc.postMessage({ type: "pong", sender: instanceId, href: location.href });
       }
     });
-    bc.postMessage({ type: "ping", sender: channelId, href: location.href });
+    bc.postMessage({ type: "ping", sender: instanceId, href: location.href });
+    window.addEventListener("pagehide", () => {
+      try { bc.close(); } catch {}
+    }, { once: true });
   } catch {
     // Opaque origins or restricted frames may block BroadcastChannel
   }
@@ -106,7 +121,11 @@
 
   let loaded = false;
   function loadContentMain(reason) {
-    if (loaded) return;
+    if (loaded || retired) return;
+    if (document.documentElement?.dataset?.bfGuardInstance && document.documentElement.dataset.bfGuardInstance !== instanceId) {
+      retired = true;
+      return;
+    }
     loaded = true;
     const url = chrome.runtime.getURL("content/main.js");
     import(url)
@@ -147,6 +166,10 @@
 
         const checkGrace = () => {
           setTimeout(() => {
+            if (!targetEl.isConnected) {
+              reply(false);
+              return;
+            }
             const rect = targetEl.getBoundingClientRect();
             const cs = getComputedStyle(targetEl);
             const ok =

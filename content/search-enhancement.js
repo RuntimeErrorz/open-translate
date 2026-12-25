@@ -1,57 +1,59 @@
 /**
- * BilingualFlow — Bilingual Search Enhancement (Google / Bing / DuckDuckGo)
+ * BilingualFlow — Declarative Bilingual Search Enhancement
+ * Driven strictly by `searchEnhancement` fields in `shared/site-rules-core.js` (zero hardcoded domains).
  * Translates target-language queries into English and renders an isolated Shadow DOM bar
- * linking directly to expanded English results.
+ * linking directly to expanded English results; supports SPA URL transitions.
  */
 
 import { detectLang, isSameLang, normalizeLang } from "../shared/lang.js";
+import { resolveMergedSiteRule } from "../shared/site-rules-core.js";
 
-function matchesHostname(hostname, domain) {
-  return hostname === domain || hostname.endsWith(`.${domain}`);
+function matchesRulePaths(pathname, paths) {
+  if (!Array.isArray(paths) || !paths.length) return true;
+  return paths.includes(pathname);
 }
 
-function matchesGoogleHostname(hostname) {
-  const m = hostname.match(/(?:^|\.)google\.([a-z.]+)$/i);
-  if (!m) return false;
-  const parts = m[1]?.split(".") ?? [];
-  return parts.length === 1 || (parts.length === 2 && parts[1]?.length === 2);
-}
-
-export function getSearchPage(urlObj) {
-  const url = typeof urlObj === "string" ? new URL(urlObj) : urlObj;
-  const hostname = url.hostname.toLowerCase();
-  const query = url.searchParams.get("q")?.trim() ?? "";
+/**
+ * Resolve declarative search engine metadata for a URL using site rules (curated + remote + custom).
+ */
+export function getSearchPage(urlObj, { customRules = [], remoteRules = [], generatedRules = [] } = {}) {
+  let url;
+  try {
+    url = typeof urlObj === "string" ? new URL(urlObj) : urlObj;
+  } catch {
+    return null;
+  }
+  const rule = resolveMergedSiteRule(url.href, {
+    customRules,
+    remoteRules,
+    generatedRules,
+    includeGeneral: false,
+  });
+  const cfg = rule?.searchEnhancement;
+  if (!cfg || !cfg.engine) return null;
+  if (!matchesRulePaths(url.pathname, cfg.paths)) return null;
+  const queryParam = cfg.queryParam || "q";
+  const query = url.searchParams.get(queryParam)?.trim() ?? "";
   if (!query) return null;
-
-  if (matchesGoogleHostname(hostname) && url.pathname === "/search") {
-    return { engine: "google", query };
-  }
-  if (matchesHostname(hostname, "bing.com") && url.pathname === "/search") {
-    return { engine: "bing", query };
-  }
-  if (
-    matchesHostname(hostname, "duckduckgo.com") &&
-    (url.pathname === "/" || url.pathname === "/html" || url.pathname === "/html/")
-  ) {
-    return { engine: "duckduckgo", query };
-  }
-  return null;
+  return {
+    engine: cfg.engine,
+    query,
+    queryParam,
+    mountSelector: cfg.mountSelector || "",
+    setParams: cfg.setParams || {},
+    deleteParams: Array.isArray(cfg.deleteParams) ? cfg.deleteParams : [],
+  };
 }
 
 export function englishSearchUrl(page, currentUrlObj, translatedQuery) {
   const currentUrl = typeof currentUrlObj === "string" ? new URL(currentUrlObj) : currentUrlObj;
   const url = new URL(currentUrl.href);
-  url.searchParams.set("q", translatedQuery);
-  if (page.engine === "google") {
-    url.searchParams.set("hl", "en");
-    url.searchParams.delete("start");
-  } else if (page.engine === "bing") {
-    url.searchParams.set("setlang", "en");
-    url.searchParams.delete("first");
-  } else {
-    url.searchParams.set("kl", "us-en");
-    url.searchParams.delete("s");
-    url.searchParams.delete("dc");
+  url.searchParams.set(page.queryParam || "q", translatedQuery);
+  for (const [k, v] of Object.entries(page.setParams || {})) {
+    url.searchParams.set(k, String(v));
+  }
+  for (const k of page.deleteParams || []) {
+    url.searchParams.delete(k);
   }
   return url.href;
 }
@@ -70,16 +72,11 @@ export function isTargetLanguageQuery(query, targetLanguage = "zh-CN") {
   return false;
 }
 
-const MOUNT_SELECTORS = {
-  google: "#search, #rso",
-  bing: "#b_content, #b_results",
-  duckduckgo: '[data-testid="mainline"], #links, .results',
-};
-
 export class SearchEnhancement {
-  constructor(rpcCall, getConfig) {
+  constructor(rpcCall, getConfig, getRuleSources = null) {
     this.rpcCall = rpcCall;
     this.getConfig = getConfig;
+    this.getRuleSources = getRuleSources || (() => ({}));
     this.host = null;
     this.gen = 0;
   }
@@ -96,6 +93,11 @@ export class SearchEnhancement {
       return;
     }
     this._run(false);
+  }
+
+  onUrlChange() {
+    if (window !== window.top) return;
+    this.syncConfig();
   }
 
   async triggerCurrentSearch() {
@@ -116,10 +118,21 @@ export class SearchEnhancement {
     } catch {
       return;
     }
-    const page = getSearchPage(pageUrl);
-    if (!page) return;
+    const sources = this.getRuleSources() || {};
+    const page = getSearchPage(pageUrl, {
+      customRules: cfg?.customSiteRules || [],
+      remoteRules: sources.remoteRules || [],
+      generatedRules: sources.generatedRules || [],
+    });
+    if (!page) {
+      this._removeBar();
+      return;
+    }
     const targetLang = cfg?.targetLanguage || "zh-CN";
-    if (!forceEvenIfEn && !isTargetLanguageQuery(page.query, targetLang)) return;
+    if (!forceEvenIfEn && !isTargetLanguageQuery(page.query, targetLang)) {
+      this._removeBar();
+      return;
+    }
 
     const myGen = ++this.gen;
     try {
@@ -134,7 +147,7 @@ export class SearchEnhancement {
       const enQuery = String(res?.translations?.[0] || "").trim();
       if (!enQuery || enQuery.toLowerCase() === page.query.toLowerCase()) return;
 
-      const anchor = document.querySelector(MOUNT_SELECTORS[page.engine]) || document.body;
+      const anchor = (page.mountSelector ? document.querySelector(page.mountSelector) : null) || document.body;
       if (!anchor) return;
       document.querySelector('[data-bf-search="1"]')?.remove();
 
@@ -165,10 +178,12 @@ export class SearchEnhancement {
         <div class="bar">
           <span class="tag">双语扩展搜索</span>
           <span>英文检索：</span>
-          <a id="enLink" href="${targetHref.replaceAll('"', "&quot;")}" rel="noopener noreferrer"></a>
+          <a id="enLink" rel="noopener noreferrer"></a>
         </div>
       `;
-      shadow.getElementById("enLink").textContent = enQuery;
+      const enLink = shadow.getElementById("enLink");
+      enLink.href = targetHref;
+      enLink.textContent = enQuery;
       anchor.prepend(host);
       this.host = host;
     } catch {

@@ -77,7 +77,14 @@ export function restorePiiText(translatedText, tokens) {
   if (!translatedText || !tokens?.length) return translatedText;
   let output = translatedText;
   for (const { placeholder, original } of tokens) {
-    output = output.split(placeholder).join(original);
+    if (output.includes(placeholder)) {
+      output = output.split(placeholder).join(original);
+    } else {
+      // Tolerate MT/LLM spacing, case, or full-width bracket mutations around [[PII_TYPE_N]]
+      const inner = placeholder.slice(2, -2);
+      const fuzzy = new RegExp(`(?:\\[|［|【){2}\\s*${inner}\\s*(?:\\]|］|】){2}`, "gi");
+      output = output.replace(fuzzy, () => original);
+    }
   }
   return output;
 }

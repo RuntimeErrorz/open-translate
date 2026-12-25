@@ -8,6 +8,7 @@
 
 import { LANGUAGES, matchUrlPattern } from "../shared/constants.js";
 import { t } from "../shared/i18n.js";
+import { detectLang } from "../shared/lang.js";
 
 export function isSingleLookupWord(text) {
   return /^[a-zA-Z][a-zA-Z'-]{0,36}$/.test(String(text || "").trim());
@@ -26,10 +27,12 @@ export class SelectionTranslator {
     this.selTimer = null;
     this.hoverOpenTimer = null;
     this.lastDictData = null;
+    this.reqGen = 0;
   }
 
   mount() {
-    if (this.host || window !== window.top) return;
+    if (this.host) return;
+    if (window.innerWidth < 120 || window.innerHeight < 80) return;
     this.host = document.createElement("div");
     this.host.id = "bf-selection-shadow-host";
     this.host.setAttribute("translate", "no");
@@ -237,8 +240,12 @@ export class SelectionTranslator {
     this.shadow.getElementById("selRetry").addEventListener("click", () => this._runTranslate(true));
     this.shadow.getElementById("selRead").addEventListener("click", () => this.speakCurrentText());
     this.shadow.getElementById("selCopy").addEventListener("click", async () => {
-      await navigator.clipboard.writeText(this.outEl.textContent || "");
-      this.metaEl.textContent = t("common.copied");
+      try {
+        await navigator.clipboard.writeText(this.outEl.textContent || "");
+        this.metaEl.textContent = t("common.copied");
+      } catch {
+        this.metaEl.textContent = t("common.failed");
+      }
     });
     this.langSel.addEventListener("change", () => this._runTranslate(false));
 
@@ -273,10 +280,21 @@ export class SelectionTranslator {
           return;
         }
         this.currentText = text;
-        this.currentAnchor = { x: ev.clientX, y: ev.clientY };
+        let anchorX = ev.clientX;
+        let anchorY = ev.clientY;
+        try {
+          if (sel && sel.rangeCount > 0) {
+            const rect = sel.getRangeAt(0).getBoundingClientRect();
+            if (rect && (rect.width > 0 || rect.height > 0)) {
+              anchorX = rect.left;
+              anchorY = rect.bottom;
+            }
+          }
+        } catch {}
+        this.currentAnchor = { x: anchorX, y: anchorY };
 
         if (mode === "direct") {
-          this.openCard(text, ev.clientX, ev.clientY);
+          this.openCard(text, anchorX, anchorY);
         } else {
           this.card.style.display = "none";
           this.iconBtn.style.left = `${Math.max(8, Math.min(window.innerWidth - 36, ev.clientX + 6))}px`;
@@ -290,6 +308,10 @@ export class SelectionTranslator {
       if (ev.composedPath?.().some((n) => n === this.host)) return;
       this.hideAll();
     });
+
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") this.hideAll();
+    });
   }
 
   speakCurrentText() {
@@ -299,7 +321,9 @@ export class SelectionTranslator {
       const utter = new SpeechSynthesisUtterance(this.currentText);
       const cfg = this.getConfig();
       const preferredMap = cfg?.selectionVoices || {};
-      const langGuess = isSingleLookupWord(this.currentText) ? "en" : cfg?.sourceLanguage || "en";
+      const detected = isSingleLookupWord(this.currentText) ? "en" : detectLang(this.currentText);
+      const langGuess = detected !== "auto" ? detected : (cfg?.sourceLanguage && cfg.sourceLanguage !== "auto" ? cfg.sourceLanguage : "en");
+      utter.lang = langGuess;
       const desiredVoiceName = preferredMap[langGuess];
       if (desiredVoiceName) {
         const match = speechSynthesis.getVoices().find((v) => v.name === desiredVoiceName);
@@ -325,6 +349,7 @@ export class SelectionTranslator {
   }
 
   async _runTranslate(skipCache) {
+    const myGen = ++this.reqGen;
     const cfg = this.getConfig();
     this.outEl.textContent = t("selection.translating");
     this.metaEl.textContent = "";
@@ -337,6 +362,7 @@ export class SelectionTranslator {
           word: this.currentText,
           to: this.langSel.value,
         });
+        if (myGen !== this.reqGen) return;
         this.outEl.textContent = dict?.translation || this.currentText;
         if (dict?.phonetic) {
           this.phoneticEl.textContent = dict.phonetic;
@@ -379,14 +405,17 @@ export class SelectionTranslator {
         pageUrl: location.href,
         skipCache,
       });
+      if (myGen !== this.reqGen) return;
       this.outEl.textContent = res?.translations?.[0] || this.currentText;
       this.metaEl.textContent = res?.providerId || "";
     } catch (err) {
+      if (myGen !== this.reqGen) return;
       this.outEl.textContent = `${t("selection.failed")}：${err.message}`;
     }
   }
 
   hideAll() {
+    this.reqGen += 1;
     clearTimeout(this.hoverOpenTimer);
     if (this.iconBtn) this.iconBtn.style.display = "none";
     if (this.card) this.card.style.display = "none";

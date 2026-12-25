@@ -1,0 +1,323 @@
+/**
+ * Options Page — AI Experts & Unified Multi-Glossary Library Controller.
+ * Automatically unifies legacy SidePanel `config.glossary` into `config.glossaries` (single source of truth).
+ */
+
+import {
+  BUILTIN_AI_EXPERTS,
+  BUILTIN_GLOSSARIES,
+  buildUnifiedGlossaries,
+  parseGlossaryCsv,
+  serializeGlossaryCsv,
+} from "../shared/ai-experts.js";
+import { rpc } from "../shared/rpc.js";
+
+function csvToArray(text) {
+  return String(text || "")
+    .split(/[,，\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function createExpertsController({ getConfig, setConfig, populateSelect, flashStatus }) {
+  function renderExperts() {
+    const config = getConfig();
+    const all = [...(config.customExperts || []), ...BUILTIN_AI_EXPERTS];
+    populateSelect(
+      "activeExpertSel",
+      [
+        { value: "smart", label: "智能选择" },
+        ...all.map((e) => ({ value: e.id, label: e.name })),
+      ],
+      config.activeExpertId || "smart",
+    );
+
+    const list = document.getElementById("expertsList");
+    list.textContent = "";
+    for (const exp of all) {
+      const isCustom = (config.customExperts || []).some((c) => c.id === exp.id);
+      const card = document.createElement("div");
+      card.className = "list-item";
+
+      const head = document.createElement("div");
+      head.className = "list-head";
+      const titleWrap = document.createElement("div");
+      const titleSpan = document.createElement("span");
+      titleSpan.className = "list-title";
+      titleSpan.textContent = exp.name || exp.id;
+      const metaSpan = document.createElement("span");
+      metaSpan.className = "list-meta";
+      metaSpan.textContent = isCustom ? "自定义" : "内置";
+      titleWrap.append(titleSpan, metaSpan);
+      head.appendChild(titleWrap);
+
+      if (isCustom) {
+        const delBtn = document.createElement("button");
+        delBtn.className = "btn btn-sm btn-danger";
+        delBtn.type = "button";
+        delBtn.textContent = "删除";
+        delBtn.dataset.delExp = exp.id;
+        head.appendChild(delBtn);
+      }
+      card.appendChild(head);
+
+      const desc = document.createElement("div");
+      desc.className = "row-sub";
+      desc.textContent = exp.description || "";
+      card.appendChild(desc);
+
+      if (exp.matches?.length) {
+        const matchesEl = document.createElement("div");
+        matchesEl.className = "row-sub mono";
+        matchesEl.style.marginTop = "4px";
+        matchesEl.textContent = `匹配站点：${exp.matches.join(", ")}`;
+        card.appendChild(matchesEl);
+      }
+      list.appendChild(card);
+    }
+
+    list.querySelectorAll("[data-del-exp]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          const cfg = getConfig();
+          const id = btn.dataset.delExp;
+          const nextExperts = (cfg.customExperts || []).filter((e) => e.id !== id);
+          const nextActive = cfg.activeExpertId === id ? "smart" : cfg.activeExpertId;
+          const saved = await rpc("saveConfig", {
+            customExperts: nextExperts,
+            activeExpertId: nextActive,
+          });
+          setConfig(saved);
+          renderExperts();
+          flashStatus("已删除自定义专家");
+        } catch (err) {
+          flashStatus(`删除失败：${err.message}`, true);
+        }
+      });
+    });
+  }
+
+  function renderGlossaries() {
+    const config = getConfig();
+    const builtinList = document.getElementById("builtinGlossaryList");
+    builtinList.textContent = "";
+    for (const g of BUILTIN_GLOSSARIES) {
+      const enabled = Object.prototype.hasOwnProperty.call(config.builtinGlossaryEnabled || {}, g.id)
+        ? Boolean(config.builtinGlossaryEnabled[g.id])
+        : g.enabled;
+      const item = document.createElement("div");
+      item.className = "list-item";
+
+      const head = document.createElement("div");
+      head.className = "list-head";
+      const titleWrap = document.createElement("div");
+      const titleSpan = document.createElement("span");
+      titleSpan.className = "list-title";
+      titleSpan.textContent = g.name;
+      const metaSpan = document.createElement("span");
+      metaSpan.className = "list-meta";
+      metaSpan.textContent = `${g.entries.length} 条`;
+      titleWrap.append(titleSpan, metaSpan);
+
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.className = "toggle-switch";
+      cb.dataset.bgId = g.id;
+      cb.checked = enabled;
+      head.append(titleWrap, cb);
+
+      const preview = document.createElement("div");
+      preview.className = "row-sub";
+      preview.textContent = g.entries.slice(0, 5).map((e) => `${e.source} → ${e.target}`).join(" · ");
+
+      item.append(head, preview);
+      builtinList.appendChild(item);
+    }
+    builtinList.querySelectorAll("[data-bg-id]").forEach((cb) => {
+      cb.addEventListener("change", async () => {
+        try {
+          const cfg = getConfig();
+          const nextMap = {
+            ...(cfg.builtinGlossaryEnabled || {}),
+            [cb.dataset.bgId]: cb.checked,
+          };
+          const saved = await rpc("saveConfig", { builtinGlossaryEnabled: nextMap });
+          setConfig(saved);
+          flashStatus("术语库状态已更新");
+        } catch (err) {
+          flashStatus(`保存失败：${err.message}`, true);
+        }
+      });
+    });
+
+    const customList = document.getElementById("customGlossaryList");
+    customList.textContent = "";
+    const { glossaries: customs } = buildUnifiedGlossaries(config);
+    if (!customs.length) {
+      const empty = document.createElement("div");
+      empty.className = "row-sub";
+      empty.style.marginBottom = "8px";
+      empty.textContent = "尚未创建自定义术语库。";
+      customList.appendChild(empty);
+    }
+    customs.forEach((g, idx) => {
+      const item = document.createElement("div");
+      item.className = "list-item";
+
+      const head = document.createElement("div");
+      head.className = "list-head";
+      const titleWrap = document.createElement("div");
+      const titleSpan = document.createElement("span");
+      titleSpan.className = "list-title";
+      titleSpan.textContent = g.name || "未命名术语库";
+      const metaSpan = document.createElement("span");
+      metaSpan.className = "list-meta";
+      metaSpan.textContent = `${g.entries?.length || 0} 条`;
+      titleWrap.append(titleSpan, metaSpan);
+
+      const actionsWrap = document.createElement("div");
+      actionsWrap.style.cssText = "display:flex;gap:8px;align-items:center;";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.className = "toggle-switch";
+      cb.dataset.cgToggle = String(idx);
+      cb.checked = Boolean(g.enabled);
+      const exportBtn = document.createElement("button");
+      exportBtn.className = "btn btn-sm";
+      exportBtn.type = "button";
+      exportBtn.dataset.cgExport = String(idx);
+      exportBtn.textContent = "导出 CSV";
+      const delBtn = document.createElement("button");
+      delBtn.className = "btn btn-sm btn-danger";
+      delBtn.type = "button";
+      delBtn.dataset.cgDel = String(idx);
+      delBtn.textContent = "删除";
+      actionsWrap.append(cb, exportBtn, delBtn);
+      head.append(titleWrap, actionsWrap);
+
+      const preview = document.createElement("div");
+      preview.className = "row-sub";
+      preview.textContent = (g.entries || []).slice(0, 6).map((e) => `${e.source} → ${e.target}`).join(" · ");
+
+      item.append(head, preview);
+      customList.appendChild(item);
+    });
+
+    customList.querySelectorAll("[data-cg-toggle]").forEach((cb) => {
+      cb.addEventListener("change", async () => {
+        try {
+          const { glossaries } = buildUnifiedGlossaries(getConfig());
+          glossaries[Number(cb.dataset.cgToggle)].enabled = cb.checked;
+          const saved = await rpc("saveConfig", { glossaries, glossary: [] });
+          setConfig(saved);
+          flashStatus("术语库状态已保存");
+        } catch (err) {
+          flashStatus(`保存失败：${err.message}`, true);
+        }
+      });
+    });
+    customList.querySelectorAll("[data-cg-export]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const { glossaries } = buildUnifiedGlossaries(getConfig());
+        const g = glossaries[Number(btn.dataset.cgExport)];
+        const csv = serializeGlossaryCsv(g.entries);
+        const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+        const a = document.createElement("a");
+        a.href = url;
+        const safeName = String(g.name || "glossary").replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim() || "glossary";
+        a.download = `${safeName}.csv`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      });
+    });
+    customList.querySelectorAll("[data-cg-del]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          const idx = Number(btn.dataset.cgDel);
+          const { glossaries } = buildUnifiedGlossaries(getConfig());
+          const next = glossaries.filter((_, i) => i !== idx);
+          const saved = await rpc("saveConfig", { glossaries: next, glossary: [] });
+          setConfig(saved);
+          renderGlossaries();
+          flashStatus("已删除术语库");
+        } catch (err) {
+          flashStatus(`删除失败：${err.message}`, true);
+        }
+      });
+    });
+  }
+
+  function bindEvents() {
+    document.getElementById("addExpertBtn").addEventListener("click", async () => {
+      const name = document.getElementById("newExpertName").value.trim();
+      const prompt = document.getElementById("newExpertPrompt").value.trim();
+      if (!name || !prompt) {
+        flashStatus("请填写专家名称与 System Prompt", true);
+        return;
+      }
+      try {
+        const cfg = getConfig();
+        const exp = {
+          id: `custom-${Date.now()}`,
+          name,
+          description: "用户自定义专家策略",
+          matches: csvToArray(document.getElementById("newExpertMatches").value),
+          systemPrompt: prompt,
+        };
+        const nextExperts = [...(cfg.customExperts || []), exp];
+        const saved = await rpc("saveConfig", { customExperts: nextExperts });
+        setConfig(saved);
+        document.getElementById("newExpertName").value = "";
+        document.getElementById("newExpertMatches").value = "";
+        document.getElementById("newExpertPrompt").value = "";
+        renderExperts();
+        flashStatus("✓ 自定义 AI 专家已添加");
+      } catch (err) {
+        flashStatus(`添加失败：${err.message}`, true);
+      }
+    });
+
+    document.getElementById("addGlossaryBtn").addEventListener("click", async () => {
+      const name = document.getElementById("newGlossaryName").value.trim();
+      const entries = parseGlossaryCsv(document.getElementById("newGlossaryCsv").value);
+      if (!name || !entries.length) {
+        flashStatus("请填写术语库名称和至少一条有效词条", true);
+        return;
+      }
+      try {
+        const { glossaries } = buildUnifiedGlossaries(getConfig());
+        const g = {
+          id: `gloss-${Date.now()}`,
+          name,
+          enabled: true,
+          matches: csvToArray(document.getElementById("newGlossaryMatches").value),
+          entries,
+        };
+        const saved = await rpc("saveConfig", { glossaries: [...glossaries, g], glossary: [] });
+        setConfig(saved);
+        document.getElementById("newGlossaryName").value = "";
+        document.getElementById("newGlossaryMatches").value = "";
+        document.getElementById("newGlossaryCsv").value = "";
+        renderGlossaries();
+        flashStatus(`✓ 已保存术语库（${entries.length} 条）`);
+      } catch (err) {
+        flashStatus(`保存失败：${err.message}`, true);
+      }
+    });
+
+    const csvFile = document.getElementById("glossaryCsvFile");
+    document.getElementById("importGlossaryCsvBtn").addEventListener("click", () => csvFile.click());
+    csvFile.addEventListener("change", async () => {
+      const f = csvFile.files?.[0];
+      if (!f) return;
+      try {
+        document.getElementById("newGlossaryName").value = f.name.replace(/\.[^.]+$/, "");
+        document.getElementById("newGlossaryCsv").value = await f.text();
+      } finally {
+        csvFile.value = "";
+      }
+    });
+  }
+
+  return { renderExperts, renderGlossaries, bindEvents };
+}

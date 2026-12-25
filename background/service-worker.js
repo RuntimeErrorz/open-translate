@@ -16,7 +16,11 @@ import {
   mergeConfig,
   resolveSceneProviderId,
 } from "../shared/constants.js";
-import { validateSiteRules } from "../shared/site-rules.js";
+import {
+  getBuiltinRulesSummary,
+  getGeneratedRulesForUrl,
+  validateSiteRules,
+} from "../shared/site-rules.js";
 import { PermitGate } from "./permit-gate.js";
 import {
   clearAllCache,
@@ -25,7 +29,7 @@ import {
   queryParagraphCacheBatch,
   setParagraphCacheBatch,
 } from "./cache.js";
-import { decryptConfigSecrets, encryptConfigSecrets } from "./crypto.js";
+import { decryptConfigSecrets, encryptConfigSecrets, hasEncryptedSecrets } from "./crypto.js";
 import { detectLanguageOnDevice } from "./browser-translator.js";
 import {
   cancelChatgptOauth,
@@ -40,6 +44,7 @@ import {
   getActiveRemoteRules,
   refreshRemoteRulesNow,
   registerRemoteRulesScheduler,
+  syncRemoteRulesAlarm,
 } from "./remote-rules.js";
 import {
   analyzeArticleContext,
@@ -101,16 +106,26 @@ function applyTabBadge(tabId, { status = "idle", count = 0, errors = 0 } = {}) {
   }
 }
 
+let saveConfigChain = Promise.resolve();
+
 async function getConfig() {
   const data = await chrome.storage.local.get(CONFIG_STORAGE_KEY);
   return mergeConfig(data[CONFIG_STORAGE_KEY]);
 }
 
-async function saveConfig(partial) {
-  const current = await getConfig();
-  const next = mergeConfig({ ...current, ...partial });
-  await chrome.storage.local.set({ [CONFIG_STORAGE_KEY]: next });
-  return next;
+function saveConfig(partial) {
+  const run = async () => {
+    const current = await getConfig();
+    const next = mergeConfig({ ...current, ...(partial && typeof partial === "object" && !Array.isArray(partial) ? partial : {}) });
+    await chrome.storage.local.set({ [CONFIG_STORAGE_KEY]: next });
+    if (partial && Object.prototype.hasOwnProperty.call(partial, "remoteRules")) {
+      syncRemoteRulesAlarm(next).catch(() => {});
+    }
+    return next;
+  };
+  const task = saveConfigChain.then(run, run);
+  saveConfigChain = task.catch(() => {});
+  return task;
 }
 
 async function sendToActiveTab(message) {
@@ -133,7 +148,7 @@ async function handleTranslateBatch(data, sender, externalSignal = null, onParti
   const providerCfg = config.providers?.[providerId] || {};
   const tabId = sender?.tab?.id ?? null;
 
-  const variant = computeTranslationVariant(config, pageUrl, articleContext);
+  const variant = computeTranslationVariant(config, pageUrl, articleContext, providerId);
   const results = new Array(texts.length).fill(null);
   const missIndices = [];
   const missTexts = [];
@@ -185,27 +200,39 @@ async function handleTranslateBatch(data, sender, externalSignal = null, onParti
       signal: controller.signal,
     });
 
-    const { translations: translatedMisses, providerId: actualProviderId } = await translateTextsWithMeta(
-      missTexts,
-      config,
-      {
-        providerId,
-        scene,
-        pageUrl,
-        articleContext,
-        from,
-        to,
-        signal: controller.signal,
-        onItem: typeof onPartial === "function"
-          ? (missPos, text) => {
-              const origIdx = missIndices[missPos];
-              if (origIdx !== undefined && text) {
-                onPartial(origIdx, text, providerId);
+    let translatedMisses;
+    let actualProviderId;
+    try {
+      const resMeta = await translateTextsWithMeta(
+        missTexts,
+        config,
+        {
+          providerId,
+          scene,
+          pageUrl,
+          articleContext,
+          from,
+          to,
+          signal: controller.signal,
+          onItem: typeof onPartial === "function"
+            ? (missPos, text) => {
+                const origIdx = missIndices[missPos];
+                if (origIdx !== undefined && text) {
+                  onPartial(origIdx, text, providerId);
+                }
               }
-            }
-          : undefined,
-      },
-    );
+            : undefined,
+        },
+      );
+      translatedMisses = resMeta.translations;
+      actualProviderId = resMeta.providerId;
+      permitGate.reportSuccess(providerId);
+    } catch (err) {
+      if (err?.status === 429 || /\b429\b/.test(String(err?.message || ""))) {
+        permitGate.reportRateLimit(providerId, err?.retryAfterMs || 0);
+      }
+      throw err;
+    }
 
     const cacheWrites = [];
     for (let j = 0; j < missIndices.length; j++) {
@@ -249,6 +276,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return "pong";
       case "getConfig":
         return getConfig();
+      case "getFrameBootstrap": {
+        const cfg = await getConfig();
+        const url = data?.pageUrl || sender?.url || sender?.tab?.url || "";
+        const remoteRules = await getActiveRemoteRules(cfg).catch(() => []);
+        return {
+          config: cfg,
+          remoteRules,
+          generatedRules: getGeneratedRulesForUrl(url),
+        };
+      }
+      case "getGeneratedRulesForUrl": {
+        const url = data?.pageUrl || sender?.url || sender?.tab?.url || "";
+        return getGeneratedRulesForUrl(url);
+      }
+      case "getBuiltinRulesSummary":
+        return getBuiltinRulesSummary();
       case "saveConfig":
         return saveConfig(data);
       case "translateBatch":
@@ -343,11 +386,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         } else {
           for (const p of Object.values(out.providers || {})) {
-            if (p?.apiKey) p.apiKey = "";
-            if (p?.secretKey) p.secretKey = "";
-            if (p?.accessKeySecret) p.accessKeySecret = "";
-            if (p?.clientSecret) p.clientSecret = "";
-            if (p?.token) p.token = "";
+            if (!p || typeof p !== "object") continue;
+            if (p.apiKey) p.apiKey = "";
+            if (p.secretKey) p.secretKey = "";
+            if (p.accessKeySecret) p.accessKeySecret = "";
+            if (p.clientSecret) p.clientSecret = "";
+            if (p.token) p.token = "";
+            if (p.headersJson) p.headersJson = "{}";
           }
         }
         return out;
@@ -358,10 +403,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return encryptConfigSecrets(config, data.password);
       }
       case "importEncryptedConfig": {
-        if (!data?.config) throw new Error("缺少配置数据");
+        const rawCfg = data?.config;
+        if (!rawCfg || typeof rawCfg !== "object" || Array.isArray(rawCfg)) {
+          throw new Error("配置数据格式无效（需要 JSON 对象）");
+        }
+        if (hasEncryptedSecrets(rawCfg) && !data.password) {
+          throw new Error("该备份包含加密凭据，请先填写解密口令后再导入");
+        }
+        if (Array.isArray(rawCfg.customSiteRules) && rawCfg.customSiteRules.length > 0) {
+          const check = validateSiteRules(rawCfg.customSiteRules);
+          if (!check.ok) {
+            throw new Error(`自定义规则无效：${check.errors.join("; ")}`);
+          }
+        }
         const plain = data.password
-          ? await decryptConfigSecrets(data.config, data.password)
-          : data.config;
+          ? await decryptConfigSecrets(rawCfg, data.password)
+          : rawCfg;
         return saveConfig(plain);
       }
       case "resetConfig": {
@@ -460,6 +517,7 @@ chrome.runtime.onConnect.addListener((port) => {
             messages: msg.messages || [],
             systemPrompt: msg.systemPrompt || "",
             pageContext: msg.pageContext || "",
+            providerId: msg.providerId,
             config,
             signal: controller.signal,
             onDelta: (delta, acc) => port.postMessage({ type: "delta", delta, full: acc }),

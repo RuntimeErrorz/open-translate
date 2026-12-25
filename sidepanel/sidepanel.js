@@ -1,26 +1,16 @@
-import { LANGUAGES } from "../shared/constants.js";
+import { CONFIG_STORAGE_KEY, LANGUAGES, mergeConfig } from "../shared/constants.js";
+import { QUICK_GLOSSARY_ID, QUICK_GLOSSARY_NAME, buildUnifiedGlossaries } from "../shared/ai-experts.js";
+import { getActiveTab, rpc, sendTabMessage } from "../shared/rpc.js";
 import { applyI18nToDom, setUiLocaleOverride, t } from "../shared/i18n.js";
 
 const HISTORY_KEY = "bilingualFlowSideHistory";
 
-function rpc(method, data = {}) {
-  return new Promise((resolve, reject) => {
-    chrome.runtime.sendMessage({ namespace: "bilingualFlow", method, data }, (resp) => {
-      if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
-      else if (!resp?.ok) reject(new Error(resp?.error || "RPC error"));
-      else resolve(resp.value);
-    });
-  });
-}
-
-async function getActiveTab() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  return tab;
-}
-
 let activePort = null;
 let config = null;
 let chatMessages = [];
+let lastTranslation = "";
+let chatInFlight = false;
+let activeTabName = "translate";
 
 async function init() {
   config = await rpc("getConfig");
@@ -40,6 +30,7 @@ async function init() {
   tabBtns.forEach((btn) => {
     btn.addEventListener("click", () => {
       const target = btn.dataset.tab;
+      activeTabName = target;
       tabBtns.forEach((b) => b.classList.toggle("active", b === btn));
       panes.forEach((p) => p.classList.toggle("active", p.id === `pane-${target}`));
       if (target === "page") refreshPageTab();
@@ -63,16 +54,19 @@ async function init() {
   langSel.value = config.targetLanguage;
 
   function stopStream() {
+    chatInFlight = false;
     if (activePort) {
-      try {
-        activePort.postMessage({ type: "abort" });
-        activePort.disconnect();
-      } catch {}
+      const p = activePort;
       activePort = null;
+      try {
+        p.postMessage({ type: "abort" });
+        p.disconnect();
+      } catch {}
     }
   }
 
-  // History persistence
+  // History persistence (cap per-entry length to protect chrome.storage.local 10MB quota)
+  const MAX_HISTORY_TEXT_LEN = 4000;
   let historyItems = [];
   async function loadHistory() {
     const data = await chrome.storage.local.get(HISTORY_KEY).catch(() => ({}));
@@ -81,7 +75,13 @@ async function init() {
   }
   async function saveHistoryEntry(source, translated, to) {
     const limit = Math.max(5, Number(config.sidePanelHistoryLimit) || 20);
-    historyItems = [{ source, translated, to, at: Date.now() }, ...historyItems].slice(0, limit);
+    const entry = {
+      source: String(source || "").slice(0, MAX_HISTORY_TEXT_LEN),
+      translated: String(translated || "").slice(0, MAX_HISTORY_TEXT_LEN),
+      to,
+      at: Date.now(),
+    };
+    historyItems = [entry, ...historyItems].slice(0, limit);
     await chrome.storage.local.set({ [HISTORY_KEY]: historyItems }).catch(() => {});
     renderHistory();
   }
@@ -106,6 +106,7 @@ async function init() {
       row.append(srcDiv, outDiv);
       row.addEventListener("click", () => {
         inputText.value = item.source;
+        lastTranslation = item.translated;
         output.textContent = item.translated;
       });
       historyList.appendChild(row);
@@ -123,27 +124,48 @@ async function init() {
     if (!text) return;
     stopStream();
 
+    lastTranslation = "";
     output.textContent = "";
     statusEl.textContent = "流式生成中…";
-    activePort = chrome.runtime.connect({ name: "fetchStream" });
+    const port = chrome.runtime.connect({ name: "fetchStream" });
+    activePort = port;
+    let settled = false;
 
-    activePort.onMessage.addListener((msg) => {
+    const releasePort = () => {
+      if (activePort === port) activePort = null;
+      try { port.disconnect(); } catch {}
+    };
+
+    port.onMessage.addListener((msg) => {
+      if (activePort !== port) return;
       if (msg.type === "delta") {
-        output.textContent = msg.full;
+        lastTranslation = msg.full || "";
+        output.textContent = lastTranslation;
       } else if (msg.type === "done") {
+        settled = true;
         const result = msg.full || "";
+        lastTranslation = result;
         output.textContent = result;
         statusEl.textContent = "完成";
-        activePort = null;
+        releasePort();
         if (result) saveHistoryEntry(text, result, langSel.value);
       } else if (msg.type === "error") {
+        settled = true;
+        lastTranslation = "";
         output.textContent = `错误：${msg.error}`;
         statusEl.textContent = "失败";
-        activePort = null;
+        releasePort();
       }
     });
 
-    activePort.postMessage({
+    port.onDisconnect.addListener(() => {
+      if (activePort === port) activePort = null;
+      if (!settled) {
+        statusEl.textContent = "连接已中断";
+      }
+    });
+
+    port.postMessage({
       type: "start",
       text,
       providerId: providerSel.value,
@@ -157,21 +179,45 @@ async function init() {
     statusEl.textContent = "已中止";
   });
   document.getElementById("copyBtn").addEventListener("click", async () => {
-    await navigator.clipboard.writeText(output.textContent || "");
-    statusEl.textContent = t("common.copied");
+    if (!lastTranslation) return;
+    try {
+      await navigator.clipboard.writeText(lastTranslation);
+      statusEl.textContent = t("common.copied");
+    } catch {
+      statusEl.textContent = t("common.failed");
+    }
   });
   inputText.addEventListener("keydown", (ev) => {
     if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") startTranslate();
   });
 
-  // Glossary management
+  // Unified Glossary management (syncs directly into config.glossaries[id="quick-glossary"])
   const gList = document.getElementById("glossaryList");
   const gSource = document.getElementById("gSource");
   const gTarget = document.getElementById("gTarget");
 
+  function getQuickGlossaryEntries() {
+    const { glossaries } = buildUnifiedGlossaries(config);
+    const quick = glossaries.find((g) => g.id === QUICK_GLOSSARY_ID);
+    return quick?.entries || [];
+  }
+
+  async function saveQuickGlossaryEntries(entries) {
+    const { glossaries } = buildUnifiedGlossaries(config);
+    let quick = glossaries.find((g) => g.id === QUICK_GLOSSARY_ID);
+    if (!quick) {
+      quick = { id: QUICK_GLOSSARY_ID, name: QUICK_GLOSSARY_NAME, enabled: true, matches: [], entries: [] };
+      glossaries.unshift(quick);
+    }
+    quick.entries = entries;
+    config = await rpc("saveConfig", { glossaries, glossary: [] });
+    renderGlossary();
+  }
+
   function renderGlossary() {
     gList.textContent = "";
-    (config.glossary || []).forEach((item, idx) => {
+    const entries = getQuickGlossaryEntries();
+    entries.forEach((item, idx) => {
       const row = document.createElement("div");
       row.className = "g-item";
       const label = document.createElement("span");
@@ -180,9 +226,8 @@ async function init() {
       delBtn.className = "g-del";
       delBtn.textContent = "×";
       delBtn.addEventListener("click", async () => {
-        const next = config.glossary.filter((_, i) => i !== idx);
-        config = await rpc("saveConfig", { glossary: next });
-        renderGlossary();
+        const next = entries.filter((_, i) => i !== idx);
+        await saveQuickGlossaryEntries(next).catch(() => {});
       });
       row.append(label, delBtn);
       gList.appendChild(row);
@@ -193,12 +238,17 @@ async function init() {
     const source = gSource.value.trim();
     const target = gTarget.value.trim();
     if (!source || !target) return;
-    const next = [...(config.glossary || []), { source, target }];
-    config = await rpc("saveConfig", { glossary: next });
+    const next = [...getQuickGlossaryEntries(), { source, target }];
+    await saveQuickGlossaryEntries(next).catch(() => {});
     gSource.value = "";
     gTarget.value = "";
-    renderGlossary();
   });
+
+  // Migrate legacy flat config.glossary automatically if present
+  if (Array.isArray(config.glossary) && config.glossary.length > 0) {
+    const { glossaries } = buildUnifiedGlossaries(config);
+    config = await rpc("saveConfig", { glossaries, glossary: [] }).catch(() => config);
+  }
 
   // --- Tab 2: AI Chat & Explain Selection ---
   const chatLog = document.getElementById("chatLog");
@@ -217,43 +267,84 @@ async function init() {
 
   async function sendChat(promptText, includePageContext = false) {
     const content = promptText.trim();
-    if (!content) return;
+    if (!content || chatInFlight) return;
     stopStream();
-    chatMessages.push({ role: "user", content });
-    chatMessages.push({ role: "assistant", content: "…" });
-    renderChat();
-    statusEl.textContent = "AI 思考中…";
+    chatInFlight = true;
 
     let pageContext = "";
     if (includePageContext) {
-      const tab = await getActiveTab();
-      if (tab?.url) pageContext = `Page URL: ${tab.url}\nTitle: ${tab.title || ""}`;
+      const tab = await getActiveTab().catch(() => null);
+      if (tab?.id) {
+        const snap = await sendTabMessage(tab.id, "getPageTextSnapshot", { maxChars: 2800 });
+        if (snap.ok && snap.value?.text) {
+          pageContext = `Page URL: ${snap.value.url || tab.url || ""}\nTitle: ${snap.value.title || tab.title || ""}\n\nArticle Excerpt:\n${snap.value.text}`;
+        } else if (tab.url) {
+          pageContext = `Page URL: ${tab.url}\nTitle: ${tab.title || ""}`;
+        }
+      }
     }
 
-    activePort = chrome.runtime.connect({ name: "fetchStream" });
-    activePort.onMessage.addListener((msg) => {
-      const last = chatMessages[chatMessages.length - 1];
-      if (!last) return;
+    const requestHistory = chatMessages
+      .filter((m) => !m.ephemeral && m.content && m.content !== "…")
+      .map(({ role, content: c }) => ({ role, content: c }));
+    requestHistory.push({ role: "user", content });
+
+    chatMessages.push({ role: "user", content });
+    const assistantMsg = { role: "assistant", content: "…", ephemeral: true };
+    chatMessages.push(assistantMsg);
+    renderChat();
+    statusEl.textContent = "AI 思考中…";
+
+    const port = chrome.runtime.connect({ name: "fetchStream" });
+    activePort = port;
+    let settled = false;
+
+    const releasePort = () => {
+      chatInFlight = false;
+      if (activePort === port) activePort = null;
+      try { port.disconnect(); } catch {}
+    };
+
+    port.onMessage.addListener((msg) => {
+      if (activePort !== port) return;
       if (msg.type === "delta") {
-        last.content = msg.full;
+        assistantMsg.content = msg.full;
         renderChat();
       } else if (msg.type === "done") {
-        last.content = msg.full || "";
+        settled = true;
+        assistantMsg.content = msg.full || "";
+        assistantMsg.ephemeral = !assistantMsg.content;
         renderChat();
         statusEl.textContent = "完成";
-        activePort = null;
+        releasePort();
       } else if (msg.type === "error") {
-        last.content = `错误：${msg.error}`;
+        settled = true;
+        assistantMsg.content = `错误：${msg.error}`;
+        assistantMsg.ephemeral = true;
         renderChat();
         statusEl.textContent = "失败";
-        activePort = null;
+        releasePort();
       }
     });
 
-    activePort.postMessage({
+    port.onDisconnect.addListener(() => {
+      chatInFlight = false;
+      if (activePort === port) activePort = null;
+      if (!settled) {
+        if (assistantMsg.content === "…") {
+          assistantMsg.content = "连接已中断";
+        }
+        assistantMsg.ephemeral = true;
+        renderChat();
+        statusEl.textContent = "连接已中断";
+      }
+    });
+
+    port.postMessage({
       type: "start",
       mode: "chat",
-      messages: chatMessages.slice(0, -1),
+      providerId: providerSel.value,
+      messages: requestHistory,
       pageContext,
     });
   }
@@ -280,16 +371,18 @@ async function init() {
     }
   });
   document.getElementById("explainSelBtn").addEventListener("click", async () => {
-    const tab = await getActiveTab();
-    if (!tab?.id) return;
-    chrome.tabs.sendMessage(tab.id, { namespace: "bilingualFlow", action: "getPageStatus" }, (resp) => {
-      const sel = resp?.value?.selectedText || "";
-      if (!sel) {
-        statusEl.textContent = t("side.noSelection");
-        return;
-      }
-      sendChat(`请精准翻译并解释以下选中内容的核心语义与专业术语：\n\n${sel}`, true);
-    });
+    const tab = await getActiveTab().catch(() => null);
+    const res = await sendTabMessage(tab?.id, "getPageStatus");
+    if (!res.ok) {
+      statusEl.textContent = t("popup.toggleFailed");
+      return;
+    }
+    const sel = res.value?.selectedText || "";
+    if (!sel) {
+      statusEl.textContent = t("side.noSelection");
+      return;
+    }
+    sendChat(`请精准翻译并解释以下选中内容的核心语义与专业术语：\n\n${sel}`, true);
   });
 
   // --- Tab 3: Page Status & AI Refined Context ---
@@ -297,80 +390,103 @@ async function init() {
   const aiRefinedBody = document.getElementById("aiRefinedBody");
 
   async function refreshPageTab() {
-    const tab = await getActiveTab();
+    const tab = await getActiveTab().catch(() => null);
     if (!tab?.id) {
       pageInfo.textContent = t("side.loadFailed");
       return;
     }
-    chrome.tabs.sendMessage(tab.id, { namespace: "bilingualFlow", action: "getPageStatus" }, (resp) => {
-      if (chrome.runtime.lastError || !resp?.ok) {
-        pageInfo.textContent = "当前页面不可读（系统页或尚未加载）。";
-        aiRefinedBody.textContent = t("side.aiRefinedEmpty");
-        return;
-      }
-      const st = resp.value || {};
-      pageInfo.textContent = `${st.active ? "已开启翻译" : "原文未翻译"} · 已译 ${st.translatedCount || 0} 段 · 错误 ${st.errorCount || 0} · 引擎 ${st.providerId || config.activeProvider}`;
+    const res = await sendTabMessage(tab.id, "getPageStatus");
+    if (!res.ok) {
+      pageInfo.textContent = "当前页面不可读（系统页或尚未加载）。";
+      aiRefinedBody.textContent = t("side.aiRefinedEmpty");
+      return;
+    }
+    const st = res.value || {};
+    pageInfo.textContent = `${st.active ? "已开启翻译" : "原文未翻译"} · 已译 ${st.translatedCount || 0} 段 · 错误 ${st.errorCount || 0} · 引擎 ${st.providerId || config.activeProvider}`;
 
-      const ctx = st.articleContext;
-      aiRefinedBody.textContent = "";
-      if (!ctx || (!ctx.theme && !ctx.styleGuide && !Object.keys(ctx.terms || {}).length)) {
-        aiRefinedBody.textContent = t("side.aiRefinedEmpty");
-        return;
+    const ctx = st.articleContext;
+    aiRefinedBody.textContent = "";
+    if (!ctx || (!ctx.theme && !ctx.styleGuide && !Object.keys(ctx.terms || {}).length)) {
+      aiRefinedBody.textContent = t("side.aiRefinedEmpty");
+      return;
+    }
+    if (ctx.theme) {
+      const p = document.createElement("p");
+      p.style.color = "var(--text)";
+      p.style.fontWeight = "600";
+      p.textContent = t("side.aiRefinedTheme", { theme: ctx.theme });
+      aiRefinedBody.appendChild(p);
+    }
+    if (ctx.styleGuide) {
+      const p = document.createElement("p");
+      p.style.marginTop = "4px";
+      p.textContent = `译风指导：${ctx.styleGuide}`;
+      aiRefinedBody.appendChild(p);
+    }
+    const entries = Object.entries(ctx.terms || {});
+    if (entries.length) {
+      const title = document.createElement("div");
+      title.className = "section-title";
+      title.style.marginTop = "8px";
+      title.textContent = t("side.aiRefinedTerms", { count: entries.length });
+      aiRefinedBody.appendChild(title);
+      for (const [k, v] of entries) {
+        const row = document.createElement("div");
+        row.className = "term-row";
+        const s = document.createElement("span");
+        s.textContent = k;
+        const tSpan = document.createElement("span");
+        tSpan.style.color = "var(--primary)";
+        tSpan.style.fontWeight = "600";
+        tSpan.textContent = String(v);
+        row.append(s, tSpan);
+        aiRefinedBody.appendChild(row);
       }
-      if (ctx.theme) {
-        const p = document.createElement("p");
-        p.style.color = "var(--text)";
-        p.style.fontWeight = "600";
-        p.textContent = `主题：${ctx.theme}`;
-        aiRefinedBody.appendChild(p);
-      }
-      if (ctx.styleGuide) {
-        const p = document.createElement("p");
-        p.style.marginTop = "4px";
-        p.textContent = `译风指导：${ctx.styleGuide}`;
-        aiRefinedBody.appendChild(p);
-      }
-      const entries = Object.entries(ctx.terms || {});
-      if (entries.length) {
-        const title = document.createElement("div");
-        title.className = "section-title";
-        title.style.marginTop = "8px";
-        title.textContent = `提取专有术语 (${entries.length})`;
-        aiRefinedBody.appendChild(title);
-        for (const [k, v] of entries) {
-          const row = document.createElement("div");
-          row.className = "term-row";
-          const s = document.createElement("span");
-          s.textContent = k;
-          const tSpan = document.createElement("span");
-          tSpan.style.color = "var(--primary)";
-          tSpan.style.fontWeight = "600";
-          tSpan.textContent = String(v);
-          row.append(s, tSpan);
-          aiRefinedBody.appendChild(row);
-        }
-      }
-    });
+    }
   }
 
   document.getElementById("pageRefreshBtn").addEventListener("click", refreshPageTab);
   document.getElementById("pageToggleBtn").addEventListener("click", async () => {
-    const tab = await getActiveTab();
-    if (!tab?.id) return;
-    chrome.tabs.sendMessage(tab.id, { namespace: "bilingualFlow", action: "toggleTranslatePage" }, () => {
-      setTimeout(refreshPageTab, 300);
-    });
+    const tab = await getActiveTab().catch(() => null);
+    const res = await sendTabMessage(tab?.id, "toggleTranslatePage");
+    if (!res.ok) {
+      pageInfo.textContent = t("popup.toggleFailed");
+      return;
+    }
+    setTimeout(refreshPageTab, 300);
   });
   document.getElementById("pageImmediateBtn").addEventListener("click", async () => {
-    const tab = await getActiveTab();
-    if (!tab?.id) return;
-    chrome.tabs.sendMessage(tab.id, { namespace: "bilingualFlow", action: "immediateTranslateToEnd" }, () => {
-      setTimeout(refreshPageTab, 400);
-    });
+    const tab = await getActiveTab().catch(() => null);
+    const res = await sendTabMessage(tab?.id, "immediateTranslateToEnd");
+    if (!res.ok) {
+      pageInfo.textContent = t("popup.toggleFailed");
+      return;
+    }
+    setTimeout(refreshPageTab, 400);
+  });
+
+  chrome.tabs.onActivated?.addListener(() => {
+    if (activeTabName === "page") refreshPageTab();
+  });
+  chrome.tabs.onUpdated?.addListener((_tabId, info) => {
+    if (activeTabName === "page" && info.status === "complete") refreshPageTab();
+  });
+
+  // Live config sync when changed from Popup or Options
+  chrome.storage?.onChanged?.addListener((changes, area) => {
+    if (area !== "local" || !changes[CONFIG_STORAGE_KEY]) return;
+    config = mergeConfig(changes[CONFIG_STORAGE_KEY].newValue);
+    setUiLocaleOverride(config.uiLanguage);
+    applyI18nToDom(document);
+    if (config.activeProvider && providerSel.querySelector(`option[value="${CSS.escape(config.activeProvider)}"]`)) {
+      providerSel.value = config.activeProvider;
+    }
+    if (config.targetLanguage) langSel.value = config.targetLanguage;
+    renderGlossary();
   });
 
   renderGlossary();
   await loadHistory();
 }
 
-init();
+init().catch(() => {});

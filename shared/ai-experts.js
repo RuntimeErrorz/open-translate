@@ -189,8 +189,45 @@ export function collectActiveGlossaryEntries(config, pageUrl, matchUrlFn) {
   return entries;
 }
 
+function parseCsvTwoColumns(line) {
+  if (line.startsWith('"')) {
+    let i = 1;
+    let first = "";
+    while (i < line.length) {
+      if (line[i] === '"') {
+        if (line[i + 1] === '"') {
+          first += '"';
+          i += 2;
+          continue;
+        }
+        i += 1;
+        break;
+      }
+      first += line[i++];
+    }
+    const rest = line.slice(i).trimStart();
+    if (!rest || (rest[0] !== "," && rest[0] !== "\t")) return null;
+    const rawSecond = rest.slice(1).trim();
+    const second =
+      rawSecond.startsWith('"') && rawSecond.endsWith('"') && rawSecond.length >= 2
+        ? rawSecond.slice(1, -1).replace(/""/g, '"')
+        : rawSecond;
+    return [first.trim(), second.trim()];
+  }
+  const sepIdx = line.search(/[,\t]/);
+  if (sepIdx <= 0) return null;
+  const first = line.slice(0, sepIdx).trim();
+  const rawSecond = line.slice(sepIdx + 1).trim();
+  const second =
+    rawSecond.startsWith('"') && rawSecond.endsWith('"') && rawSecond.length >= 2
+      ? rawSecond.slice(1, -1).replace(/""/g, '"')
+      : rawSecond;
+  return [first, second.trim()];
+}
+
 export function parseGlossaryCsv(csvText) {
   const lines = String(csvText || "")
+    .replace(/^\uFEFF/, "")
     .replace(/\r\n/g, "\n")
     .split("\n")
     .map((l) => l.trim())
@@ -198,16 +235,44 @@ export function parseGlossaryCsv(csvText) {
 
   const entries = [];
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    // Handle quoted CSV cells or simple comma/tab separation
-    const m = line.match(/^"((?:[^"]|"")*)"\s*,\s*"((?:[^"]|"")*)"$/) || line.match(/^([^,\t]+)[,\t](.+)$/);
-    if (!m) continue;
-    const source = m[1].replace(/""/g, '"').trim();
-    const target = m[2].replace(/""/g, '"').trim();
+    const parsed = parseCsvTwoColumns(lines[i]);
+    if (!parsed) continue;
+    const [source, target] = parsed;
     if (i === 0 && /^(source|original|原文|术语)$/i.test(source)) continue;
     if (source && target) entries.push({ source, target });
   }
   return entries;
+}
+
+export const QUICK_GLOSSARY_ID = "quick-glossary";
+export const QUICK_GLOSSARY_NAME = "快捷术语库 (侧边栏同步)";
+
+/**
+ * Unify legacy flat `config.glossary` into a named glossary inside `config.glossaries`
+ * so SidePanel and Options operate on a single source of truth with zero data loss.
+ */
+export function buildUnifiedGlossaries(config) {
+  const existing = Array.isArray(config?.glossaries)
+    ? config.glossaries.map((g) => ({ ...g, entries: Array.isArray(g.entries) ? [...g.entries] : [] }))
+    : [];
+  const legacy = Array.isArray(config?.glossary) ? config.glossary.filter((e) => e?.source && e?.target) : [];
+  let quick = existing.find((g) => g.id === QUICK_GLOSSARY_ID);
+
+  if (legacy.length > 0) {
+    if (!quick) {
+      quick = { id: QUICK_GLOSSARY_ID, name: QUICK_GLOSSARY_NAME, enabled: true, matches: [], entries: [] };
+      existing.unshift(quick);
+    }
+    const seen = new Set(quick.entries.map((e) => e.source.toLowerCase()));
+    for (const item of legacy) {
+      const k = item.source.trim().toLowerCase();
+      if (!seen.has(k)) {
+        seen.add(k);
+        quick.entries.push({ source: item.source.trim(), target: item.target.trim() });
+      }
+    }
+  }
+  return { glossaries: existing, migrated: legacy.length > 0 };
 }
 
 export function serializeGlossaryCsv(entries) {

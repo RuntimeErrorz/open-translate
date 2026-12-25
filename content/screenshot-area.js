@@ -19,10 +19,11 @@ export class ScreenshotAreaTranslator {
     if (window !== window.top) return;
 
     document.addEventListener("keydown", (ev) => {
-      if (typeof ev?.key !== "string") return;
+      if (ev.isComposing || ev.keyCode === 229 || typeof ev?.key !== "string") return;
       const cfg = this.getConfig();
       if (!cfg?.enableScreenshotArea) return;
-      const el = document.activeElement;
+      let el = document.activeElement;
+      while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
       if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable)) return;
       const holdKey = String(cfg.screenshotHoldKey || "z").toLowerCase();
       if (ev.key.toLowerCase() === holdKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
@@ -128,11 +129,16 @@ export class ScreenshotAreaTranslator {
   }
 
   async _captureAndTranslate(bounds) {
-    this._showResultCard(bounds.left, bounds.top + bounds.height + 10, "正在截取并识别翻译选中区域...");
     try {
-      // Wait 1 frame so the translucent overlay is completely gone before captureVisibleTab
+      // Wait 2 frames so the translucent overlay is completely gone before captureVisibleTab
+      // (and NEVER render the loading card before captureVisibleTab, or it would cover the screenshot!)
+      if (this.resultHost) {
+        this.resultHost.remove();
+        this.resultHost = null;
+      }
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       const fullDataUrl = await this.rpcCall("captureVisibleTab");
+      this._showResultCard(bounds.left, bounds.top + bounds.height + 10, "正在识别并翻译选中区域...");
       const croppedUrl = await cropScreenshotDataUrl(fullDataUrl, bounds);
       const { boxes } = await this.rpcCall("translateImage", {
         dataUrl: croppedUrl,
@@ -225,8 +231,17 @@ export class ScreenshotAreaTranslator {
       host.remove();
       this.resultHost = null;
     });
-    shadow.getElementById("copyBtn").addEventListener("click", () => {
-      navigator.clipboard.writeText(text);
+    const copyBtn = shadow.getElementById("copyBtn");
+    copyBtn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(text);
+        copyBtn.textContent = "已复制";
+        setTimeout(() => {
+          copyBtn.textContent = "复制结果";
+        }, 1500);
+      } catch {
+        copyBtn.textContent = "复制失败";
+      }
     });
     document.documentElement.appendChild(host);
     this.resultHost = host;

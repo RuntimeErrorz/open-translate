@@ -291,23 +291,64 @@ try {
 
   let seq = 1;
   const pending = new Map();
+  const eventWaiters = new Map();
+  const rejectAllPending = (reason) => {
+    for (const { reject, timer } of pending.values()) {
+      clearTimeout(timer);
+      reject(new Error(reason));
+    }
+    pending.clear();
+    for (const list of eventWaiters.values()) {
+      for (const { reject, timer } of list) {
+        clearTimeout(timer);
+        reject(new Error(reason));
+      }
+    }
+    eventWaiters.clear();
+  };
+  ws.onclose = () => rejectAllPending("CDP WebSocket closed unexpectedly");
+  ws.onerror = () => rejectAllPending("CDP WebSocket error");
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
     if (msg.id && pending.has(msg.id)) {
-      const { resolve, reject } = pending.get(msg.id);
+      const { resolve, reject, timer } = pending.get(msg.id);
+      clearTimeout(timer);
       pending.delete(msg.id);
       if (msg.error) reject(new Error(msg.error.message));
       else resolve(msg.result);
+    } else if (msg.method && eventWaiters.has(msg.method)) {
+      const list = eventWaiters.get(msg.method);
+      eventWaiters.delete(msg.method);
+      for (const { resolve, timer } of list) {
+        clearTimeout(timer);
+        resolve(msg.params || {});
+      }
     }
   };
-  const cdp = (method, params = {}) =>
+  const cdp = (method, params = {}, timeoutMs = 20000) =>
     new Promise((resolve, reject) => {
       const id = seq++;
-      pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`CDP timeout on ${method}`));
+      }, timeoutMs);
+      pending.set(id, { resolve, reject, timer });
       ws.send(JSON.stringify({ id, method, params }));
+    });
+  const waitForCdpEvent = (method, timeoutMs = 10000) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const list = eventWaiters.get(method) || [];
+        eventWaiters.set(method, list.filter((w) => w.timer !== timer));
+        reject(new Error(`Timed out waiting for CDP event ${method}`));
+      }, timeoutMs);
+      const list = eventWaiters.get(method) || [];
+      list.push({ resolve, reject, timer });
+      eventWaiters.set(method, list);
     });
 
   await cdp("Runtime.enable");
+  await cdp("Page.enable");
 
   const evalScript = `(async () => {
     window.chrome = window.chrome || {};
@@ -557,8 +598,9 @@ try {
   console.log("  [OK] 9. line-clamp unlock in dual mode & clean restore");
 
   // 10. Real-Chromium Stress Gate: 180 Tailwind-style :has() rules + 180 nested inline-flex <time> cards + immediateToEnd
+  const loadStress = waitForCdpEvent("Page.loadEventFired");
   await cdp("Page.navigate", { url: `http://127.0.0.1:${port}/stress.html` });
-  await new Promise((r) => setTimeout(r, 800));
+  await loadStress;
   const stressEval = await cdp("Runtime.evaluate", {
     awaitPromise: true,
     returnByValue: true,
@@ -632,8 +674,9 @@ try {
   console.log(`  [OK] 10. Stress gate (180 :has() + 180 nested inline-flex <time>, ${st.translatedCount} nodes): walk=${st.walkMs}ms, imm=${st.immMs}ms, mode=${st.modeMs}ms, restore=${st.restoreMs}ms`);
 
   // 11. Modern Engine Parity+ Gate: shared adoptedStyleSheets (doc + Shadow DOM), batchPattern filter, & deferredRender
+  const loadModern = waitForCdpEvent("Page.loadEventFired");
   await cdp("Page.navigate", { url: `http://127.0.0.1:${port}/modern.html` });
-  await new Promise((r) => setTimeout(r, 500));
+  await loadModern;
   const modernEval = await cdp("Runtime.evaluate", {
     awaitPromise: true,
     returnByValue: true,
@@ -664,8 +707,8 @@ try {
         await new Promise((r) => setTimeout(r, 120));
 
         const shadowRoot = document.getElementById('modern-shadow-host').shadowRoot;
-        const docSheets = document.adoptedStyleSheets || [];
-        const srSheets = shadowRoot.adoptedStyleSheets || [];
+        const docSheets = Array.from(document.adoptedStyleSheets || []);
+        const srSheets = Array.from(shadowRoot.adoptedStyleSheets || []);
         const sharedSameInstance = Boolean(
           docSheets.length > 0 && srSheets.length > 0 && docSheets.some((s) => srSheets.includes(s))
         );
@@ -684,9 +727,12 @@ try {
 
         pt.restore();
         const leftovers = document.querySelectorAll('.bf-translate-wrapper, [data-bf-walked], [data-bf-translated]').length;
+        const sheetsAfterRestore = (document.adoptedStyleSheets || []).length + (shadowRoot.adoptedStyleSheets || []).length;
         return {
           styleInjectionMode: statsBeforeScroll.styleInjectionMode,
           sharedSameInstance,
+          docSheetsLen: docSheets.length,
+          srSheetsLen: srSheets.length,
           linkCount,
           skippedByPattern: statsBeforeScroll.skippedByPattern,
           metricTranslated,
@@ -696,6 +742,7 @@ try {
           deferredAfter: statsAfterScroll.deferredPending,
           offscreenMountedAfterScroll,
           leftovers,
+          sheetsAfterRestore,
         };
       })()
     `,
@@ -705,8 +752,9 @@ try {
   }
   const md = modernEval.result.value;
   assert.equal(md.styleInjectionMode, "adopted", "Should use adoptedStyleSheets in Chromium");
-  assert.equal(md.sharedSameInstance, true, "Document and Shadow DOM must share the exact same CSSStyleSheet instance");
+  assert.equal(md.sharedSameInstance, true, `Document and Shadow DOM must share the exact same CSSStyleSheet instance (${JSON.stringify(md)})`);
   assert.equal(md.linkCount, 0, "Should inject 0 <link> style tags when adoptedStyleSheets is active");
+  assert.equal(md.sheetsAfterRestore, 0, "restore() must cleanly detach adoptedStyleSheets from document and ShadowRoots");
   assert.ok(md.skippedByPattern >= 6, `batchPattern must skip >= 6 metric badges, got ${md.skippedByPattern}`);
   assert.equal(md.metricTranslated, 0, "Repetitive metric badges must remain untranslated");
   assert.equal(md.topProseTranslated, true, "Article prose must translate");

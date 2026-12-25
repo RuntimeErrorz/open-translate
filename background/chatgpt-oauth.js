@@ -354,38 +354,48 @@ export async function importCodexCliAuth(rawJson, now = Date.now()) {
   return statusFromState({ tokens });
 }
 
-export async function refreshChatgptOauthTokens(fetchImpl = fetch) {
-  const state = await readState();
-  const tokens = state.tokens;
-  if (!tokens?.refreshToken) throw new Error("Not logged in to ChatGPT.");
+let refreshInFlight = null;
 
-  const response = await fetchImpl(CODEX_OAUTH_TOKEN_URL, {
-    method: "POST",
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/x-www-form-urlencoded",
-    },
-    body: new URLSearchParams({
-      grant_type: "refresh_token",
-      refresh_token: tokens.refreshToken,
-      client_id: CODEX_OAUTH_CLIENT_ID,
-    }).toString(),
-  });
-  if (!response.ok) {
-    throw new Error(await responseMessage(response, `ChatGPT token refresh failed (HTTP ${response.status}).`));
-  }
-  const payload = await response.json();
-  const accessToken = nonEmpty(payload?.access_token);
-  if (!accessToken) throw new Error("Token refresh response missing access_token.");
-  const refreshed = {
-    accessToken,
-    refreshToken: nonEmpty(payload?.refresh_token) || tokens.refreshToken,
-    idToken: nonEmpty(payload?.id_token) || tokens.idToken,
-    tokenType: nonEmpty(payload?.token_type) || tokens.tokenType,
-    obtainedAt: Date.now(),
+export async function refreshChatgptOauthTokens(fetchImpl = fetch) {
+  if (refreshInFlight && fetchImpl === fetch) return refreshInFlight;
+  const run = async () => {
+    const state = await readState();
+    const tokens = state.tokens;
+    if (!tokens?.refreshToken) throw new Error("Not logged in to ChatGPT.");
+
+    const response = await fetchImpl(CODEX_OAUTH_TOKEN_URL, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: tokens.refreshToken,
+        client_id: CODEX_OAUTH_CLIENT_ID,
+      }).toString(),
+    });
+    if (!response.ok) {
+      throw new Error(await responseMessage(response, `ChatGPT token refresh failed (HTTP ${response.status}).`));
+    }
+    const payload = await response.json();
+    const accessToken = nonEmpty(payload?.access_token);
+    if (!accessToken) throw new Error("Token refresh response missing access_token.");
+    const refreshed = {
+      accessToken,
+      refreshToken: nonEmpty(payload?.refresh_token) || tokens.refreshToken,
+      idToken: nonEmpty(payload?.id_token) || tokens.idToken,
+      tokenType: nonEmpty(payload?.token_type) || tokens.tokenType,
+      obtainedAt: Date.now(),
+    };
+    await writeState({ tokens: refreshed });
+    return refreshed;
   };
-  await writeState({ tokens: refreshed });
-  return refreshed;
+  if (fetchImpl !== fetch) return run();
+  refreshInFlight = run().finally(() => {
+    refreshInFlight = null;
+  });
+  return refreshInFlight;
 }
 
 export async function getValidChatgptOauthTokens(fetchImpl = fetch) {
@@ -475,31 +485,41 @@ async function readCodexSseStream(response, onPartial) {
   let accumulated = "";
   let currentEvent = undefined;
 
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() ?? "";
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line) {
-        currentEvent = undefined;
-        continue;
-      }
-      if (line.startsWith("event:")) {
-        currentEvent = line.slice(6).trim();
-        continue;
-      }
-      if (!line.startsWith("data:")) continue;
-      const data = line.slice(5).trim();
-      if (data === "[DONE]") continue;
-      const delta = parseCodexSseEvent(data, currentEvent);
-      if (delta) {
-        accumulated += delta;
-        if (onPartial) onPartial(accumulated, delta);
-      }
+  const processLine = (rawLine) => {
+    const line = rawLine.trim();
+    if (!line) {
+      currentEvent = undefined;
+      return;
     }
+    if (line.startsWith("event:")) {
+      currentEvent = line.slice(6).trim();
+      return;
+    }
+    if (!line.startsWith("data:")) return;
+    const data = line.slice(5).trim();
+    if (data === "[DONE]") return;
+    const delta = parseCodexSseEvent(data, currentEvent);
+    if (delta) {
+      accumulated += delta;
+      if (onPartial) onPartial(accumulated, delta);
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? "";
+      for (const rawLine of lines) processLine(rawLine);
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const rawLine of buffer.split(/\r?\n/)) processLine(rawLine);
+    }
+  } finally {
+    reader.cancel().catch(() => {});
   }
   return accumulated.trim();
 }

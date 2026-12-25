@@ -1,20 +1,6 @@
 import { LANGUAGES, THEMES, matchUrlPattern } from "../shared/constants.js";
+import { getActiveTab, rpc, sendTabMessage } from "../shared/rpc.js";
 import { applyI18nToDom, setUiLocaleOverride, t } from "../shared/i18n.js";
-
-function rpc(method, data = {}) {
-  return new Promise((resolve, reject) => {
-    chrome.runtime.sendMessage({ namespace: "bilingualFlow", method, data }, (resp) => {
-      if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
-      else if (!resp?.ok) reject(new Error(resp?.error || "RPC error"));
-      else resolve(resp.value);
-    });
-  });
-}
-
-async function getActiveTab() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  return tab;
-}
 
 function toggleDomainInList(list = [], host, enabled) {
   const clean = Array.isArray(list) ? list.filter((item) => item !== host) : [];
@@ -96,6 +82,7 @@ async function init() {
   const tab = await getActiveTab();
   const renderPageState = (status) => {
     const active = Boolean(status?.active);
+    if (status?.area) renderArea(status.area);
     toggleBtn.classList.toggle("active", active);
     if (toggleBtnLabel) {
       toggleBtnLabel.textContent = active ? t("popup.showOriginal") : t("popup.translate");
@@ -182,72 +169,86 @@ async function init() {
     document.getElementById("neverSiteWrap")?.classList.add("disabled");
   }
 
-  const queryStatus = () => {
-    if (!tab?.id) return;
-    chrome.tabs.sendMessage(tab.id, { namespace: "bilingualFlow", action: "getPageStatus" }, (resp) => {
-      if (!chrome.runtime.lastError && resp?.ok) {
-        renderPageState(resp.value);
-      }
-    });
+  const sendTabMsg = (action) => sendTabMessage(tab?.id, action);
+
+  const queryStatus = async () => {
+    const res = await sendTabMsg("getPageStatus");
+    if (res.ok) renderPageState(res.value);
   };
   queryStatus();
 
-  toggleBtn.addEventListener("click", () => {
-    if (!tab?.id) return;
-    chrome.tabs.sendMessage(tab.id, { namespace: "bilingualFlow", action: "toggleTranslatePage" }, (resp) => {
-      if (chrome.runtime.lastError || !resp?.ok) {
-        statsText.textContent = t("popup.toggleFailed");
-        statsText.hidden = false;
-        return;
-      }
-      queryStatus();
-    });
+  toggleBtn.addEventListener("click", async () => {
+    const res = await sendTabMsg("toggleTranslatePage");
+    if (!res.ok) {
+      statsText.textContent = t("popup.toggleFailed");
+      statsText.hidden = false;
+      return;
+    }
+    queryStatus();
   });
 
-  providerSel.addEventListener("change", () => rpc("saveConfig", { activeProvider: providerSel.value }));
-  langSel.addEventListener("change", () => rpc("saveConfig", { targetLanguage: langSel.value }));
-  themeSel.addEventListener("change", () => rpc("saveConfig", { theme: themeSel.value }));
+  const saveField = async (patch) => {
+    try {
+      config = await rpc("saveConfig", patch);
+    } catch (err) {
+      statsText.textContent = err?.message || t("common.saveFailed");
+      statsText.hidden = false;
+    }
+  };
+
+  providerSel.addEventListener("change", () => saveField({ activeProvider: providerSel.value }));
+  langSel.addEventListener("change", () => saveField({ targetLanguage: langSel.value }));
+  themeSel.addEventListener("change", () => saveField({ theme: themeSel.value }));
 
   modeDual.addEventListener("click", async () => {
-    config = await rpc("saveConfig", { translationMode: "dual" });
+    await saveField({ translationMode: "dual" });
     renderMode("dual");
   });
   modeOnly.addEventListener("click", async () => {
-    config = await rpc("saveConfig", { translationMode: "translation" });
+    await saveField({ translationMode: "translation" });
     renderMode("translation");
   });
   areaAll.addEventListener("click", async () => {
-    config = await rpc("saveConfig", { translationArea: "all" });
+    await saveField({ translationArea: "all" });
     renderArea("all");
   });
   areaMain.addEventListener("click", async () => {
-    config = await rpc("saveConfig", { translationArea: "main" });
+    await saveField({ translationArea: "main" });
     renderArea("main");
   });
 
   maskBtn.addEventListener("click", async () => {
     const next = !config.translationMask;
-    config = await rpc("saveConfig", { translationMask: next });
+    await saveField({ translationMask: next });
     renderMask(next);
   });
 
-  immediateEndBtn.addEventListener("click", () => {
-    if (!tab?.id) return;
-    chrome.tabs.sendMessage(tab.id, { namespace: "bilingualFlow", action: "immediateTranslateToEnd" }, () => {
-      setTimeout(queryStatus, 350);
-    });
+  immediateEndBtn.addEventListener("click", async () => {
+    const res = await sendTabMsg("immediateTranslateToEnd");
+    if (!res.ok) {
+      statsText.textContent = t("popup.toggleFailed");
+      statsText.hidden = false;
+      return;
+    }
+    setTimeout(queryStatus, 350);
   });
 
-  document.getElementById("screenshotBtn").addEventListener("click", () => {
-    if (!tab?.id) return;
-    chrome.tabs.sendMessage(tab.id, { namespace: "bilingualFlow", action: "startScreenshotArea" }, () => {});
+  document.getElementById("screenshotBtn").addEventListener("click", async () => {
+    const res = await sendTabMsg("startScreenshotArea");
+    if (!res.ok) {
+      statsText.textContent = t("popup.toggleFailed");
+      statsText.hidden = false;
+      return;
+    }
     window.close();
   });
   document.getElementById("openSidePanel").addEventListener("click", async () => {
-    if (tab?.windowId) await chrome.sidePanel.open({ windowId: tab.windowId });
-    window.close();
+    try {
+      if (tab?.windowId) await chrome.sidePanel.open({ windowId: tab.windowId });
+      window.close();
+    } catch {}
   });
-  document.getElementById("openOptions").addEventListener("click", () => rpc("openOptions"));
+  document.getElementById("openOptions").addEventListener("click", () => rpc("openOptions").catch(() => {}));
 
   document.getElementById("shortcutsBtn").addEventListener("click", () => {
     chrome.tabs.create({ url: "chrome://extensions/shortcuts" });
@@ -257,6 +258,7 @@ async function init() {
   const clearCacheBtn = document.getElementById("clearCacheBtn");
   const clearCacheLabel = document.getElementById("clearCacheLabel");
   let confirmingClear = false;
+  let clearCacheTimer = null;
   const setClearLabel = (txt) => {
     if (clearCacheLabel) clearCacheLabel.textContent = txt;
     else clearCacheBtn.textContent = txt;
@@ -266,21 +268,31 @@ async function init() {
       const stats = await rpc("getCacheStats").catch(() => ({ entries: 0 }));
       confirmingClear = true;
       clearCacheBtn.classList.add("danger");
-      setClearLabel(`确认清空 ${stats.entries || 0} 条`);
-      setTimeout(() => {
+      setClearLabel(t("popup.clearCacheConfirm", { count: stats.entries || 0 }));
+      clearTimeout(clearCacheTimer);
+      clearCacheTimer = setTimeout(() => {
+        clearCacheTimer = null;
         confirmingClear = false;
         clearCacheBtn.classList.remove("danger");
         setClearLabel(t("popup.clearCache"));
       }, 4000);
       return;
     }
+    clearTimeout(clearCacheTimer);
+    clearCacheTimer = null;
     confirmingClear = false;
     clearCacheBtn.classList.remove("danger");
     setClearLabel(t("popup.clearCache"));
-    const res = await rpc("clearCache");
+    const res = await rpc("clearCache").catch(() => ({ clearedCount: 0 }));
     statsText.textContent = t("popup.cacheCleared", { count: res?.clearedCount || 0 });
     statsText.hidden = false;
   });
 }
 
-init();
+init().catch((err) => {
+  const statsText = document.getElementById("statsText");
+  if (statsText) {
+    statsText.textContent = err?.message || "初始化失败";
+    statsText.hidden = false;
+  }
+});

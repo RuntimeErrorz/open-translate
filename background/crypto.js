@@ -96,11 +96,43 @@ export async function decryptSecret(encoded, password) {
   return new TextDecoder().decode(plainBuf);
 }
 
+export const PROVIDER_SECRET_FIELDS = Object.freeze([
+  "apiKey",
+  "secretKey",
+  "accessKeySecret",
+  "clientSecret",
+  "token",
+  "headersJson",
+]);
+
+function isNonDefaultSecret(field, val) {
+  if (typeof val !== "string") return false;
+  const trimmed = val.trim();
+  if (!trimmed) return false;
+  if (field === "headersJson" && trimmed === "{}") return false;
+  return true;
+}
+
+export function hasEncryptedSecrets(config) {
+  for (const provider of Object.values(config?.providers || {})) {
+    if (!provider || typeof provider !== "object") continue;
+    for (const field of PROVIDER_SECRET_FIELDS) {
+      if (typeof provider[field] === "string" && provider[field].startsWith(PREFIX)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export async function encryptConfigSecrets(config, password) {
   const clone = structuredClone(config);
   for (const provider of Object.values(clone.providers || {})) {
-    if (provider?.apiKey) {
-      provider.apiKey = await encryptSecret(provider.apiKey, password);
+    if (!provider || typeof provider !== "object") continue;
+    for (const field of PROVIDER_SECRET_FIELDS) {
+      if (isNonDefaultSecret(field, provider[field])) {
+        provider[field] = await encryptSecret(provider[field], password);
+      }
     }
   }
   return clone;
@@ -109,8 +141,11 @@ export async function encryptConfigSecrets(config, password) {
 export async function decryptConfigSecrets(config, password) {
   const clone = structuredClone(config);
   for (const provider of Object.values(clone.providers || {})) {
-    if (provider?.apiKey?.startsWith(PREFIX)) {
-      provider.apiKey = await decryptSecret(provider.apiKey, password);
+    if (!provider || typeof provider !== "object") continue;
+    for (const field of PROVIDER_SECRET_FIELDS) {
+      if (typeof provider[field] === "string" && provider[field].startsWith(PREFIX)) {
+        provider[field] = await decryptSecret(provider[field], password);
+      }
     }
   }
   return clone;

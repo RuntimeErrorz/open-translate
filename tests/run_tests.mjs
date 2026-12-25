@@ -675,7 +675,9 @@ assert.equal(
   englishSearchUrl(gPage, new URL("https://www.google.com/search?q=x&start=10"), "distributed consensus"),
   "https://www.google.com/search?q=distributed+consensus&hl=en"
 );
+console.log("   OK");
 
+console.log("16. Testing auto-translate whitelist & overlapping selector boundary guards...");
 // Auto-translate whitelist must override <html lang="zh-CN"> UI localization (e.g. X / YouTube / Reddit)
 const { shouldAutoTranslatePage } = await import("../content/main.js");
 const autoCfg = mergeConfig({
@@ -715,7 +717,9 @@ assert.equal(pickedOverlap.length, 1);
 commentParent.setAttribute("data-bf-walked", "1");
 const nestedWalkedPicked = await collectTranslatableElementsAsync(childSpan, overlapRule, "zh-CN");
 assert.equal(nestedWalkedPicked.length, 0);
+console.log("   OK");
 
+console.log("17. Testing globalStyles, likePreSelectors, scheduler, & InputBox toggle...");
 // Global styles / initialGlobalAttributes / likePreSelectors / idle scheduler / InputBox master toggle
 const { isPreLikeElement, yieldToHostScheduler } = await import("../content/dom-walker.js");
 const { InputBoxTranslator } = await import("../content/input-translator.js");
@@ -1725,7 +1729,7 @@ console.log("21. Whole-page vs main-area area semantics, rule precedence, & Redd
     assert.equal(validateSiteRules({ matches: ["example.com"], translationArea: "invalid" }).ok, false);
 
     const optionsHtml = fs.readFileSync(path.join(ROOT, "options", "options.html"), "utf8");
-    assert.ok(optionsHtml.includes('<span class="nav-label">站点规则</span>'));
+    assert.ok(/<span class="nav-label"[^>]*>站点规则<\/span>/.test(optionsHtml));
     assert.equal(optionsHtml.includes("站点规则 (650+)"), false);
     assert.ok(optionsHtml.includes('id="wholePageDomains"'));
     assert.ok(optionsHtml.includes('id="mainAreaDomains"'));
@@ -2999,6 +3003,273 @@ console.log("29. Testing batchPattern, skipIgnoreSelectors, contentVisibilityAut
     validateSiteRules({ matches: ["example.com"], skipIgnoreSelectors: [".ok"], mutationExcludeContainsSelectors: [".spinner"] }).ok,
     true,
   );
+  console.log("   OK");
+}
+
+// 30. Audit regression suite: all-secret encryption, XSS static guards, Chinese pair skip,
+//     full glossary/model variant hash, BOM/mixed CSV, fuzzy PII restore, custom-http security, Space/Plus shortcuts
+console.log("30. Testing audit security, crypto, CSV, PII, variant, Chinese pair, & UI contract fixes...");
+{
+  const { encryptConfigSecrets, decryptConfigSecrets, hasEncryptedSecrets } = await import("../background/crypto.js");
+  const { translateWithMtProvider } = await import("../background/mt-providers.js");
+  const { computeTranslationVariant } = await import("../background/providers.js");
+  const { mergeConfig } = await import("../shared/constants.js");
+  const { parseGlossaryCsv } = await import("../shared/ai-experts.js");
+  const { restorePiiText } = await import("../shared/pii-guard.js");
+  const { t } = await import("../shared/i18n.js");
+  const { isAlreadyTargetLanguage } = await import("../content/dom-walker.js");
+  const { matchesShortcut } = await import("../content/main.js");
+
+  // 1. All provider secrets encrypted & decrypted (not just apiKey)
+  const secretCfg = mergeConfig({
+    providers: {
+      openai: { apiKey: "sk-test-123" },
+      volcengine: { accessKeyId: "ak", secretKey: "volc-sec" },
+      aliyun: { accessKeyId: "ak", accessKeySecret: "ali-sec" },
+      papago: { clientId: "cid", clientSecret: "papago-sec" },
+      caiyun: { token: "caiyun-tok" },
+      "custom-http": { url: "https://example.com/t", headersJson: '{"Authorization":"Bearer xyz"}' },
+    },
+  });
+  const encAll = await encryptConfigSecrets(secretCfg, "audit-pass-2026");
+  assert.equal(hasEncryptedSecrets(encAll), true);
+  assert.ok(encAll.providers.volcengine.secretKey.startsWith("bf_aes_"));
+  assert.ok(encAll.providers.aliyun.accessKeySecret.startsWith("bf_aes_"));
+  assert.ok(encAll.providers.papago.clientSecret.startsWith("bf_aes_"));
+  assert.ok(encAll.providers.caiyun.token.startsWith("bf_aes_"));
+  assert.ok(encAll.providers["custom-http"].headersJson.startsWith("bf_aes_"));
+  const decAll = await decryptConfigSecrets(encAll, "audit-pass-2026");
+  assert.equal(decAll.providers.volcengine.secretKey, "volc-sec");
+  assert.equal(decAll.providers.aliyun.accessKeySecret, "ali-sec");
+  assert.equal(decAll.providers.papago.clientSecret, "papago-sec");
+  assert.equal(decAll.providers.caiyun.token, "caiyun-tok");
+  assert.equal(decAll.providers["custom-http"].headersJson, '{"Authorization":"Bearer xyz"}');
+  assert.equal(hasEncryptedSecrets(decAll), false);
+
+  // 2. mergeConfig prototype pollution protection
+  const polluted = JSON.parse('{"__proto__":{"polluted":true},"targetLanguage":"ja"}');
+  const mergedSafe = mergeConfig(polluted);
+  assert.equal(({}).polluted, undefined);
+  assert.equal(mergedSafe.targetLanguage, "ja");
+
+  // 3. parseGlossaryCsv handles UTF-8 BOM + mixed quoted/unquoted commas
+  const csvWithBom = '\uFEFFsource,target\r\n"Hello, world",你好世界\r\nAPI,"接口, 端点"\r\n"A ""B""","甲 ""乙"""';
+  const parsedBom = parseGlossaryCsv(csvWithBom);
+  assert.equal(parsedBom.length, 3);
+  assert.deepEqual(parsedBom[0], { source: "Hello, world", target: "你好世界" });
+  assert.deepEqual(parsedBom[1], { source: "API", target: "接口, 端点" });
+  assert.deepEqual(parsedBom[2], { source: 'A "B"', target: '甲 "乙"' });
+
+  // 4. restorePiiText tolerates spacing, case, and full-width brackets
+  const restoredFuzzy = restorePiiText(
+    "请联系 【【 pii_email_0 】】 或 [[ PII_KEY_1 ]]",
+    [
+      { placeholder: "[[PII_EMAIL_0]]", original: "a@b.com" },
+      { placeholder: "[[PII_KEY_1]]", original: "sk-1234567890abcdef" },
+    ],
+  );
+  assert.equal(restoredFuzzy, "请联系 a@b.com 或 sk-1234567890abcdef");
+
+  // 5. isAlreadyTargetLanguage does not skip Chinese when directional zh-CN -> zh-TW pair is configured
+  assert.equal(
+    isAlreadyTargetLanguage("这是一段简体中文段落，需要转换为繁体中文", "zh-TW", []),
+    true,
+  );
+  assert.equal(
+    isAlreadyTargetLanguage("这是一段简体中文段落，需要转换为繁体中文", "zh-TW", [{ from: "zh-CN", to: "zh-TW" }]),
+    false,
+  );
+
+  // 6. computeTranslationVariant hashes full glossary beyond 120 chars & differentiates LLM models
+  const longGlossaryA = Array.from({ length: 15 }, (_, i) => ({ source: `TermNumber_${i}`, target: `术语编号_${i}` }));
+  const longGlossaryB = longGlossaryA.map((item, i) => (i === 14 ? { ...item, target: "术语修改_14" } : item));
+  const cfgA = mergeConfig({ activeProvider: "openai", glossary: longGlossaryA });
+  const cfgB = mergeConfig({ activeProvider: "openai", glossary: longGlossaryB });
+  assert.notEqual(
+    computeTranslationVariant(cfgA, "https://example.com", null, "openai"),
+    computeTranslationVariant(cfgB, "https://example.com", null, "openai"),
+  );
+  const cfgModel2 = mergeConfig({ activeProvider: "openai", providers: { openai: { model: "gpt-4o" } } });
+  assert.notEqual(
+    computeTranslationVariant(mergeConfig({ activeProvider: "openai" }), "https://example.com", null, "openai"),
+    computeTranslationVariant(cfgModel2, "https://example.com", null, "openai"),
+  );
+
+  // 7. custom-http rejects non-http(s) URLs
+  await assert.rejects(
+    () => translateWithMtProvider("custom-http", { type: "custom-http", url: "file:///etc/passwd" }, ["hi"]),
+    /http or https/i,
+  );
+
+  // 8. matchesShortcut supports Space & Plus
+  assert.equal(matchesShortcut({ altKey: true, ctrlKey: false, shiftKey: false, metaKey: false, code: "Space", key: " " }, "Alt+Space"), true);
+  assert.equal(matchesShortcut({ altKey: false, ctrlKey: true, shiftKey: false, metaKey: false, code: "NumpadAdd", key: "+" }, "Ctrl+Plus"), true);
+
+  // 9. i18n side.loadFailed exists in all locales & options.js contains zero unsafe innerHTML templates
+  for (const loc of ["zh-CN", "zh-TW", "en", "ja"]) {
+    assert.notEqual(t("side.loadFailed", {}, loc), "side.loadFailed");
+  }
+  const optionsSrc = fs.readFileSync(path.join(ROOT, "options/options.js"), "utf8");
+  assert.equal(/\.innerHTML\s*=\s*`/.test(optionsSrc), false, "options.js must not interpolate template literals into innerHTML");
+  assert.equal(/out\.innerHTML\s*=/.test(optionsSrc), false, "options.js must not assign remote test results to innerHTML");
+  const dnrRules = JSON.parse(fs.readFileSync(path.join(ROOT, "rules/local_llm_cors.json"), "utf8"));
+  for (const rule of dnrRules.filter((r) => r.id === 1 || r.id === 2)) {
+    assert.ok(Array.isArray(rule.condition.requestDomains), "DNR local LLM CORS rule must restrict requestDomains");
+    assert.ok(rule.condition.requestDomains.includes("127.0.0.1"));
+  }
+  console.log("   OK");
+}
+
+// 31. Architectural & Reference Parity Upgrades:
+//     SW rule offloading, match_origin_as_fallback, declarative search, strict validator warnings,
+//     pooled cache Map fallback, AIMD 429 PermitGate, default LLM refusals + sameTextFallback,
+//     unified glossary migration, vertical writing-mode & element-scoped styles, modular Options UI
+console.log("31. Testing SW rule offloading, AIMD PermitGate, cache fallback, refusals/sameTextFallback, & modular Options...");
+{
+  const { getGeneratedRulesForUrl, getBuiltinRulesSummary, resolveMergedSiteRule } = await import("../shared/site-rules.js");
+  const { resolveMergedSiteRuleWithGenerated, validateSiteRules } = await import("../shared/site-rules-core.js");
+  const { PermitGate } = await import("../background/permit-gate.js");
+  const { queryParagraphCacheBatch, setParagraphCacheBatch, getCacheStats, clearAllCache } = await import("../background/cache.js");
+  const { DEFAULT_REFUSAL_PATTERNS, translateTextsWithMeta } = await import("../background/providers.js");
+  const { buildUnifiedGlossaries, QUICK_GLOSSARY_ID } = await import("../shared/ai-experts.js");
+  const { getSearchPage, englishSearchUrl } = await import("../content/search-enhancement.js");
+  const { mergeConfig } = await import("../shared/constants.js");
+
+  // 1. manifest match_origin_as_fallback & content-side 230KB corpus elimination
+  const mf = JSON.parse(fs.readFileSync(path.join(ROOT, "manifest.json"), "utf8"));
+  assert.equal(mf.content_scripts[0].match_origin_as_fallback, true);
+  assert.equal(mf.web_accessible_resources[0].resources.includes("shared/builtin-rules-generated.js"), false);
+  const constantsSrc = fs.readFileSync(path.join(ROOT, "shared/constants.js"), "utf8");
+  assert.equal(constantsSrc.includes("builtin-rules-generated"), false);
+  assert.equal(constantsSrc.includes('from "./site-rules.js"'), false);
+
+  // 2. SW-offloaded generated rule slice matches full corpus identically
+  const fullSummary = getBuiltinRulesSummary();
+  assert.ok(fullSummary.total >= 650, `Expected 650+ total rules, got ${fullSummary.total}`);
+  const ghSlice = getGeneratedRulesForUrl("https://github.com/org/repo");
+  assert.ok(ghSlice.length < 80, `SW rule slice must stay tiny (<80), got ${ghSlice.length}`);
+  const mergedFromSlice = resolveMergedSiteRuleWithGenerated("https://github.com/org/repo", ghSlice);
+  const mergedFromFull = resolveMergedSiteRule("https://github.com/org/repo");
+  assert.deepEqual(mergedFromSlice.selectors, mergedFromFull.selectors);
+  assert.deepEqual(mergedFromSlice.excludeSelectors, mergedFromFull.excludeSelectors);
+
+  // 3. validateSiteRules flags misspelled/unknown keys as warnings (and errors in strict mode)
+  const typoCheck = validateSiteRules({ matches: ["example.com"], exludeSelectors: [".nav"] });
+  assert.equal(typoCheck.ok, true);
+  assert.ok(typoCheck.warnings.some((w) => w.includes("exludeSelectors")));
+  const strictCheck = validateSiteRules({ matches: ["example.com"], exludeSelectors: [".nav"] }, { strict: true });
+  assert.equal(strictCheck.ok, false);
+
+  // 4. Declarative search enhancement supports Google/Bing/DDG + custom rule, zero hardcoded domains in search-enhancement.js
+  const searchSrc = fs.readFileSync(path.join(ROOT, "content/search-enhancement.js"), "utf8");
+  assert.equal(/bing\.com|duckduckgo\.com|google\\\./i.test(searchSrc), false, "search-enhancement.js must not hardcode search domains");
+  assert.equal(getSearchPage("https://www.bing.com/search?q=%E4%BD%A0%E5%A5%BD")?.engine, "bing");
+  assert.equal(getSearchPage("https://duckduckgo.com/?q=%E4%BD%A0%E5%A5%BD")?.engine, "duckduckgo");
+  const customSearch = getSearchPage("https://search.example.org/find?kw=test", {
+    customRules: [{
+      matches: ["search.example.org"],
+      searchEnhancement: { engine: "custom-se", paths: ["/find"], queryParam: "kw", setParams: { lang: "en" }, deleteParams: ["p"] },
+    }],
+  });
+  assert.equal(customSearch?.engine, "custom-se");
+  assert.equal(
+    englishSearchUrl(customSearch, "https://search.example.org/find?kw=test&p=2", "hello"),
+    "https://search.example.org/find?kw=hello&lang=en",
+  );
+
+  // 5. Cache in-memory fallback when indexedDB is unavailable
+  await clearAllCache();
+  await setParagraphCacheBatch({
+    service: "mock",
+    from: "en",
+    to: "zh-CN",
+    variant: "v1",
+    entries: [{ text: "Hello cache", translatedText: "你好缓存" }],
+  });
+  const [cacheHit] = await queryParagraphCacheBatch({
+    service: "mock",
+    from: "en",
+    to: "zh-CN",
+    variant: "v1",
+    texts: ["Hello cache"],
+  });
+  assert.equal(cacheHit?.translatedText, "你好缓存");
+  assert.ok((await getCacheStats()).entries >= 1);
+  await clearAllCache();
+  assert.equal((await getCacheStats()).entries, 0);
+
+  // 6. AIMD 429 PermitGate halves concurrency & recovers on 3 successes
+  const aimdGate = new PermitGate();
+  const o1 = await aimdGate.acquire("svc-aimd", { limit: 4 });
+  aimdGate.release("svc-aimd", o1);
+  aimdGate.reportRateLimit("svc-aimd", 500);
+  let snap = aimdGate.snapshot().find((b) => b.key === "svc-aimd");
+  assert.equal(snap.effectiveLimit, 2);
+  assert.ok(snap.cooldownMs > 0);
+  aimdGate.reportSuccess("svc-aimd");
+  aimdGate.reportSuccess("svc-aimd");
+  aimdGate.reportSuccess("svc-aimd");
+  snap = aimdGate.snapshot().find((b) => b.key === "svc-aimd");
+  assert.equal(snap.effectiveLimit, 3);
+
+  // 7. Default LLM refusal detection + sameTextFallback partial recovery
+  assert.ok(DEFAULT_REFUSAL_PATTERNS.length >= 4);
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => ({
+      ok: true,
+      headers: { get: () => "application/json" },
+      json: async () => ({ choices: [{ message: { content: "I'm sorry, I cannot translate this content." } }] }),
+    });
+    const refusalCfg = mergeConfig({
+      providers: {
+        openai: { apiKey: "sk-test", fallbackService: "mock", stream: false },
+      },
+    });
+    const refusedRes = await translateTextsWithMeta(["Hello world"], refusalCfg, { providerId: "openai", to: "zh-CN" });
+    assert.equal(refusedRes.providerId, "mock", "Default refusal pattern must trigger fallbackService");
+
+    // sameTextFallback: item 0 translated, item 1 echoed verbatim -> only item 1 recovered via mock fallback
+    globalThis.fetch = async () => ({
+      ok: true,
+      headers: { get: () => "application/json" },
+      json: async () => ({
+        choices: [{
+          message: {
+            content: "第一段正常译文。\n%%%\nThis second English sentence was echoed verbatim without translation.",
+          },
+        }],
+      }),
+    });
+    const echoRes = await translateTextsWithMeta(
+      ["First paragraph.", "This second English sentence was echoed verbatim without translation."],
+      refusalCfg,
+      { providerId: "openai", to: "zh-CN" },
+    );
+    assert.equal(echoRes.translations[0], "第一段正常译文。");
+    assert.ok(echoRes.translations[1].startsWith("[zh-CN]"), "Echoed paragraph must be recovered by fallbackService");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 8. Unified glossary migration
+  const unified = buildUnifiedGlossaries({
+    glossary: [{ source: "LLM", target: "大语言模型" }, { source: "RAG", target: "检索增强" }],
+    glossaries: [{ id: QUICK_GLOSSARY_ID, name: "快捷术语库", enabled: true, matches: [], entries: [{ source: "LLM", target: "大语言模型" }] }],
+  });
+  assert.equal(unified.migrated, true);
+  assert.equal(unified.glossaries[0].entries.length, 2);
+
+  // 9. Element-scoped styles, vertical writing-mode, DNR MT rules, and modular options XSS guard
+  const cssText = fs.readFileSync(path.join(ROOT, "content/styles.css"), "utf8");
+  assert.ok(cssText.includes(".bf-vertical-block-wrapper"), "styles.css must include vertical writing-mode support");
+  assert.ok(cssText.includes('.bf-translate-wrapper[data-bf-theme="background"]'), "styles.css must include element-scoped background theme");
+  const dnrAll = JSON.parse(fs.readFileSync(path.join(ROOT, "rules/local_llm_cors.json"), "utf8"));
+  assert.ok(dnrAll.some((r) => r.condition.urlFilter.includes("transmart.qq.com")));
+  for (const modName of ["options/options.js", "options/providers-ui.js", "options/experts-ui.js", "options/backup-ui.js"]) {
+    const src = fs.readFileSync(path.join(ROOT, modName), "utf8");
+    assert.equal(/\.innerHTML\s*=/.test(src), false, `${modName} must not use innerHTML`);
+  }
   console.log("   OK");
 }
 

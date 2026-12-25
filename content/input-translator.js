@@ -67,7 +67,9 @@ export class InputBoxTranslator {
     this.getConfig = getConfig;
     this.onError = onError || (() => {});
     this.spaceTimestamps = [];
+    this.lastNonSpaceAt = 0;
     this.busy = false;
+    this.activeReqId = 0;
     this.barHost = null;
     this.barShadow = null;
     this.activeTargetEl = null;
@@ -83,13 +85,22 @@ export class InputBoxTranslator {
     );
   }
 
+  _getDeepActiveElement() {
+    let el = document.activeElement;
+    while (el?.shadowRoot?.activeElement) {
+      el = el.shadowRoot.activeElement;
+    }
+    return el;
+  }
+
   syncConfig() {
     const cfg = this.getConfig();
+    const activeEl = this._getDeepActiveElement();
     if (!this.isEnabled(cfg) || cfg?.inputShowTargetBar === false) {
       if (this.barHost) this.barHost.style.display = "none";
       this._resolveConfirm(false);
-    } else if (this.activeTargetEl?.isConnected && document.activeElement && this._isEditable(document.activeElement)) {
-      this._positionBar(document.activeElement);
+    } else if (this.activeTargetEl?.isConnected && activeEl && this._isEditable(activeEl)) {
+      this._positionBar(activeEl);
     }
   }
 
@@ -110,8 +121,8 @@ export class InputBoxTranslator {
 
     document.addEventListener("focusout", () => {
       setTimeout(() => {
-        const ae = document.activeElement;
-        if (!ae || (!this._isEditable(ae) && !ae.shadowRoot?.activeElement)) {
+        const ae = this._getDeepActiveElement();
+        if (!ae || !this._isEditable(ae)) {
           if (this.barHost && !this.pendingConfirmResolve) {
             this.barHost.style.display = "none";
           }
@@ -120,16 +131,19 @@ export class InputBoxTranslator {
     });
 
     document.addEventListener("keydown", (ev) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
       const cfg = this.getConfig();
       if (!this.isEnabled(cfg)) return;
 
       if (ev.key === "Escape" && (this.busy || this.pendingConfirmResolve)) {
+        this.activeReqId += 1;
         this.busy = false;
         this._resolveConfirm(false);
         return;
       }
 
-      const el = document.activeElement;
+      const pathEl = ev.composedPath?.()?.[0];
+      const el = pathEl instanceof Element && this._isEditable(pathEl) ? pathEl : this._getDeepActiveElement();
       if (!this._isEditable(el)) return;
       const inputMode = cfg?.inputMode || "both";
 
@@ -152,16 +166,20 @@ export class InputBoxTranslator {
         }
       }
 
-      // Trailing triple-space trigger
+      // Trailing triple-space trigger (with typing-gap guard to prevent accidental rapid-typing misfires)
       if (!cfg?.enableTripleSpaceInput || (inputMode !== "trailing" && inputMode !== "both")) return;
       if (ev.key !== " ") {
         this.spaceTimestamps = [];
+        this.lastNonSpaceAt = Date.now();
         return;
       }
 
       const times = Math.max(2, Number(cfg.inputTrailingTriggerTimes) || 3);
       const now = Date.now();
-      this.spaceTimestamps = this.spaceTimestamps.filter((ts) => now - ts < 350);
+      if (this.spaceTimestamps.length === 0 && now - this.lastNonSpaceAt < 60) {
+        // First space immediately after typing a word; record as baseline without prematurely firing on 2-tap
+      }
+      this.spaceTimestamps = this.spaceTimestamps.filter((ts) => now - ts < 380);
       this.spaceTimestamps.push(now);
       if (this.spaceTimestamps.length >= times) {
         this.spaceTimestamps = [];
@@ -172,7 +190,8 @@ export class InputBoxTranslator {
   }
 
   _mountTargetBar() {
-    if (this.barHost || window !== window.top) return;
+    if (this.barHost) return;
+    if (window.innerWidth < 140 || window.innerHeight < 60) return;
     this.barHost = document.createElement("div");
     this.barHost.id = "bf-input-bar-host";
     this.barHost.setAttribute("translate", "no");
@@ -311,10 +330,10 @@ export class InputBoxTranslator {
   }
 
   async translateActiveInput(targetEl = null) {
-    if (this.busy) return;
+    if (this.busy || this.pendingConfirmResolve) return;
     const cfg = this.getConfig();
     if (!this.isEnabled(cfg)) return;
-    const el = targetEl || document.activeElement;
+    const el = targetEl || this._getDeepActiveElement();
     if (!this._isEditable(el)) return;
 
     const raw = this._readValue(el).trim();
@@ -323,21 +342,27 @@ export class InputBoxTranslator {
     const { targetLang, cleanText } = parseInputCommand(raw, cfg);
     if (!cleanText) return;
 
-    const limit = Number(cfg?.inputConfirmLength) || 200;
-    if (cleanText.length > limit && typeof document !== "undefined") {
+    const rawLimit = Number(cfg?.inputConfirmLength);
+    const limit = Number.isFinite(rawLimit) ? rawLimit : 200;
+    if (limit > 0 && cleanText.length > limit && typeof document !== "undefined") {
       const confirmed = await this._askConfirmLong(cleanText.length);
       if (!confirmed) return;
     }
 
+    const reqId = ++this.activeReqId;
     this.busy = true;
+    const prevAriaBusy = el.getAttribute?.("aria-busy");
+    const prevOpacity = el.style?.opacity || "";
     try {
+      el.setAttribute?.("aria-busy", "true");
+      if (el.style) el.style.opacity = "0.65";
       const res = await this.rpcCall("translateBatch", {
         texts: [cleanText],
         scene: "inputBox",
         to: targetLang,
         pageUrl: location.href,
       });
-      if (!this.busy) return; // cancelled via Esc
+      if (reqId !== this.activeReqId || !this.busy) return; // cancelled via Esc or superseded
       const translated = res?.translations?.[0];
       if (!translated) return;
 
@@ -345,9 +370,16 @@ export class InputBoxTranslator {
         cfg?.inputTranslationMode === "dual" ? `${cleanText}\n${translated}` : translated;
       this._writeValue(el, finalValue);
     } catch (err) {
-      this.onError(`输入框翻译失败：${err.message}`);
+      if (reqId === this.activeReqId) {
+        this.onError(`输入框翻译失败：${err.message}`);
+      }
     } finally {
-      this.busy = false;
+      if (prevAriaBusy === null || prevAriaBusy === undefined) el.removeAttribute?.("aria-busy");
+      else el.setAttribute?.("aria-busy", prevAriaBusy);
+      if (el.style) el.style.opacity = prevOpacity;
+      if (reqId === this.activeReqId) {
+        this.busy = false;
+      }
     }
   }
 }

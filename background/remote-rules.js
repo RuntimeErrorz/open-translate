@@ -80,16 +80,21 @@ export async function getActiveRemoteRules(config) {
   return fresh.rules || [];
 }
 
+export async function syncRemoteRulesAlarm(config) {
+  if (!globalThis.chrome?.alarms) return;
+  if (config?.remoteRules?.enabled && config?.remoteRules?.url) {
+    const periodInMinutes = Math.max(60, (Number(config.remoteRules.refreshHours) || 24) * 60);
+    await chrome.alarms.create(REMOTE_RULES_ALARM, { periodInMinutes });
+  } else {
+    await chrome.alarms.clear(REMOTE_RULES_ALARM);
+  }
+}
+
 export function registerRemoteRulesScheduler(getConfig) {
   if (!globalThis.chrome?.alarms) return () => {};
   const ensureAlarm = async () => {
     const cfg = await getConfig();
-    if (cfg?.remoteRules?.enabled && cfg?.remoteRules?.url) {
-      const periodInMinutes = Math.max(60, (Number(cfg.remoteRules.refreshHours) || 24) * 60);
-      await chrome.alarms.create(REMOTE_RULES_ALARM, { periodInMinutes });
-    } else {
-      await chrome.alarms.clear(REMOTE_RULES_ALARM);
-    }
+    await syncRemoteRulesAlarm(cfg);
   };
   const onAlarm = async (alarm) => {
     if (alarm?.name === REMOTE_RULES_ALARM) {

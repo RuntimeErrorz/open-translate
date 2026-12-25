@@ -16,9 +16,10 @@ import {
   mergeConfig,
   resolveMergedSiteRule,
 } from "../shared/constants.js";
+import { rpc as rpcCall } from "../shared/rpc.js";
 import { setUiLocaleOverride } from "../shared/i18n.js";
 import { detectPageLanguage, isSameLang } from "../shared/lang.js";
-import { matchUrlPattern } from "../shared/site-rules.js";
+import { matchUrlPattern } from "../shared/site-rules-core.js";
 import { PageTranslator } from "./translator.js";
 import { resolveHoverTranslatableElement } from "./dom-walker.js";
 import { UiOverlay } from "./ui-overlay.js";
@@ -50,6 +51,12 @@ export function matchesShortcut(ev, combo) {
 
   const code = String(ev.code || "").toLowerCase();
   const key = String(ev.key || "").toLowerCase();
+  if (keyPart === "space") {
+    return code === "space" || key === " ";
+  }
+  if (keyPart === "plus") {
+    return key === "+" || code === "numpadadd";
+  }
   if (keyPart.length === 1 && /^[a-z]$/.test(keyPart)) {
     return code === `key${keyPart}` || key === keyPart;
   }
@@ -59,25 +66,12 @@ export function matchesShortcut(ev, combo) {
   return key === keyPart || code === keyPart;
 }
 
-function rpcCall(method, data = {}) {
-  return new Promise((resolve, reject) => {
-    chrome.runtime.sendMessage({ namespace: "bilingualFlow", method, data }, (resp) => {
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
-      } else if (!resp?.ok) {
-        reject(new Error(resp?.error || "RPC call failed"));
-      } else {
-        resolve(resp.value);
-      }
-    });
-  });
-}
-
-export function shouldAutoTranslatePage(href, config, doc = globalThis.document, remoteRules = []) {
+export function shouldAutoTranslatePage(href, config, doc = globalThis.document, remoteRules = [], generatedRules = []) {
   if (!config || config.enabled === false) return false;
   if (matchUrlPattern(href, config.userBlockUrls)) return false;
 
   const rule = resolveMergedSiteRule(href, {
+    generatedRules,
     customRules: config.customSiteRules || [],
     remoteRules,
     doc,
@@ -112,15 +106,17 @@ export async function runContentMain() {
   if (initialized) return;
   initialized = true;
 
-  let config = await rpcCall("getConfig").catch(() => mergeConfig(null));
+  const bootstrap = await rpcCall("getFrameBootstrap", { pageUrl: location.href }).catch(() => null);
+  let config = bootstrap?.config ? mergeConfig(bootstrap.config) : await rpcCall("getConfig").catch(() => mergeConfig(null));
   setUiLocaleOverride(config.uiLanguage);
-  const remoteRules = await rpcCall("getRemoteRules").catch(() => []);
+  let remoteRules = Array.isArray(bootstrap?.remoteRules) ? bootstrap.remoteRules : await rpcCall("getRemoteRules").catch(() => []);
+  let generatedRules = Array.isArray(bootstrap?.generatedRules) ? bootstrap.generatedRules : [];
   const getConfig = () => config;
   let directHoverActive = Boolean(config.hoverDirectMode);
 
   const screenshotTool = new ScreenshotAreaTranslator(rpcCall, getConfig);
   const selectionTool = new SelectionTranslator(rpcCall, getConfig);
-  const searchTool = new SearchEnhancement(rpcCall, getConfig);
+  const searchTool = new SearchEnhancement(rpcCall, getConfig, () => ({ remoteRules, generatedRules }));
 
   const syncUi = (translator) => {
     ui.setState({
@@ -183,6 +179,7 @@ export async function runContentMain() {
   const canTranslateInFrame = () => {
     if (window === window.top) return true;
     const rule = resolveMergedSiteRule(location.href, {
+      generatedRules,
       customRules: config.customSiteRules || [],
       remoteRules,
       doc: document,
@@ -203,7 +200,7 @@ export async function runContentMain() {
         ? await rpcCall("queryTabFrameState").catch(() => null)
         : null;
     const inheritTopActive = Boolean(topFrameState?.active === true);
-    if (!inheritTopActive && !shouldAutoTranslatePage(location.href, config, document, remoteRules)) {
+    if (!inheritTopActive && !shouldAutoTranslatePage(location.href, config, document, remoteRules, generatedRules)) {
       return;
     }
 
@@ -211,7 +208,7 @@ export async function runContentMain() {
     try {
       config = await rpcCall("getConfig").catch(() => config);
       if (translator.active || manualDisabledKey === routeKey(location.href)) return;
-      if (!inheritTopActive && !shouldAutoTranslatePage(location.href, config, document, remoteRules)) {
+      if (!inheritTopActive && !shouldAutoTranslatePage(location.href, config, document, remoteRules, generatedRules)) {
         return;
       }
       const startCfg = inheritTopActive
@@ -245,6 +242,15 @@ export async function runContentMain() {
       broadcastToFrames("syncFrameState", { articleContext: ctx });
     },
     onUrlChange: (newHref, reason) => {
+      searchTool.onUrlChange();
+      rpcCall("getGeneratedRulesForUrl", { pageUrl: newHref })
+        .then((rules) => {
+          if (Array.isArray(rules)) {
+            generatedRules = rules;
+            translator.setGeneratedRules(rules);
+          }
+        })
+        .catch(() => {});
       const nextKey = routeKey(newHref);
       if (nextKey !== lastAutoCheckKey) {
         const samePathInPlaceUpdate =
@@ -262,6 +268,7 @@ export async function runContentMain() {
     },
   });
   translator.setRemoteRules(remoteRules);
+  translator.setGeneratedRules(generatedRules);
   translator.installUrlListener();
 
   const inputTool = new InputBoxTranslator(rpcCall, getConfig, (err) => ui.showToast(err));
@@ -373,6 +380,7 @@ export async function runContentMain() {
   // Local in-page shortcuts
   let modifierChordUsed = false;
   document.addEventListener("keydown", (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
     const sc = { ...DEFAULT_LOCAL_SHORTCUTS, ...(config.localShortcuts || {}) };
 
     if (matchesShortcut(ev, sc.toggleTranslatePage)) {
@@ -464,6 +472,7 @@ export async function runContentMain() {
     const activeRule =
       translator.siteRule ||
       resolveMergedSiteRule(location.href, {
+        generatedRules,
         customRules: config.customSiteRules || [],
         remoteRules,
         doc: document,
@@ -493,6 +502,12 @@ export async function runContentMain() {
     },
     { passive: true },
   );
+
+  window.addEventListener("blur", () => {
+    lastHoverLeaf = null;
+    modifierChordUsed = false;
+    clearTimeout(directHoverTimer);
+  });
 
   document.addEventListener("keyup", (ev) => {
     const modKey = config.hoverModifierKey || "Alt";
@@ -546,6 +561,12 @@ export async function runContentMain() {
             url: location.href,
             selectedText: String(window.getSelection?.()?.toString() || "").trim(),
           };
+        case "getPageTextSnapshot":
+          return {
+            url: location.href,
+            title: document.title || "",
+            text: translator.getPageTextSnapshot(msg.maxChars || 3000),
+          };
         case "toggleTranslatePage":
           if (!guardDuplicateShortcut()) return { active: translator.active };
           return { active: await handleTogglePage(true) };
@@ -557,6 +578,7 @@ export async function runContentMain() {
           await handleToggleMask(true);
           return { mask: Boolean(config.translationMask) };
         case "immediateTranslateToEnd":
+          if (msg._senderFrameToken && msg._senderFrameToken === frameToken) return true;
           await handleImmediateEnd(window === window.top && !msg._fromFrameBroadcast);
           return true;
         case "translateInputBox":

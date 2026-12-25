@@ -1,0 +1,19 @@
+/* Shared Light/Dark Design Tokens for Popup, SidePanel & Options (zero-build native CSS) */
+:root {
+  color-scheme: light dark;
+  --ot-primary: #2558d4;
+  --ot-primary-hover: #1d4ed8;
+  --ot-danger: #dc2626;
+  --ot-ok: #059669;
+  --ot-warn: #d97706;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ot-primary: #60a5fa;
+    --ot-primary-hover: #93c5fd;
+    --ot-danger: #f87171;
+    --ot-ok: #34d399;
+    --ot-warn: #fbbf24;
+  }
+}

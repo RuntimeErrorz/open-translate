@@ -26,9 +26,19 @@ import {
   buildAzureOpenAiUrl,
   decodeHtmlNewlines,
   encodeHtmlNewlines,
+  parseRetryAfterMs,
   supportsLanguagePair,
   translateWithMtProvider,
 } from "./mt-providers.js";
+import { detectLang, isSameLang } from "../shared/lang.js";
+
+export const DEFAULT_REFUSAL_PATTERNS = Object.freeze([
+  "^\\s*(?:I'?m sorry|I apologize|Sorry),?\\s+I\\s+(?:cannot|can't|am unable to)\\b",
+  "^\\s*As an AI(?:\\s+language\\s+model)?\\b",
+  "^\\s*I\\s+(?:cannot|can't)\\s+(?:fulfill|assist with|translate|comply with)\\b",
+  "^\\s*(?:抱歉|对不起)[，,]?\\s*我(?:无法|不能)(?:翻译|提供|满足|协助)",
+  "^\\s*作为(?:一个)?人工智能",
+]);
 
 const BATCH_SEP = "\n%%%\n";
 
@@ -86,12 +96,31 @@ function buildGlossaryAndContextInstruction(glossary, articleContext, texts) {
   return lines.length ? "\n\n" + lines.join("\n") : "";
 }
 
+function fastStringHash(str) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193);
+    h2 = Math.imul(h2 ^ (ch + i), 0x01000193);
+  }
+  return `${(h1 >>> 0).toString(36)}${(h2 >>> 0).toString(36)}`;
+}
+
 /**
- * Compute a deterministic cache variant string incorporating expert, active site glossary,
- * and AI Refined context so IndexedDB never serves stale translations across modes.
+ * Compute a deterministic cache variant string incorporating expert, full active site glossary,
+ * AI Refined context, and active LLM model/prompt so IndexedDB never serves stale translations across modes.
  */
-export function computeTranslationVariant(config, pageUrl = "", articleContext = null) {
+export function computeTranslationVariant(config, pageUrl = "", articleContext = null, providerId = null) {
   const parts = [];
+  const activeId = providerId || resolveSceneProviderId(config, "webpage");
+  const providerCfg = config?.providers?.[activeId];
+  if (providerCfg?.model) {
+    parts.push(`mdl:${providerCfg.model}`);
+  }
+  if (providerCfg?.systemPrompt && providerCfg.systemPrompt.trim() !== DEFAULT_SYSTEM_PROMPT.trim()) {
+    parts.push(`sys:${fastStringHash(providerCfg.systemPrompt.trim())}`);
+  }
   const expert = resolveActiveExpert(config, pageUrl, matchUrlPattern);
   if (expert?.id && expert.id !== "general") {
     parts.push(`exp:${expert.id}`);
@@ -99,14 +128,16 @@ export function computeTranslationVariant(config, pageUrl = "", articleContext =
   const glossaryEntries = collectActiveGlossaryEntries(config, pageUrl, matchUrlPattern);
   if (glossaryEntries.length > 0) {
     const gSig = glossaryEntries
-      .slice(0, 60)
       .map((g) => `${g.source}=${g.target}`)
       .join("|");
-    parts.push(`glo:${gSig.length}:${gSig.slice(0, 120)}`);
+    parts.push(`glo:${glossaryEntries.length}:${fastStringHash(gSig)}`);
   }
   if (articleContext && (articleContext.theme || articleContext.styleGuide || Object.keys(articleContext.terms || {}).length)) {
-    const termCount = Object.keys(articleContext.terms || {}).length;
-    parts.push(`ctx:${String(articleContext.theme || "").slice(0, 40)}:${termCount}`);
+    const termSig = Object.entries(articleContext.terms || {})
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([k, v]) => `${k}=${v}`)
+      .join("|");
+    parts.push(`ctx:${fastStringHash(`${articleContext.theme || ""}\u0000${articleContext.styleGuide || ""}\u0000${termSig}`)}`);
   }
   return parts.join(";");
 }
@@ -280,13 +311,27 @@ function compileRefusalPatterns(patterns) {
 }
 
 function assertNotRefused(text, providerCfg) {
-  const patterns = compileRefusalPatterns(providerCfg?.ignoreResRegexs);
+  const merged = [
+    ...(providerCfg?.disableDefaultRefusals ? [] : DEFAULT_REFUSAL_PATTERNS),
+    ...(Array.isArray(providerCfg?.ignoreResRegexs) ? providerCfg.ignoreResRegexs : []),
+  ];
+  const patterns = compileRefusalPatterns(merged);
   if (!patterns.length) return;
   for (const re of patterns) {
     if (re.test(text)) {
       throw new Error(`Translation response rejected by refusal pattern (${re.source}).`);
     }
   }
+}
+
+function isEchoedUntranslated(sourceText, translatedText, targetLang) {
+  const src = String(sourceText || "").replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+  const out = String(translatedText || "").replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+  if (!src || src.length < 18) return false;
+  if (src.toLowerCase() !== out.toLowerCase()) return false;
+  const detected = detectLang(src);
+  if (detected !== "auto" && isSameLang(detected, targetLang)) return false;
+  return true;
 }
 
 async function fetchJsonWithRetry(url, init, { retries = 2, timeoutMs = 45000, signal } = {}) {
@@ -303,6 +348,9 @@ async function fetchJsonWithRetry(url, init, { retries = 2, timeoutMs = 45000, s
         const body = await res.text().catch(() => "");
         const err = new Error(`HTTP ${res.status}: ${body.slice(0, 240)}`);
         err.status = res.status;
+        if (res.status === 429) {
+          err.retryAfterMs = parseRetryAfterMs(res.headers?.get?.("retry-after"));
+        }
         if (res.status >= 500 || res.status === 429) throw err;
         throw Object.assign(err, { noRetry: true });
       }
@@ -310,7 +358,8 @@ async function fetchJsonWithRetry(url, init, { retries = 2, timeoutMs = 45000, s
     } catch (err) {
       lastErr = err;
       if (err?.noRetry || signal?.aborted || attempt === retries) throw err;
-      await new Promise((r) => setTimeout(r, 400 * Math.pow(2, attempt)));
+      const delay = Math.min(8000, err?.retryAfterMs || 400 * Math.pow(2, attempt));
+      await new Promise((r) => setTimeout(r, delay));
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
@@ -457,16 +506,41 @@ async function consumeSseDeltaStream(res, extractDelta, onDelta, extractNonStrea
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-    for (const line of lines) processLine(line);
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+      for (const line of lines) processLine(line);
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) processLine(buffer);
+  } finally {
+    reader.cancel().catch(() => {});
   }
-  if (buffer.trim()) processLine(buffer);
   return full.trim();
+}
+
+async function fetchStreamWithTimeout(url, init, { timeoutMs = 45000, signal } = {}) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new Error("Request timeout")), timeoutMs);
+  const onAbort = () => ctrl.abort(signal?.reason);
+  if (signal?.aborted) ctrl.abort(signal.reason);
+  else signal?.addEventListener("abort", onAbort, { once: true });
+
+  const cleanup = () => {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  };
+  try {
+    const res = await fetch(url, { ...init, signal: ctrl.signal });
+    return { res, cleanup };
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
 }
 
 async function callOpenAiCompatible(providerCfg, messages, { signal, onDelta } = {}) {
@@ -499,21 +573,28 @@ async function callOpenAiCompatible(providerCfg, messages, { signal, onDelta } =
     return data?.choices?.[0]?.message?.content?.trim() || "";
   }
 
-  const res = await fetch(url, { method: "POST", headers, body, signal });
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`HTTP ${res.status}: ${errText.slice(0, 240)}`);
-  }
+  const { res, cleanup } = await fetchStreamWithTimeout(url, { method: "POST", headers, body }, { timeoutMs, signal });
+  try {
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      const err = new Error(`HTTP ${res.status}: ${errText.slice(0, 240)}`);
+      err.status = res.status;
+      if (res.status === 429) err.retryAfterMs = parseRetryAfterMs(res.headers?.get?.("retry-after"));
+      throw err;
+    }
 
-  return consumeSseDeltaStream(
-    res,
-    (json) => json?.choices?.[0]?.delta?.content || "",
-    onDelta,
-    (data) => data?.choices?.[0]?.message?.content || "",
-  );
+    return await consumeSseDeltaStream(
+      res,
+      (json) => json?.choices?.[0]?.delta?.content || "",
+      onDelta,
+      (data) => data?.choices?.[0]?.message?.content || "",
+    );
+  } finally {
+    cleanup();
+  }
 }
 
-async function callClaude(providerCfg, systemPrompt, userContent, { signal, onDelta } = {}) {
+async function callClaude(providerCfg, systemPrompt, userContentOrMessages, { signal, onDelta, isMessageList = false } = {}) {
   if (!providerCfg.apiKey) throw new Error("请先在设置页配置 Anthropic Claude API Key");
   const url = providerCfg.apiUrl || "https://api.anthropic.com/v1/messages";
   const headers = {
@@ -531,13 +612,17 @@ async function callClaude(providerCfg, systemPrompt, userContent, { signal, onDe
       .join("")
       .trim();
 
+  const messages = isMessageList
+    ? userContentOrMessages
+    : [{ role: "user", content: userContentOrMessages }];
+
   const body = JSON.stringify({
     model: providerCfg.model || "claude-3-5-haiku-latest",
     max_tokens: Number(providerCfg.maxTokens) || 4096,
     temperature: Number(providerCfg.temperature ?? 0),
     ...(useStream ? { stream: true } : {}),
     system: systemPrompt,
-    messages: [{ role: "user", content: userContent }],
+    messages,
   });
 
   if (!useStream) {
@@ -545,36 +630,51 @@ async function callClaude(providerCfg, systemPrompt, userContent, { signal, onDe
     return extractClaudeFull(data);
   }
 
-  const res = await fetch(url, { method: "POST", headers, body, signal });
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`HTTP ${res.status}: ${errText.slice(0, 240)}`);
+  const { res, cleanup } = await fetchStreamWithTimeout(url, { method: "POST", headers, body }, { timeoutMs, signal });
+  try {
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      const err = new Error(`HTTP ${res.status}: ${errText.slice(0, 240)}`);
+      err.status = res.status;
+      if (res.status === 429) err.retryAfterMs = parseRetryAfterMs(res.headers?.get?.("retry-after"));
+      throw err;
+    }
+    return await consumeSseDeltaStream(
+      res,
+      (json) => (json?.type === "content_block_delta" && json?.delta?.type === "text_delta" ? json.delta.text || "" : ""),
+      onDelta,
+      extractClaudeFull,
+    );
+  } finally {
+    cleanup();
   }
-  return consumeSseDeltaStream(
-    res,
-    (json) => (json?.type === "content_block_delta" && json?.delta?.type === "text_delta" ? json.delta.text || "" : ""),
-    onDelta,
-    extractClaudeFull,
-  );
 }
 
-async function callGemini(providerCfg, systemPrompt, parts, { signal, onDelta } = {}) {
+async function callGemini(providerCfg, systemPrompt, partsOrContents, { signal, onDelta, isContentsList = false } = {}) {
   if (!providerCfg.apiKey) throw new Error("请先在设置页配置 Google Gemini API Key");
   const base = (providerCfg.apiUrl || "https://generativelanguage.googleapis.com/v1beta/models").replace(/\/$/, "");
   const modelId = encodeURIComponent(providerCfg.model || "gemini-2.5-flash");
   const useStream = Boolean(onDelta && providerCfg.stream !== false);
   const url = useStream
-    ? `${base}/${modelId}:streamGenerateContent?alt=sse&key=${encodeURIComponent(providerCfg.apiKey)}`
-    : `${base}/${modelId}:generateContent?key=${encodeURIComponent(providerCfg.apiKey)}`;
+    ? `${base}/${modelId}:streamGenerateContent?alt=sse`
+    : `${base}/${modelId}:generateContent`;
+  const headers = {
+    "Content-Type": "application/json",
+    "x-goog-api-key": providerCfg.apiKey,
+  };
   const maxTokens = Number(providerCfg.maxTokens);
   const timeoutMs = Number(providerCfg.timeoutMs) || 45000;
   const extractGeminiDelta = (data) =>
     data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
   const extractGeminiFull = (data) => extractGeminiDelta(data).trim();
 
+  const contents = isContentsList
+    ? partsOrContents
+    : [{ role: "user", parts: partsOrContents }];
+
   const body = JSON.stringify({
     system_instruction: { parts: [{ text: systemPrompt }] },
-    contents: [{ role: "user", parts }],
+    contents,
     generationConfig: {
       temperature: Number(providerCfg.temperature ?? 0),
       ...(Number.isFinite(maxTokens) && maxTokens > 0 ? { maxOutputTokens: maxTokens } : {}),
@@ -584,18 +684,25 @@ async function callGemini(providerCfg, systemPrompt, parts, { signal, onDelta } 
   if (!useStream) {
     const data = await fetchJsonWithRetry(
       url,
-      { method: "POST", headers: { "Content-Type": "application/json" }, body },
+      { method: "POST", headers, body },
       { signal, timeoutMs },
     );
     return extractGeminiFull(data);
   }
 
-  const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body, signal });
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`HTTP ${res.status}: ${errText.slice(0, 240)}`);
+  const { res, cleanup } = await fetchStreamWithTimeout(url, { method: "POST", headers, body }, { timeoutMs, signal });
+  try {
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      const err = new Error(`HTTP ${res.status}: ${errText.slice(0, 240)}`);
+      err.status = res.status;
+      if (res.status === 429) err.retryAfterMs = parseRetryAfterMs(res.headers?.get?.("retry-after"));
+      throw err;
+    }
+    return await consumeSseDeltaStream(res, extractGeminiDelta, onDelta, extractGeminiFull);
+  } finally {
+    cleanup();
   }
-  return consumeSseDeltaStream(res, extractGeminiDelta, onDelta, extractGeminiFull);
 }
 
 async function translateViaLlm(texts, providerCfg, opts) {
@@ -738,6 +845,12 @@ export async function translateTextsWithMeta(
     piiTokens = masked.tokenLists;
   }
 
+  const isLlmProvider = ["openai-compatible", "azure-openai", "claude", "gemini", "chatgpt-oauth"].includes(
+    providerCfg.type || activeId,
+  );
+  const fallbackId = providerCfg.fallbackService;
+  const canFallback = Boolean(fallbackId && fallbackId !== activeId && config.providers?.[fallbackId]);
+
   let usedProviderId = activeId;
   let translated;
   try {
@@ -761,14 +874,44 @@ export async function translateTextsWithMeta(
           }
         : onItem,
     });
+
+    // sameTextFallback (parity with 1.36.5_0 & OIT partial fallback):
+    // if an LLM echoes substantive non-target-language paragraphs unchanged, recover ONLY those items via fallbackService.
+    if (isLlmProvider && canFallback && !signal?.aborted && Array.isArray(translated)) {
+      const echoedIndices = [];
+      for (let i = 0; i < workingTexts.length; i++) {
+        if (isEchoedUntranslated(workingTexts[i], translated[i], targetLang)) {
+          echoedIndices.push(i);
+        }
+      }
+      if (echoedIndices.length > 0) {
+        try {
+          const fbTexts = echoedIndices.map((i) => workingTexts[i]);
+          const fbOut = await executeProviderTranslate(fallbackId, config.providers[fallbackId], fbTexts, {
+            sourceLang,
+            targetLang,
+            pageUrl,
+            config,
+            articleContext,
+            signal,
+          });
+          translated = [...translated];
+          echoedIndices.forEach((origIdx, k) => {
+            if (fbOut?.[k] && fbOut[k] !== workingTexts[origIdx]) {
+              translated[origIdx] = fbOut[k];
+              if (typeof onItem === "function") {
+                const outItem = piiTokens ? restorePiiBatch([fbOut[k]], [piiTokens[origIdx]])[0] : fbOut[k];
+                onItem(origIdx, outItem);
+              }
+            }
+          });
+        } catch {
+          // Keep primary result if partial fallback fails
+        }
+      }
+    }
   } catch (primaryErr) {
-    const fallbackId = providerCfg.fallbackService;
-    if (
-      !signal?.aborted &&
-      fallbackId &&
-      fallbackId !== activeId &&
-      config.providers?.[fallbackId]
-    ) {
+    if (!signal?.aborted && canFallback) {
       usedProviderId = fallbackId;
       translated = await executeProviderTranslate(fallbackId, config.providers[fallbackId], workingTexts, {
         sourceLang,
@@ -915,15 +1058,15 @@ export async function lookupDictionaryWord(word, config, { to, from = "auto", si
 /**
  * Multi-turn streaming AI Assistant for Side Panel chat / explain-selection.
  */
-export async function completeAssistantChat({ messages = [], systemPrompt = "", pageContext = "", config, signal, onDelta }) {
-  const activeId = resolveSceneProviderId(config, "selection");
+export async function completeAssistantChat({ messages = [], systemPrompt = "", pageContext = "", providerId, config, signal, onDelta }) {
+  const activeId = providerId || resolveSceneProviderId(config, "selection");
   let providerCfg = config.providers?.[activeId];
   const isLlm = (cfg) =>
     cfg && ["openai-compatible", "azure-openai", "claude", "gemini", "chatgpt-oauth"].includes(cfg.type);
 
   if (!isLlm(providerCfg)) {
     const candidate = Object.entries(config.providers || {}).find(
-      ([id, p]) => isLlm(p) && (p.apiKey || id === "ollama" || id === "lmstudio"),
+      ([id, p]) => isLlm(p) && (p.apiKey || id === "ollama" || id === "lmstudio" || p.type === "chatgpt-oauth"),
     );
     if (!candidate) {
       throw new Error("AI 对话功能需要配置至少一个大模型服务（如 OpenAI、DeepSeek、Claude、Gemini、ChatGPT OAuth 或本地 Ollama）。");
@@ -948,16 +1091,15 @@ export async function completeAssistantChat({ messages = [], systemPrompt = "", 
     });
   }
   if (providerCfg.type === "claude") {
-    const lastUser = normMsgs.map((m) => `${m.role.toUpperCase()}: ${m.content}`).join("\n\n");
-    const out = await callClaude(providerCfg, sys, lastUser, { signal });
-    if (onDelta) onDelta(out, out);
-    return out;
+    const claudeMsgs = normMsgs.length ? normMsgs : [{ role: "user", content: "" }];
+    return callClaude(providerCfg, sys, claudeMsgs, { signal, onDelta, isMessageList: true });
   }
   if (providerCfg.type === "gemini") {
-    const joined = normMsgs.map((m) => `${m.role.toUpperCase()}: ${m.content}`).join("\n\n");
-    const out = await callGemini(providerCfg, sys, [{ text: joined }], { signal });
-    if (onDelta) onDelta(out, out);
-    return out;
+    const geminiContents = (normMsgs.length ? normMsgs : [{ role: "user", content: "" }]).map((m) => ({
+      role: m.role === "assistant" ? "model" : "user",
+      parts: [{ text: m.content }],
+    }));
+    return callGemini(providerCfg, sys, geminiContents, { signal, onDelta, isContentsList: true });
   }
   return callOpenAiCompatible(
     providerCfg,
@@ -1051,6 +1193,10 @@ export async function translateImageWithVision(dataUrl, config, { providerId, to
   if (!jsonMatch) {
     return [{ original: "", translated: raw.trim(), box: [5, 5, 90, 20] }];
   }
-  const parsed = JSON.parse(jsonMatch[0]);
-  return Array.isArray(parsed) ? parsed : [];
+  try {
+    const parsed = JSON.parse(jsonMatch[0]);
+    return Array.isArray(parsed) ? parsed : [{ original: "", translated: raw.trim(), box: [5, 5, 90, 20] }];
+  } catch {
+    return [{ original: "", translated: raw.trim(), box: [5, 5, 90, 20] }];
+  }
 }

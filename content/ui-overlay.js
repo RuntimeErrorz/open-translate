@@ -49,6 +49,15 @@ export class UiOverlay {
       const v = Number(localStorage.getItem(POS_STORAGE_KEY));
       if (Number.isFinite(v) && v >= 10 && v <= 90) savedTop = v;
     } catch {}
+    // Cross-origin synced position from chrome.storage.local
+    if (typeof chrome !== "undefined" && chrome.storage?.local) {
+      chrome.storage.local.get(POS_STORAGE_KEY).then((data) => {
+        const synced = Number(data?.[POS_STORAGE_KEY]);
+        if (Number.isFinite(synced) && synced >= 10 && synced <= 90 && this.ballWrap) {
+          this.ballWrap.style.top = `${synced}%`;
+        }
+      }).catch(() => {});
+    }
 
     this.host = document.createElement("div");
     this.host.id = "bilingual-flow-shadow-host";
@@ -90,7 +99,7 @@ export class UiOverlay {
           color: #334155;
           box-shadow: -2px 2px 10px rgba(15, 23, 42, 0.12);
           cursor: pointer;
-          opacity: ${idleOpacity};
+          opacity: var(--bf-ball-idle-opacity, ${idleOpacity});
           transform: translateX(4px);
           transition: opacity 0.18s ease, transform 0.18s ease, width 0.18s ease;
           position: relative;
@@ -177,6 +186,35 @@ export class UiOverlay {
           pointer-events: none;
           max-width: 360px;
         }
+        @media (prefers-color-scheme: dark) {
+          .pill {
+            background: rgba(30, 41, 59, 0.92);
+            color: #e2e8f0;
+            border-color: rgba(148, 163, 184, 0.25);
+          }
+          .pill.active {
+            background: rgba(37, 88, 212, 0.28);
+            color: #93c5fd;
+            border-color: rgba(147, 197, 253, 0.4);
+          }
+          .mini-btn {
+            background: rgba(30, 41, 59, 0.96);
+            color: #e2e8f0;
+            border-color: rgba(148, 163, 184, 0.3);
+          }
+          .mini-btn:hover,
+          .mini-btn.on {
+            background: rgba(37, 88, 212, 0.32);
+            color: #93c5fd;
+            border-color: rgba(147, 197, 253, 0.45);
+          }
+        }
+        @media print {
+          .dock,
+          .toast {
+            display: none !important;
+          }
+        }
       </style>
       <div class="dock ${position === "left" ? "left" : ""}" id="ballWrap">
         <div class="mini-actions">
@@ -206,16 +244,25 @@ export class UiOverlay {
 
     let dragging = false;
     let moved = false;
+    let suppressNextClick = false;
     let startY = 0;
 
-    this.ballBtn.addEventListener("mousedown", (ev) => {
+    const persistTopPct = (pct) => {
+      const rounded = Math.round(pct);
+      try { localStorage.setItem(POS_STORAGE_KEY, String(rounded)); } catch {}
+      try { chrome?.storage?.local?.set?.({ [POS_STORAGE_KEY]: rounded }).catch?.(() => {}); } catch {}
+    };
+
+    this.ballBtn.addEventListener("pointerdown", (ev) => {
       if (ev.button !== 0) return;
       dragging = true;
       moved = false;
+      suppressNextClick = false;
       startY = ev.clientY;
+      try { this.ballBtn.setPointerCapture(ev.pointerId); } catch {}
     });
 
-    window.addEventListener("mousemove", (ev) => {
+    this.ballBtn.addEventListener("pointermove", (ev) => {
       if (!dragging) return;
       if (Math.abs(ev.clientY - startY) > 4) moved = true;
       if (!moved) return;
@@ -223,22 +270,23 @@ export class UiOverlay {
       this.ballWrap.style.top = `${pct}%`;
     });
 
-    window.addEventListener("mouseup", () => {
+    const endDrag = (ev) => {
       if (!dragging) return;
       dragging = false;
+      try { this.ballBtn.releasePointerCapture(ev.pointerId); } catch {}
       if (moved) {
+        suppressNextClick = true;
+        moved = false;
         const pct = parseFloat(this.ballWrap.style.top);
-        if (Number.isFinite(pct)) {
-          try {
-            localStorage.setItem(POS_STORAGE_KEY, String(Math.round(pct)));
-          } catch {}
-        }
+        if (Number.isFinite(pct)) persistTopPct(pct);
       }
-    });
+    };
+    this.ballBtn.addEventListener("pointerup", endDrag);
+    this.ballBtn.addEventListener("pointercancel", endDrag);
 
     this.ballBtn.addEventListener("click", () => {
-      if (moved) {
-        moved = false;
+      if (suppressNextClick) {
+        suppressNextClick = false;
         return;
       }
       this.callbacks.onToggleTranslate?.();
@@ -261,7 +309,7 @@ export class UiOverlay {
     }
     if (this.ballBtn && transparencyPct !== undefined) {
       const idleOpacity = Math.max(0.2, Math.min(1, 1 - (Number(transparencyPct) || 30) / 100));
-      this.ballBtn.style.opacity = String(idleOpacity);
+      this.ballBtn.style.setProperty("--bf-ball-idle-opacity", String(idleOpacity));
     }
   }
 

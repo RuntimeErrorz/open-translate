@@ -1,39 +1,22 @@
-import { LANGUAGES, SITE_RULES, THEMES } from "../shared/constants.js";
-import { setUiLocaleOverride } from "../shared/i18n.js";
-import {
-  BUILTIN_AI_EXPERTS,
-  BUILTIN_GLOSSARIES,
-  parseGlossaryCsv,
-  serializeGlossaryCsv,
-} from "../shared/ai-experts.js";
+/**
+ * Open Translate — Options Page Main Orchestrator (zero-build native ESM).
+ * Delegates feature domains to `providers-ui.js`, `experts-ui.js`, and `backup-ui.js`,
+ * synchronizes external Popup/SidePanel changes via `chrome.storage.onChanged`,
+ * applies 4-locale i18n, and dynamically displays manifest version.
+ */
 
-function rpc(method, data = {}) {
-  return new Promise((resolve, reject) => {
-    chrome.runtime.sendMessage({ namespace: "bilingualFlow", method, data }, (resp) => {
-      if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
-      else if (!resp?.ok) reject(new Error(resp?.error || "RPC error"));
-      else resolve(resp.value);
-    });
-  });
-}
+import { CONFIG_STORAGE_KEY, LANGUAGES, SITE_RULES, THEMES, mergeConfig } from "../shared/constants.js";
+import { applyI18nToDom, setUiLocaleOverride } from "../shared/i18n.js";
+import { rpc } from "../shared/rpc.js";
+import { createProvidersController } from "./providers-ui.js";
+import { createExpertsController } from "./experts-ui.js";
+import { createBackupController } from "./backup-ui.js";
 
 let config = null;
-let currentEditProviderId = null;
 let autoSaveTimer = null;
 let statusTimer = null;
-
-function scheduleAutoSave(immediate = false) {
-  clearTimeout(autoSaveTimer);
-  if (immediate) {
-    autoSaveTimer = null;
-    saveAll();
-    return;
-  }
-  autoSaveTimer = setTimeout(() => {
-    autoSaveTimer = null;
-    saveAll();
-  }, 300);
-}
+let saveInFlight = Promise.resolve();
+let isSavingLocally = false;
 
 function linesToArray(text) {
   return String(text || "")
@@ -78,7 +61,8 @@ function parseJsonOrFallback(raw, fallback, label) {
 
 function flashStatus(msg, isErr = false) {
   const el = document.getElementById("saveMsg");
-  el.style.color = isErr ? "#dc2626" : "#059669";
+  if (!el) return;
+  el.style.color = isErr ? "var(--danger, #dc2626)" : "var(--ok, #059669)";
   el.textContent = msg;
   clearTimeout(statusTimer);
   statusTimer = setTimeout(() => {
@@ -96,9 +80,24 @@ function formatKeyCombo(ev) {
   let key = ev.key;
   if (/^Key([A-Z])$/.test(ev.code)) key = ev.code.slice(3);
   else if (/^Digit(\d)$/.test(ev.code)) key = ev.code.slice(5);
+  else if (key === " " || ev.code === "Space") key = "Space";
+  else if (key === "+" || ev.code === "NumpadAdd") key = "Plus";
   else if (key.length === 1) key = key.toUpperCase();
   if (!mods.length) return null;
   return [...mods, key].join("+");
+}
+
+function populateSelect(selId, options, value) {
+  const sel = document.getElementById(selId);
+  if (!sel) return;
+  sel.textContent = "";
+  for (const { value: v, label } of options) {
+    const opt = document.createElement("option");
+    opt.value = v;
+    opt.textContent = label;
+    sel.appendChild(opt);
+  }
+  if (value !== undefined) sel.value = value;
 }
 
 function setupNavigation() {
@@ -144,8 +143,10 @@ function setupNavigation() {
 
   searchInput.addEventListener("input", () => {
     const q = searchInput.value.trim().toLowerCase();
+    const groups = Array.from(document.querySelectorAll(".nav-group"));
     if (!q) {
       navItems.forEach((b) => (b.style.display = "flex"));
+      groups.forEach((g) => (g.style.display = ""));
       return;
     }
     let firstMatch = null;
@@ -156,12 +157,26 @@ function setupNavigation() {
       btn.style.display = matched ? "flex" : "none";
       if (matched && !firstMatch) firstMatch = btn.dataset.sec;
     }
+    for (const g of groups) {
+      const hasVisible = Array.from(g.querySelectorAll(".nav-item")).some((item) => item.style.display !== "none");
+      g.style.display = hasVisible ? "" : "none";
+    }
     if (firstMatch) activate(firstMatch);
   });
+
+  return {
+    refreshActiveHeading() {
+      const activeBtn = navItems.find((b) => b.classList.contains("active"));
+      if (activeBtn) {
+        heading.textContent = (activeBtn.querySelector(".nav-label")?.textContent || activeBtn.textContent).trim();
+      }
+    },
+  };
 }
 
-function setupShortcutRecorders() {
-  document.querySelectorAll(".recorder").forEach((input) => {
+function setupShortcutRecorders(scheduleAutoSave) {
+  const recorders = Array.from(document.querySelectorAll(".recorder"));
+  recorders.forEach((input) => {
     input.addEventListener("click", () => {
       if (input.classList.contains("recording")) return;
       input.classList.add("recording");
@@ -171,12 +186,13 @@ function setupShortcutRecorders() {
       const onKey = (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
-        if (ev.key === "Escape") {
+        const hasMod = ev.ctrlKey || ev.altKey || ev.shiftKey || ev.metaKey;
+        if (ev.key === "Escape" && !hasMod) {
           input.value = prev;
           cleanup();
           return;
         }
-        if (ev.key === "Backspace" || ev.key === "Delete") {
+        if ((ev.key === "Backspace" || ev.key === "Delete") && !hasMod) {
           input.value = "";
           cleanup();
           scheduleAutoSave(true);
@@ -184,8 +200,10 @@ function setupShortcutRecorders() {
         }
         const combo = formatKeyCombo(ev);
         if (combo) {
+          const dup = recorders.find((other) => other !== input && other.value.trim().toLowerCase() === combo.toLowerCase());
           input.value = combo;
           cleanup();
+          if (dup) flashStatus(`注意：快捷键 ${combo} 与其他功能冲突`, true);
           scheduleAutoSave(true);
         }
       };
@@ -205,19 +223,6 @@ function setupShortcutRecorders() {
       input.addEventListener("blur", onBlur);
     });
   });
-}
-
-function populateSelect(selId, options, value) {
-  const sel = document.getElementById(selId);
-  if (!sel) return;
-  sel.innerHTML = "";
-  for (const { value: v, label } of options) {
-    const opt = document.createElement("option");
-    opt.value = v;
-    opt.textContent = label;
-    sel.appendChild(opt);
-  }
-  if (value !== undefined) sel.value = value;
 }
 
 function syncThemeSwatches() {
@@ -246,6 +251,7 @@ function updateThemePreview() {
   if (color) target.style.color = color;
 
   if (theme === "weakening" || theme === "opacity") target.style.opacity = "0.62";
+  if (theme === "subtle" || theme === "grey") target.style.color = color || "#64748b";
   if (theme === "underline" || theme === "nativeUnderline") target.style.borderBottom = "2px solid #2558d4";
   if (theme === "dashed" || theme === "nativeDashed" || theme === "thinDashed") target.style.borderBottom = "1px dashed #2558d4";
   if (theme === "dotted" || theme === "nativeDotted") target.style.borderBottom = "2px dotted #71717a";
@@ -254,420 +260,74 @@ function updateThemePreview() {
     target.style.borderLeft = "3px solid #2558d4";
     target.style.paddingLeft = "12px";
   }
+  if (theme === "dashedBorder") {
+    target.style.border = "1px dashed #94a3b8";
+    target.style.padding = "6px 10px";
+    target.style.borderRadius = "6px";
+  }
+  if (theme === "solidBorder") {
+    target.style.border = "1px solid #94a3b8";
+    target.style.padding = "6px 10px";
+    target.style.borderRadius = "6px";
+  }
+  if (theme === "dividingLine") {
+    target.style.borderTop = "1px dashed #94a3b8";
+    target.style.paddingTop = "8px";
+  }
   if (theme === "paper") {
     target.style.background = "#f7f4ea";
     target.style.padding = "8px 12px";
     target.style.borderRadius = "8px";
     target.style.color = color || "#18181b";
   }
+  if (theme === "background") {
+    target.style.background = "rgba(58, 102, 196, 0.08)";
+    target.style.padding = "4px 8px";
+    target.style.borderRadius = "4px";
+  }
   if (theme === "highlight" || theme === "marker") target.style.background = "rgba(251, 218, 65, 0.45)";
   if (theme === "bold") target.style.fontWeight = "700";
   if (theme === "italic") target.style.fontStyle = "italic";
-  if (mask || theme === "mask" || theme === "blur") target.style.filter = "blur(4px)";
+  if (mask || theme === "mask") target.style.filter = "blur(4px)";
   syncThemeSwatches();
 }
 
-function updateDynamicProviderFields(type) {
-  document.querySelectorAll(".dyn-field").forEach((el) => {
-    const allowed = (el.dataset.for || "").split(",").map((s) => s.trim()).filter(Boolean);
-    el.classList.toggle("hidden", !allowed.includes(type));
+function syncAllSegmentedControls() {
+  document.querySelectorAll(".seg-control[data-bind]").forEach((group) => {
+    const sel = document.getElementById(group.dataset.bind);
+    if (!sel) return;
+    const val = sel.value;
+    group.querySelectorAll("button[data-val]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.val === val);
+    });
   });
-  const oauthBox = document.getElementById("chatgptOauthBox");
-  if (oauthBox) oauthBox.classList.toggle("hidden", type !== "chatgpt-oauth");
 }
 
-function loadProviderForm(providerId) {
-  const p = config.providers?.[providerId] || {};
-  const type = p.type || providerId;
-  updateDynamicProviderFields(type);
-
-  document.getElementById("pFallbackSel").value = p.fallbackService || "";
-  document.getElementById("pLimit").value = p.limit || 5;
-  document.getElementById("pBatchSize").value = p.batchSize || config.batchSize || 4;
-  document.getElementById("pApiUrl").value = p.apiUrl || "";
-  document.getElementById("pEndpoint").value = p.endpoint || "";
-  document.getElementById("pDeployment").value = p.deployment || "";
-  document.getElementById("pApiVersion").value = p.apiVersion || "2024-10-21";
-  document.getElementById("pApiKey").value = p.apiKey || "";
-  document.getElementById("pAccessKeyId").value = p.accessKeyId || "";
-  document.getElementById("pAccessKeySecret").value = p.accessKeySecret || "";
-  document.getElementById("pSecretId").value = p.secretId || "";
-  document.getElementById("pAppId").value = p.appId || "";
-  document.getElementById("pAppKey").value = p.appKey || "";
-  document.getElementById("pSecretKey").value = p.secretKey || "";
-  document.getElementById("pClientId").value = p.clientId || "";
-  document.getElementById("pClientSecret").value = p.clientSecret || "";
-  document.getElementById("pToken").value = p.token || "";
-  document.getElementById("pRegion").value = p.region || "";
-  document.getElementById("pModel").value = p.model || "";
-  document.getElementById("pReasoningEffort").value = p.reasoningEffort || "low";
-  document.getElementById("pTemperature").value = p.temperature ?? 0;
-  document.getElementById("pMaxTokens").value = p.maxTokens ?? 2048;
-  document.getElementById("pTimeoutMs").value = p.timeoutMs ?? 30000;
-  document.getElementById("pHttpMethod").value = p.method || "POST";
-  document.getElementById("pHeadersJson").value = p.headersJson || "{}";
-  document.getElementById("pBodyTemplate").value = p.requestBodyTemplate || "";
-  document.getElementById("pResponsePath").value = p.responseJsonPath || "$.translation";
-  document.getElementById("pSystemPrompt").value = p.systemPrompt || "";
-  document.getElementById("pIgnoreResRegexs").value = (p.ignoreResRegexs || []).join("\n");
-
-  if (type === "chatgpt-oauth") refreshOauthStatus();
-}
-
-function captureProviderForm(providerId) {
-  const p = config.providers?.[providerId];
-  if (!p) return;
-
-  p.fallbackService = document.getElementById("pFallbackSel").value;
-  p.limit = Math.max(1, Math.min(50, Number(document.getElementById("pLimit").value) || 5));
-  p.batchSize = Math.max(1, Math.min(100, Number(document.getElementById("pBatchSize").value) || 4));
-
-  const setTrim = (id, key) => {
-    const val = document.getElementById(id)?.value.trim();
-    if (val !== undefined) p[key] = val;
-  };
-  setTrim("pApiUrl", "apiUrl");
-  setTrim("pEndpoint", "endpoint");
-  setTrim("pDeployment", "deployment");
-  setTrim("pApiVersion", "apiVersion");
-  setTrim("pApiKey", "apiKey");
-  setTrim("pAccessKeyId", "accessKeyId");
-  setTrim("pAccessKeySecret", "accessKeySecret");
-  setTrim("pSecretId", "secretId");
-  setTrim("pAppId", "appId");
-  setTrim("pAppKey", "appKey");
-  setTrim("pSecretKey", "secretKey");
-  setTrim("pClientId", "clientId");
-  setTrim("pClientSecret", "clientSecret");
-  setTrim("pToken", "token");
-  setTrim("pRegion", "region");
-  setTrim("pModel", "model");
-  p.reasoningEffort = document.getElementById("pReasoningEffort").value || "low";
-  p.temperature = Number(document.getElementById("pTemperature").value) || 0;
-  p.maxTokens = Number(document.getElementById("pMaxTokens").value) || 2048;
-  p.timeoutMs = Number(document.getElementById("pTimeoutMs").value) || 30000;
-  p.method = document.getElementById("pHttpMethod").value || "POST";
-  p.headersJson = document.getElementById("pHeadersJson").value.trim() || "{}";
-  p.requestBodyTemplate = document.getElementById("pBodyTemplate").value;
-  p.responseJsonPath = document.getElementById("pResponsePath").value.trim() || "$.translation";
-  const sysVal = document.getElementById("pSystemPrompt").value.trim();
-  if (sysVal) p.systemPrompt = sysVal;
-  p.ignoreResRegexs = linesToArray(document.getElementById("pIgnoreResRegexs").value);
-}
-
-let oauthPollTimer = null;
-async function refreshOauthStatus() {
-  const st = await rpc("chatgptOauthStatus").catch(() => null);
-  const textEl = document.getElementById("oauthStateText");
-  const codeRow = document.getElementById("oauthCodeRow");
-  const userCodeEl = document.getElementById("oauthUserCode");
-  const startBtn = document.getElementById("oauthStartBtn");
-  const cancelBtn = document.getElementById("oauthCancelBtn");
-  const logoutBtn = document.getElementById("oauthLogoutBtn");
-  if (!textEl || !st) return;
-
-  clearTimeout(oauthPollTimer);
-  if (st.status === "pending") {
-    textEl.textContent = "正在等待 ChatGPT 授权确认…";
-    codeRow.classList.remove("hidden");
-    userCodeEl.textContent = st.userCode || "";
-    startBtn.classList.add("hidden");
-    cancelBtn.classList.remove("hidden");
-    logoutBtn.classList.add("hidden");
-    oauthPollTimer = setTimeout(refreshOauthStatus, 3000);
-  } else if (st.loggedIn) {
-    const exp = st.account?.expiresAt ? new Date(st.account.expiresAt).toLocaleString() : "";
-    textEl.textContent = `已登录：${st.account?.email || "ChatGPT 账号"} · ${st.account?.planType || "Plus/Pro"}${exp ? ` · 有效期至 ${exp}` : ""}`;
-    codeRow.classList.add("hidden");
-    startBtn.classList.remove("hidden");
-    startBtn.textContent = "重新登录";
-    cancelBtn.classList.add("hidden");
-    logoutBtn.classList.remove("hidden");
-  } else {
-    textEl.textContent = st.error ? `授权失败：${st.error}` : "尚未登录 ChatGPT OAuth 账号";
-    codeRow.classList.add("hidden");
-    startBtn.classList.remove("hidden");
-    startBtn.textContent = "发起设备码登录";
-    cancelBtn.classList.add("hidden");
-    logoutBtn.classList.add("hidden");
-  }
-}
-
-function renderExperts() {
-  const all = [...(config.customExperts || []), ...BUILTIN_AI_EXPERTS];
-  populateSelect(
-    "activeExpertSel",
-    [
-      { value: "smart", label: "智能选择" },
-      ...all.map((e) => ({ value: e.id, label: e.name })),
-    ],
-    config.activeExpertId || "smart",
-  );
-
-  const list = document.getElementById("expertsList");
-  list.innerHTML = "";
-  for (const exp of all) {
-    const isCustom = (config.customExperts || []).some((c) => c.id === exp.id);
-    const card = document.createElement("div");
-    card.className = "list-item";
-    card.innerHTML = `
-      <div class="list-head">
-        <div><span class="list-title">${exp.name}</span><span class="list-meta">${isCustom ? "自定义" : "内置"}</span></div>
-        ${isCustom ? `<button class="btn btn-sm btn-danger" data-del-exp="${exp.id}">删除</button>` : ""}
-      </div>
-      <div class="row-sub">${exp.description || ""}</div>
-      ${exp.matches?.length ? `<div class="row-sub mono" style="margin-top:4px;">匹配站点：${exp.matches.join(", ")}</div>` : ""}
-    `;
-    list.appendChild(card);
-  }
-
-  list.querySelectorAll("[data-del-exp]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = btn.dataset.delExp;
-      config.customExperts = (config.customExperts || []).filter((e) => e.id !== id);
-      if (config.activeExpertId === id) config.activeExpertId = "smart";
-      config = await rpc("saveConfig", {
-        customExperts: config.customExperts,
-        activeExpertId: config.activeExpertId,
+function initSegmentedControls() {
+  document.querySelectorAll(".seg-control[data-bind]").forEach((group) => {
+    if (group.dataset.segWired === "1") return;
+    group.dataset.segWired = "1";
+    const sel = document.getElementById(group.dataset.bind);
+    if (!sel) return;
+    group.querySelectorAll("button[data-val]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (sel.value === btn.dataset.val) return;
+        sel.value = btn.dataset.val;
+        syncAllSegmentedControls();
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
       });
-      renderExperts();
-      flashStatus("已删除自定义专家");
     });
   });
 }
 
-function renderGlossaries() {
-  const builtinList = document.getElementById("builtinGlossaryList");
-  builtinList.innerHTML = "";
-  for (const g of BUILTIN_GLOSSARIES) {
-    const enabled = Object.prototype.hasOwnProperty.call(config.builtinGlossaryEnabled || {}, g.id)
-      ? Boolean(config.builtinGlossaryEnabled[g.id])
-      : g.enabled;
-    const item = document.createElement("div");
-    item.className = "list-item";
-    item.innerHTML = `
-      <div class="list-head">
-        <div><span class="list-title">${g.name}</span><span class="list-meta">${g.entries.length} 条</span></div>
-        <input type="checkbox" class="toggle-switch" data-bg-id="${g.id}" ${enabled ? "checked" : ""} />
-      </div>
-      <div class="row-sub">${g.entries.slice(0, 5).map((e) => `${e.source} → ${e.target}`).join(" · ")}</div>
-    `;
-    builtinList.appendChild(item);
-  }
-  builtinList.querySelectorAll("[data-bg-id]").forEach((cb) => {
-    cb.addEventListener("change", async () => {
-      config.builtinGlossaryEnabled = {
-        ...(config.builtinGlossaryEnabled || {}),
-        [cb.dataset.bgId]: cb.checked,
-      };
-      config = await rpc("saveConfig", { builtinGlossaryEnabled: config.builtinGlossaryEnabled });
-      flashStatus("术语库状态已更新");
-    });
-  });
-
-  const customList = document.getElementById("customGlossaryList");
-  customList.innerHTML = "";
-  const customs = config.glossaries || [];
-  if (!customs.length) {
-    customList.innerHTML = '<div class="row-sub" style="margin-bottom:8px;">尚未创建自定义术语库。</div>';
-  }
-  customs.forEach((g, idx) => {
-    const item = document.createElement("div");
-    item.className = "list-item";
-    item.innerHTML = `
-      <div class="list-head">
-        <div><span class="list-title">${g.name}</span><span class="list-meta">${g.entries?.length || 0} 条</span></div>
-        <div style="display:flex;gap:8px;align-items:center;">
-          <input type="checkbox" class="toggle-switch" data-cg-toggle="${idx}" ${g.enabled ? "checked" : ""} />
-          <button class="btn btn-sm" data-cg-export="${idx}">导出 CSV</button>
-          <button class="btn btn-sm btn-danger" data-cg-del="${idx}">删除</button>
-        </div>
-      </div>
-      <div class="row-sub">${(g.entries || []).slice(0, 6).map((e) => `${e.source} → ${e.target}`).join(" · ")}</div>
-    `;
-    customList.appendChild(item);
-  });
-
-  customList.querySelectorAll("[data-cg-toggle]").forEach((cb) => {
-    cb.addEventListener("change", async () => {
-      config.glossaries[Number(cb.dataset.cgToggle)].enabled = cb.checked;
-      config = await rpc("saveConfig", { glossaries: config.glossaries });
-      flashStatus("术语库状态已保存");
-    });
-  });
-  customList.querySelectorAll("[data-cg-export]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const g = config.glossaries[Number(btn.dataset.cgExport)];
-      const csv = serializeGlossaryCsv(g.entries);
-      const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${g.name || "glossary"}.csv`;
-      a.click();
-      URL.revokeObjectURL(url);
-    });
-  });
-  customList.querySelectorAll("[data-cg-del]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const idx = Number(btn.dataset.cgDel);
-      config.glossaries = config.glossaries.filter((_, i) => i !== idx);
-      config = await rpc("saveConfig", { glossaries: config.glossaries });
-      renderGlossaries();
-      flashStatus("已删除术语库");
-    });
-  });
-}
-
-async function refreshDiagnostics() {
-  const stats = await rpc("getCacheStats").catch(() => ({ databases: 0, entries: 0 }));
-  document.getElementById("cacheStats").textContent =
-    `本地已缓存 ${stats.entries} 条段落译文，分布在 ${stats.databases} 个独立 IndexedDB 分库中。`;
-  const snap = await rpc("getPermitSnapshot").catch(() => []);
-  document.getElementById("permitSnapshot").textContent = JSON.stringify(snap, null, 2);
-}
-
-async function saveAll() {
-  captureProviderForm(currentEditProviderId);
-
-  const rawCustomRules = document.getElementById("customSiteRules").value.trim();
-  let customSiteRules = [];
-  if (rawCustomRules) {
-    const valRes = await rpc("validateRules", { rules: rawCustomRules }).catch((e) => ({ ok: false, errors: [e.message] }));
-    if (!valRes?.ok) {
-      flashStatus(`自定义规则校验失败：${(valRes?.errors || []).join("; ")}`, true);
-      return;
-    }
-    customSiteRules = JSON.parse(rawCustomRules);
-    if (!Array.isArray(customSiteRules)) customSiteRules = [customSiteRules];
-  }
-
-  const modeUrlParsed = parseJsonOrFallback(document.getElementById("modeByUrlJson").value, {}, "按网址模式 JSON");
-  const modeLangParsed = parseJsonOrFallback(document.getElementById("modeByLangJson").value, {}, "按语种模式 JSON");
-  const themePatParsed = parseJsonOrFallback(document.getElementById("themePatternsJson").value, {}, "按网址主题 JSON");
-  const voicesParsed = parseJsonOrFallback(document.getElementById("selectionVoicesJson").value, {}, "TTS 语音 JSON");
-  for (const chk of [modeUrlParsed, modeLangParsed, themePatParsed, voicesParsed]) {
-    if (!chk.ok) {
-      flashStatus(chk.error, true);
-      return;
-    }
-  }
-
-  config.uiLanguage = document.getElementById("uiLanguageSel").value || "auto";
-  setUiLocaleOverride(config.uiLanguage);
-
-  config.enabled = document.getElementById("masterEnabled").checked;
-  config.activeProvider = document.getElementById("activeProviderSel").value;
-  config.sceneServices = {
-    webpage: document.getElementById("sceneWebpageSel").value,
-    mouseHover: document.getElementById("sceneHoverSel").value,
-    selection: document.getElementById("sceneSelectionSel").value,
-    screenshotArea: document.getElementById("sceneAreaSel").value,
-    inputBox: document.getElementById("sceneInputSel").value,
-  };
-  config.targetLanguage = document.getElementById("targetLangSel").value;
-  config.theme = document.getElementById("themeSel").value;
-  config.translationMode = document.getElementById("modeSel").value;
-  config.translationArea = document.getElementById("areaSel").value;
-  config.translationPosition = document.getElementById("posSel").value;
-  config.translationFont = document.getElementById("translationFont").value.trim() || "inherit";
-  config.translationFontSize = document.getElementById("translationFontSize").value.trim() || "inherit";
-  config.translationColor = document.getElementById("translationColor").value.trim();
-  config.translationLineHeight = document.getElementById("translationLineHeight").value.trim() || "inherit";
-  config.translationSpacing = Math.max(0, Math.min(24, Number(document.getElementById("spacingInput").value) || 0));
-  config.lineBreakMaxTextCount = Math.max(0, Number(document.getElementById("lineBreakMaxTextCount").value) || 0);
-  config.translationMask = document.getElementById("translationMask").checked;
-  config.enableEditTranslation = document.getElementById("enableEditTranslation").checked;
-  config.translateToPageEndImmediately = document.getElementById("translateToPageEndImmediately").checked;
-  config.immediateConcurrency = Math.max(1, Math.min(8, Number(document.getElementById("immediateConcurrency").value) || 4));
-  config.enablePreLineTranslation = document.getElementById("enablePreLineTranslation").checked;
-  config.enableRichInlineTags = document.getElementById("enableRichInlineTags").checked;
-  config.enableSearchEnhancement = document.getElementById("enableSearchEnhancement").checked;
-  config.enableCache = document.getElementById("enableCache").checked;
-
-  config.showFloatingBall = document.getElementById("showFloatingBall").checked;
-  config.floatBallPosition = document.getElementById("floatBallPosition").value || "right";
-  const rawTrans = Number(document.getElementById("floatBallTransparency").value);
-  config.floatBallTransparency = Number.isFinite(rawTrans) ? rawTrans : 30;
-  config.floatBallBlockUrls = linesToArray(document.getElementById("floatBallBlockUrls").value);
-
-  config.enableHoverTranslate = document.getElementById("enableHoverTranslate").checked;
-  config.hoverModifierKey = document.getElementById("hoverKey").value;
-  config.hoverDirectMode = document.getElementById("hoverDirectMode").checked;
-
-  const selEnabled = document.getElementById("enableSelectionTranslate").checked;
-  const selStyle = document.getElementById("selectionTriggerSel").value || "icon-click";
-  config.selectionTriggerMode = selEnabled ? selStyle : "off";
-  config.selectionMode = selEnabled ? (selStyle === "direct" ? "direct" : "icon") : "off";
-  config.selectionDictionary = document.getElementById("selectionDictionary").checked;
-  config.selectionAutoRead = document.getElementById("selectionAutoRead").checked;
-  config.selectionSitePatterns = linesToArray(document.getElementById("selectionSitePatterns").value);
-  config.selectionBlockUrls = linesToArray(document.getElementById("selectionBlockUrls").value);
-  config.selectionVoices = voicesParsed.value;
-
-  config.enableScreenshotArea = document.getElementById("enableScreenshotArea").checked;
-  config.screenshotHoldKey = (document.getElementById("screenshotHoldKey").value.trim() || "z")[0].toLowerCase();
-
-  config.enableInputTranslation = document.getElementById("enableInputTranslation").checked;
-  config.enableTripleSpaceInput = document.getElementById("enableTripleSpaceInput").checked;
-  config.inputTargetLanguage = document.getElementById("inputTargetLangSel").value;
-  config.inputMode = document.getElementById("inputTriggerModeSel").value || "both";
-  config.inputTranslationMode = document.getElementById("inputModeSel").value;
-  config.inputStartingKey = document.getElementById("inputStartingKey").value.trim() || "//";
-  config.inputTrailingTriggerTimes = Math.max(2, Math.min(5, Number(document.getElementById("inputTrailingTimes").value) || 3));
-  config.inputConfirmLength = Math.max(20, Number(document.getElementById("inputConfirmLength").value) || 200);
-  config.inputShowTargetBar = document.getElementById("inputShowTargetBar").checked;
-  config.enableEnToZhInputTargetLang = document.getElementById("enableEnToZhInput").checked;
-  config.inputBlockUrls = linesToArray(document.getElementById("inputBlockUrls").value);
-
-  config.activeExpertId = document.getElementById("activeExpertSel").value;
-  config.aiRefined = {
-    enabled: document.getElementById("aiRefinedEnabled").checked,
-    enableArticleTerminology: document.getElementById("aiRefinedTerms").checked,
-    showExtractionResults: true,
-    showHighlights: document.getElementById("aiRefinedHighlights").checked,
-  };
-
-  config.autoTranslateDomains = linesToArray(document.getElementById("autoDomains").value);
-  config.userBlockUrls = linesToArray(document.getElementById("blockUrls").value);
-  config.dualModeDomains = linesToArray(document.getElementById("dualDomains").value);
-  config.translationOnlyDomains = linesToArray(document.getElementById("onlyDomains").value);
-  config.wholePageDomains = linesToArray(document.getElementById("wholePageDomains").value);
-  config.mainAreaDomains = linesToArray(document.getElementById("mainAreaDomains").value);
-  config.alwaysTranslateLangs = csvToArray(document.getElementById("alwaysTranslateLangs").value);
-  config.neverTranslateLangs = csvToArray(document.getElementById("neverTranslateLangs").value);
-  config.translationLanguagePairs = parsePairsInput(document.getElementById("translationLanguagePairs").value);
-  config.translationModeUrlPattern = modeUrlParsed.value;
-  config.translationModeLanguagePattern = modeLangParsed.value;
-  config.translationThemePatterns = themePatParsed.value;
-  config.customSiteRules = customSiteRules;
-  config.remoteRules = {
-    ...(config.remoteRules || {}),
-    enabled: document.getElementById("remoteRulesEnabled").checked,
-    url: document.getElementById("remoteRulesUrl").value.trim(),
-    refreshHours: Math.max(1, Number(document.getElementById("remoteRulesHours").value) || 24),
-  };
-
-  config.localShortcuts = {
-    toggleTranslatePage: document.getElementById("scTogglePage").value.trim(),
-    toggleTranslationMode: document.getElementById("scToggleMode").value.trim(),
-    toggleTranslationArea: document.getElementById("scToggleArea").value.trim(),
-    toggleTranslationMask: document.getElementById("scToggleMask").value.trim(),
-    toggleImmediateEnd: document.getElementById("scImmediateEnd").value.trim(),
-    toggleHoverDirect: document.getElementById("scHoverDirect").value.trim(),
-    screenshotAreaTranslate: document.getElementById("scScreenshot").value.trim(),
-    translateInputBox: document.getElementById("scInputBox").value.trim(),
-    searchBilingual: document.getElementById("scSearchBilingual").value.trim(),
-    toggleSidePanel: document.getElementById("scSidePanel").value.trim(),
-  };
-
-  config.enablePiiMasking = document.getElementById("enablePiiMasking").checked;
-  config.debug = document.getElementById("debugMode").checked;
-  config.customGlobalCss = document.getElementById("customGlobalCss").value;
-
-  config = await rpc("saveConfig", config);
-  updateThemePreview();
-  flashStatus("已自动保存");
-}
+const JSON_TEXTAREA_IDS = new Set([
+  "customSiteRules",
+  "modeByUrlJson",
+  "modeByLangJson",
+  "themePatternsJson",
+  "selectionVoicesJson",
+  "pHeadersJson",
+]);
 
 const AUTO_SAVE_IGNORE_IDS = new Set([
   "navSearch",
@@ -687,32 +347,227 @@ const AUTO_SAVE_IGNORE_IDS = new Set([
   "importFile",
 ]);
 
-function setupAutoSave() {
-  const bindEl = (el) => {
-    if (!el || AUTO_SAVE_IGNORE_IDS.has(el.id)) return;
-    if (el.dataset.bgId || el.dataset.cgToggle !== undefined) return;
-    if (el.classList.contains("recorder")) return;
-    const tag = el.tagName;
-    const type = (el.type || "").toLowerCase();
-    if (tag === "SELECT" || type === "checkbox" || type === "radio") {
-      el.addEventListener("change", () => scheduleAutoSave(true));
-    } else if (type === "range") {
-      el.addEventListener("input", () => scheduleAutoSave(false));
-      el.addEventListener("change", () => scheduleAutoSave(true));
-    } else {
-      el.addEventListener("input", () => scheduleAutoSave(false));
-      el.addEventListener("change", () => scheduleAutoSave(true));
-    }
-  };
-
-  document.querySelectorAll("aside .nav-switch input, main input, main select, main textarea").forEach(bindEl);
+function hydrateSimpleFieldsFromConfig(cfg) {
+  document.getElementById("uiLanguageSel").value = cfg.uiLanguage || "auto";
+  document.getElementById("activeProviderSel").value = cfg.activeProvider || "google-free";
+  document.getElementById("targetLangSel").value = cfg.targetLanguage || "zh-CN";
+  document.getElementById("themeSel").value = cfg.theme || "default";
+  document.getElementById("modeSel").value = cfg.translationMode || "dual";
+  document.getElementById("areaSel").value = cfg.translationArea || "all";
+  document.getElementById("posSel").value = cfg.translationPosition || "after";
+  document.getElementById("translationMask").checked = Boolean(cfg.translationMask);
+  document.getElementById("showFloatingBall").checked = cfg.showFloatingBall !== false;
+  document.getElementById("autoDomains").value = (cfg.autoTranslateDomains || []).join("\n");
+  document.getElementById("blockUrls").value = (cfg.userBlockUrls || []).join("\n");
+  document.getElementById("floatBallBlockUrls").value = (cfg.floatBallBlockUrls || []).join("\n");
+  syncAllSegmentedControls();
+  updateThemePreview();
 }
 
 async function init() {
-  setupNavigation();
-  setupShortcutRecorders();
+  const nav = setupNavigation();
   config = await rpc("getConfig");
   setUiLocaleOverride(config.uiLanguage);
+  applyI18nToDom(document);
+  nav.refreshActiveHeading();
+
+  // Populate dynamic extension version from manifest.json
+  const version = globalThis.chrome?.runtime?.getManifest?.()?.version || "1.0.0";
+  const sideVer = document.querySelector(".brand .ver");
+  if (sideVer) sideVer.textContent = `v${version}`;
+  const aboutHeading = document.querySelector("#sec-about h2");
+  if (aboutHeading) aboutHeading.textContent = `Open Translate v${version}`;
+
+  let providersCtrl;
+  let expertsCtrl;
+
+  function scheduleAutoSave(immediate = false) {
+    clearTimeout(autoSaveTimer);
+    if (immediate) {
+      autoSaveTimer = null;
+      saveAll();
+      return;
+    }
+    autoSaveTimer = setTimeout(() => {
+      autoSaveTimer = null;
+      saveAll();
+    }, 300);
+  }
+
+  function saveAll() {
+    const run = async () => {
+      providersCtrl.captureProviderForm();
+
+      const jsonWarnings = [];
+      const rawCustomRules = document.getElementById("customSiteRules").value.trim();
+      let customSiteRules = config.customSiteRules || [];
+      if (!rawCustomRules) {
+        customSiteRules = [];
+      } else {
+        const valRes = await rpc("validateRules", { rules: rawCustomRules }).catch((e) => ({ ok: false, errors: [e.message] }));
+        if (valRes?.ok) {
+          const parsed = JSON.parse(rawCustomRules);
+          customSiteRules = Array.isArray(parsed) ? parsed : [parsed];
+        } else {
+          jsonWarnings.push(`自定义规则无效（已保留原值）：${(valRes?.errors || []).join("; ")}`);
+        }
+      }
+
+      const modeUrlParsed = parseJsonOrFallback(document.getElementById("modeByUrlJson").value, {}, "按网址模式 JSON");
+      const modeLangParsed = parseJsonOrFallback(document.getElementById("modeByLangJson").value, {}, "按语种模式 JSON");
+      const themePatParsed = parseJsonOrFallback(document.getElementById("themePatternsJson").value, {}, "按网址主题 JSON");
+      const voicesParsed = parseJsonOrFallback(document.getElementById("selectionVoicesJson").value, {}, "TTS 语音 JSON");
+      for (const chk of [modeUrlParsed, modeLangParsed, themePatParsed, voicesParsed]) {
+        if (!chk.ok) jsonWarnings.push(chk.error);
+      }
+
+      const uiLang = document.getElementById("uiLanguageSel").value || "auto";
+      setUiLocaleOverride(uiLang);
+      applyI18nToDom(document);
+      nav.refreshActiveHeading();
+
+      const selEnabled = document.getElementById("enableSelectionTranslate").checked;
+      const selStyle = document.getElementById("selectionTriggerSel").value || "icon-click";
+      const rawTrans = Number(document.getElementById("floatBallTransparency").value);
+
+      // Scoped patch (excludes customExperts / glossaries / builtinGlossaryEnabled so concurrent SidePanel/sub-module saves aren't clobbered)
+      const patch = {
+        uiLanguage: uiLang,
+        enabled: document.getElementById("masterEnabled").checked,
+        activeProvider: document.getElementById("activeProviderSel").value,
+        providers: config.providers,
+        sceneServices: {
+          webpage: document.getElementById("sceneWebpageSel").value,
+          mouseHover: document.getElementById("sceneHoverSel").value,
+          selection: document.getElementById("sceneSelectionSel").value,
+          screenshotArea: document.getElementById("sceneAreaSel").value,
+          inputBox: document.getElementById("sceneInputSel").value,
+        },
+        targetLanguage: document.getElementById("targetLangSel").value,
+        theme: document.getElementById("themeSel").value,
+        translationMode: document.getElementById("modeSel").value,
+        translationArea: document.getElementById("areaSel").value,
+        translationPosition: document.getElementById("posSel").value,
+        translationFont: document.getElementById("translationFont").value.trim() || "inherit",
+        translationFontSize: document.getElementById("translationFontSize").value.trim() || "inherit",
+        translationColor: document.getElementById("translationColor").value.trim(),
+        translationLineHeight: document.getElementById("translationLineHeight").value.trim() || "inherit",
+        translationSpacing: Math.max(0, Math.min(24, Number(document.getElementById("spacingInput").value) || 0)),
+        lineBreakMaxTextCount: Math.max(0, Number(document.getElementById("lineBreakMaxTextCount").value) || 0),
+        translationMask: document.getElementById("translationMask").checked,
+        enableEditTranslation: document.getElementById("enableEditTranslation").checked,
+        translateToPageEndImmediately: document.getElementById("translateToPageEndImmediately").checked,
+        immediateConcurrency: Math.max(1, Math.min(8, Number(document.getElementById("immediateConcurrency").value) || 4)),
+        enablePreLineTranslation: document.getElementById("enablePreLineTranslation").checked,
+        enableRichInlineTags: document.getElementById("enableRichInlineTags").checked,
+        enableSearchEnhancement: document.getElementById("enableSearchEnhancement").checked,
+        enableCache: document.getElementById("enableCache").checked,
+        showFloatingBall: document.getElementById("showFloatingBall").checked,
+        floatBallPosition: document.getElementById("floatBallPosition").value || "right",
+        floatBallTransparency: Number.isFinite(rawTrans) ? rawTrans : 30,
+        floatBallBlockUrls: linesToArray(document.getElementById("floatBallBlockUrls").value),
+        enableHoverTranslate: document.getElementById("enableHoverTranslate").checked,
+        hoverModifierKey: document.getElementById("hoverKey").value,
+        hoverDirectMode: document.getElementById("hoverDirectMode").checked,
+        selectionTriggerMode: selEnabled ? selStyle : "off",
+        selectionMode: selEnabled ? (selStyle === "direct" ? "direct" : "icon") : "off",
+        selectionDictionary: document.getElementById("selectionDictionary").checked,
+        selectionAutoRead: document.getElementById("selectionAutoRead").checked,
+        selectionSitePatterns: linesToArray(document.getElementById("selectionSitePatterns").value),
+        selectionBlockUrls: linesToArray(document.getElementById("selectionBlockUrls").value),
+        selectionVoices: voicesParsed.ok ? voicesParsed.value : (config.selectionVoices || {}),
+        enableScreenshotArea: document.getElementById("enableScreenshotArea").checked,
+        screenshotHoldKey: (document.getElementById("screenshotHoldKey").value.trim() || "z")[0].toLowerCase(),
+        enableInputTranslation: document.getElementById("enableInputTranslation").checked,
+        enableTripleSpaceInput: document.getElementById("enableTripleSpaceInput").checked,
+        inputTargetLanguage: document.getElementById("inputTargetLangSel").value,
+        inputMode: document.getElementById("inputTriggerModeSel").value || "both",
+        inputTranslationMode: document.getElementById("inputModeSel").value,
+        inputStartingKey: document.getElementById("inputStartingKey").value.trim() || "//",
+        inputTrailingTriggerTimes: Math.max(2, Math.min(5, Number(document.getElementById("inputTrailingTimes").value) || 3)),
+        inputConfirmLength: Math.max(0, Number(document.getElementById("inputConfirmLength").value) || 0),
+        inputShowTargetBar: document.getElementById("inputShowTargetBar").checked,
+        enableEnToZhInputTargetLang: document.getElementById("enableEnToZhInput").checked,
+        inputBlockUrls: linesToArray(document.getElementById("inputBlockUrls").value),
+        activeExpertId: document.getElementById("activeExpertSel").value,
+        aiRefined: {
+          enabled: document.getElementById("aiRefinedEnabled").checked,
+          enableArticleTerminology: document.getElementById("aiRefinedTerms").checked,
+          showExtractionResults: true,
+          showHighlights: document.getElementById("aiRefinedHighlights").checked,
+        },
+        autoTranslateDomains: linesToArray(document.getElementById("autoDomains").value),
+        userBlockUrls: linesToArray(document.getElementById("blockUrls").value),
+        dualModeDomains: linesToArray(document.getElementById("dualDomains").value),
+        translationOnlyDomains: linesToArray(document.getElementById("onlyDomains").value),
+        wholePageDomains: linesToArray(document.getElementById("wholePageDomains").value),
+        mainAreaDomains: linesToArray(document.getElementById("mainAreaDomains").value),
+        alwaysTranslateLangs: csvToArray(document.getElementById("alwaysTranslateLangs").value),
+        neverTranslateLangs: csvToArray(document.getElementById("neverTranslateLangs").value),
+        translationLanguagePairs: parsePairsInput(document.getElementById("translationLanguagePairs").value),
+        translationModeUrlPattern: modeUrlParsed.ok ? modeUrlParsed.value : (config.translationModeUrlPattern || {}),
+        translationModeLanguagePattern: modeLangParsed.ok ? modeLangParsed.value : (config.translationModeLanguagePattern || {}),
+        translationThemePatterns: themePatParsed.ok ? themePatParsed.value : (config.translationThemePatterns || {}),
+        customSiteRules,
+        remoteRules: {
+          ...(config.remoteRules || {}),
+          enabled: document.getElementById("remoteRulesEnabled").checked,
+          url: document.getElementById("remoteRulesUrl").value.trim(),
+          refreshHours: Math.max(1, Number(document.getElementById("remoteRulesHours").value) || 24),
+        },
+        localShortcuts: {
+          toggleTranslatePage: document.getElementById("scTogglePage").value.trim(),
+          toggleTranslationMode: document.getElementById("scToggleMode").value.trim(),
+          toggleTranslationArea: document.getElementById("scToggleArea").value.trim(),
+          toggleTranslationMask: document.getElementById("scToggleMask").value.trim(),
+          toggleImmediateEnd: document.getElementById("scImmediateEnd").value.trim(),
+          toggleHoverDirect: document.getElementById("scHoverDirect").value.trim(),
+          screenshotAreaTranslate: document.getElementById("scScreenshot").value.trim(),
+          translateInputBox: document.getElementById("scInputBox").value.trim(),
+          searchBilingual: document.getElementById("scSearchBilingual").value.trim(),
+          toggleSidePanel: document.getElementById("scSidePanel").value.trim(),
+        },
+        enablePiiMasking: document.getElementById("enablePiiMasking").checked,
+        debug: document.getElementById("debugMode").checked,
+        customGlobalCss: document.getElementById("customGlobalCss").value,
+      };
+
+      isSavingLocally = true;
+      try {
+        config = await rpc("saveConfig", patch);
+        updateThemePreview();
+        if (jsonWarnings.length) {
+          flashStatus(`其他设置已保存；${jsonWarnings[0]}`, true);
+        } else {
+          flashStatus("已自动保存");
+        }
+      } catch (err) {
+        flashStatus(`保存失败：${err.message}`, true);
+      } finally {
+        isSavingLocally = false;
+      }
+    };
+    const next = saveInFlight.then(run, run);
+    saveInFlight = next.catch(() => {});
+    return next;
+  }
+
+  setupShortcutRecorders(scheduleAutoSave);
+
+  providersCtrl = createProvidersController({
+    getConfig: () => config,
+    setConfig: (c) => { config = c; },
+    flashStatus,
+    scheduleAutoSave,
+    saveAll,
+  });
+  expertsCtrl = createExpertsController({
+    getConfig: () => config,
+    setConfig: (c) => { config = c; },
+    populateSelect,
+    flashStatus,
+  });
+  const backupCtrl = createBackupController({ saveAll, flashStatus });
 
   const providerOpts = Object.entries(config.providers || {}).map(([id, p]) => ({ value: id, label: p.name || id }));
   const fallbackOpts = [{ value: "", label: "不启用备用服务" }, ...providerOpts];
@@ -732,18 +587,7 @@ async function init() {
   populateSelect("inputTargetLangSel", langOpts, config.inputTargetLanguage || "en");
   populateSelect("themeSel", themeOpts, config.theme || "default");
 
-  currentEditProviderId = config.activeProvider;
-  loadProviderForm(currentEditProviderId);
-  document.getElementById("providerEditSel").addEventListener("change", (ev) => {
-    captureProviderForm(currentEditProviderId);
-    if (autoSaveTimer) {
-      clearTimeout(autoSaveTimer);
-      autoSaveTimer = null;
-      saveAll();
-    }
-    currentEditProviderId = ev.target.value;
-    loadProviderForm(currentEditProviderId);
-  });
+  providersCtrl.loadProviderForm(config.activeProvider);
 
   document.getElementById("uiLanguageSel").value = config.uiLanguage || "auto";
   document.getElementById("modeSel").value = config.translationMode || "dual";
@@ -804,7 +648,7 @@ async function init() {
   document.getElementById("inputModeSel").value = config.inputTranslationMode || "translation";
   document.getElementById("inputStartingKey").value = config.inputStartingKey || "//";
   document.getElementById("inputTrailingTimes").value = config.inputTrailingTriggerTimes || 3;
-  document.getElementById("inputConfirmLength").value = config.inputConfirmLength || 200;
+  document.getElementById("inputConfirmLength").value = config.inputConfirmLength ?? 200;
   document.getElementById("inputShowTargetBar").checked = config.inputShowTargetBar !== false;
   document.getElementById("enableEnToZhInput").checked = config.enableEnToZhInputTargetLang !== false;
   document.getElementById("inputBlockUrls").value = (config.inputBlockUrls || []).join("\n");
@@ -835,9 +679,14 @@ async function init() {
   document.getElementById("remoteRulesUrl").value = config.remoteRules?.url || "";
   document.getElementById("remoteRulesHours").value = config.remoteRules?.refreshHours || 24;
 
-  const previewList = SITE_RULES.slice(0, 24).map((r) => r.id).join("、");
+  // Fetch full 660+ builtin rule summary from Service Worker (zero 230KB load in Options UI)
+  const rulesSummary = await rpc("getBuiltinRulesSummary").catch(() => ({
+    total: SITE_RULES.length,
+    previewIds: SITE_RULES.slice(0, 24).map((r) => r.id),
+  }));
+  const previewList = (rulesSummary?.previewIds || []).join("、");
   document.getElementById("builtinRulesSummary").textContent =
-    `已内置 ${SITE_RULES.length} 个主流网站精准规则（包含 ${previewList} 等 ${SITE_RULES.length} 项）：`;
+    `已内置 ${rulesSummary.total} 个主流网站精准规则（包含 ${previewList} 等 ${rulesSummary.total} 项）：`;
   document.getElementById("customSiteRules").value =
     config.customSiteRules?.length ? JSON.stringify(config.customSiteRules, null, 2) : "";
 
@@ -860,7 +709,6 @@ async function init() {
   initSegmentedControls();
   syncAllSegmentedControls();
 
-  // Wire quick theme swatches + color picker + instant live preview
   document.querySelectorAll("#themeSwatches .theme-swatch-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const sel = document.getElementById("themeSel");
@@ -874,9 +722,8 @@ async function init() {
   const colorText = document.getElementById("translationColor");
   const colorPicker = document.getElementById("translationColorPicker");
   const syncColorPicker = () => {
-    if (!colorPicker || !colorText) return;
-    const val = colorText.value.trim();
-    if (/^#[0-9a-fA-F]{6}$/.test(val)) colorPicker.value = val;
+    const v = colorText?.value.trim() || "";
+    if (colorPicker && /^#[0-9a-fA-F]{6}$/.test(v)) colorPicker.value = v;
   };
   syncColorPicker();
   colorPicker?.addEventListener("input", () => {
@@ -895,231 +742,48 @@ async function init() {
   });
 
   updateThemePreview();
-  renderExperts();
-  renderGlossaries();
-  setupAutoSave();
+  expertsCtrl.renderExperts();
+  expertsCtrl.renderGlossaries();
 
-  // OAuth Buttons
-  document.getElementById("oauthStartBtn").addEventListener("click", async () => {
-    await rpc("chatgptOauthStart");
-    refreshOauthStatus();
-  });
-  document.getElementById("oauthCancelBtn").addEventListener("click", async () => {
-    await rpc("chatgptOauthCancel");
-    refreshOauthStatus();
-  });
-  document.getElementById("oauthLogoutBtn").addEventListener("click", async () => {
-    await rpc("chatgptOauthLogout");
-    refreshOauthStatus();
-  });
-  document.getElementById("oauthCopyCodeBtn").addEventListener("click", async () => {
-    const code = document.getElementById("oauthUserCode").textContent;
-    if (code) await navigator.clipboard.writeText(code);
-    flashStatus("✓ 设备代码已复制");
-  });
-  document.getElementById("importCodexBtn").addEventListener("click", async () => {
-    const raw = document.getElementById("codexAuthJsonInput").value.trim();
-    if (!raw) return;
-    try {
-      await rpc("chatgptOauthImportCodex", { json: raw });
-      document.getElementById("codexAuthJsonInput").value = "";
-      await refreshOauthStatus();
-      flashStatus("✓ Codex auth.json 导入成功");
-    } catch (err) {
-      flashStatus(`导入失败：${err.message}`, true);
-    }
-  });
-  document.getElementById("refreshChatgptModelsBtn").addEventListener("click", async () => {
-    const models = await rpc("chatgptOauthModels", { force: true }).catch(() => []);
-    if (models.length) {
-      document.getElementById("pModel").value = models[0];
-      flashStatus(`✓ 已获取到 ${models.length} 个模型 (${models.slice(0, 3).join(", ")}...)`);
-    }
-  });
-
-  // Remote rules sync & validate rules
-  document.getElementById("refreshRemoteRulesBtn").addEventListener("click", async () => {
-    await saveAll();
-    const st = document.getElementById("remoteRulesStatus");
-    st.textContent = "同步中…";
-    const res = await rpc("refreshRemoteRules").catch((e) => ({ error: e.message }));
-    st.textContent = res?.error
-      ? `同步失败：${res.error}`
-      : `已同步 ${res?.rules?.length || 0} 条规则 (${new Date().toLocaleTimeString()})`;
-  });
-  document.getElementById("validateRulesBtn").addEventListener("click", async () => {
-    const raw = document.getElementById("customSiteRules").value.trim();
-    const out = document.getElementById("rulesValidationMsg");
-    if (!raw) {
-      out.textContent = "当前为空，无需校验";
-      await saveAll();
-      return;
-    }
-    const res = await rpc("validateRules", { rules: raw });
-    if (res.ok) {
-      out.style.color = "#059669";
-      out.textContent = "✓ 规则结构完全合法";
-      await saveAll();
+  const bindEl = (el) => {
+    if (!el || AUTO_SAVE_IGNORE_IDS.has(el.id)) return;
+    if (el.dataset.bgId || el.dataset.cgToggle !== undefined) return;
+    if (el.classList.contains("recorder")) return;
+    const tag = el.tagName;
+    const type = (el.type || "").toLowerCase();
+    if (JSON_TEXTAREA_IDS.has(el.id)) {
+      el.addEventListener("change", () => scheduleAutoSave(true));
+    } else if (tag === "SELECT" || type === "checkbox" || type === "radio") {
+      el.addEventListener("change", () => scheduleAutoSave(true));
+    } else if (type === "range") {
+      el.addEventListener("input", () => scheduleAutoSave(false));
+      el.addEventListener("change", () => scheduleAutoSave(true));
     } else {
-      out.style.color = "#dc2626";
-      out.textContent = `✕ ${(res.errors || []).join(" | ")}`;
+      el.addEventListener("input", () => scheduleAutoSave(false));
+      el.addEventListener("change", () => scheduleAutoSave(true));
     }
+  };
+  document.querySelectorAll("aside .nav-switch input, main input, main select, main textarea").forEach(bindEl);
+
+  providersCtrl.bindEvents();
+  expertsCtrl.bindEvents();
+  backupCtrl.bindEvents();
+
+  // Live cross-page sync when Popup, SidePanel, or Content Script updates config
+  chrome.storage?.onChanged?.addListener((changes, area) => {
+    if (area !== "local" || !changes[CONFIG_STORAGE_KEY] || isSavingLocally) return;
+    config = mergeConfig(changes[CONFIG_STORAGE_KEY].newValue);
+    setUiLocaleOverride(config.uiLanguage);
+    applyI18nToDom(document);
+    nav.refreshActiveHeading();
+    hydrateSimpleFieldsFromConfig(config);
+    expertsCtrl.renderExperts();
+    expertsCtrl.renderGlossaries();
   });
 
-  document.getElementById("testOneServiceBtn").addEventListener("click", async () => {
-    await saveAll();
-    const out = document.getElementById("oneTestResult");
-    out.textContent = "测试中…";
-    const res = await rpc("testService", { providerId: currentEditProviderId });
-    out.innerHTML = res.ok
-      ? `<span class="status-tag status-ok">服务正常 ${res.latencyMs}ms</span> ${res.sample}`
-      : `<span class="status-tag status-err">失败 ${res.latencyMs}ms</span> ${res.error}`;
-  });
-
-  document.getElementById("testAllServicesBtn").addEventListener("click", async () => {
-    await saveAll();
-    const out = document.getElementById("batchTestResult");
-    out.textContent = "批量测速中…";
-    const ids = Object.keys(config.providers || {}).filter((id) => {
-      const p = config.providers[id];
-      return p.type === "google-free" || p.type === "bing-free" || p.type === "mock" || p.apiKey || p.accessKeyId || p.secretId || p.appId || p.appKey || p.token;
-    });
-    const results = await Promise.all(
-      ids.map(async (id) => ({ id, ...(await rpc("testService", { providerId: id })) })),
-    );
-    out.textContent = results.map((r) => `${r.id}: ${r.ok ? `${r.latencyMs}ms✓` : "失败"}`).join(" | ");
-  });
-
-  document.getElementById("addExpertBtn").addEventListener("click", async () => {
-    const name = document.getElementById("newExpertName").value.trim();
-    const prompt = document.getElementById("newExpertPrompt").value.trim();
-    if (!name || !prompt) {
-      flashStatus("请填写专家名称与 System Prompt", true);
-      return;
-    }
-    const exp = {
-      id: `custom-${Date.now()}`,
-      name,
-      description: "用户自定义专家策略",
-      matches: csvToArray(document.getElementById("newExpertMatches").value),
-      systemPrompt: prompt,
-    };
-    config.customExperts = [...(config.customExperts || []), exp];
-    config = await rpc("saveConfig", { customExperts: config.customExperts });
-    document.getElementById("newExpertName").value = "";
-    document.getElementById("newExpertMatches").value = "";
-    document.getElementById("newExpertPrompt").value = "";
-    renderExperts();
-    flashStatus("✓ 自定义 AI 专家已添加");
-  });
-
-  document.getElementById("addGlossaryBtn").addEventListener("click", async () => {
-    const name = document.getElementById("newGlossaryName").value.trim();
-    const entries = parseGlossaryCsv(document.getElementById("newGlossaryCsv").value);
-    if (!name || !entries.length) {
-      flashStatus("请填写术语库名称和至少一条有效词条", true);
-      return;
-    }
-    const g = {
-      id: `gloss-${Date.now()}`,
-      name,
-      enabled: true,
-      matches: csvToArray(document.getElementById("newGlossaryMatches").value),
-      entries,
-    };
-    config.glossaries = [...(config.glossaries || []), g];
-    config = await rpc("saveConfig", { glossaries: config.glossaries });
-    document.getElementById("newGlossaryName").value = "";
-    document.getElementById("newGlossaryMatches").value = "";
-    document.getElementById("newGlossaryCsv").value = "";
-    renderGlossaries();
-    flashStatus(`✓ 已保存术语库（${entries.length} 条）`);
-  });
-
-  const csvFile = document.getElementById("glossaryCsvFile");
-  document.getElementById("importGlossaryCsvBtn").addEventListener("click", () => csvFile.click());
-  csvFile.addEventListener("change", async () => {
-    const f = csvFile.files?.[0];
-    if (!f) return;
-    document.getElementById("newGlossaryName").value = f.name.replace(/\.[^.]+$/, "");
-    document.getElementById("newGlossaryCsv").value = await f.text();
-  });
-
-  document.getElementById("openChromeShortcutsBtn").addEventListener("click", () => {
-    chrome.tabs.create({ url: "chrome://extensions/shortcuts" });
-  });
-
-  document.getElementById("exportBtn").addEventListener("click", async () => {
-    await saveAll();
-    const includeTerms = document.getElementById("exportIncludeTerms").checked;
-    const includeSecrets = document.getElementById("exportIncludeSecrets").checked;
-    const password = document.getElementById("cryptoPass").value;
-    const data = await rpc("exportConfig", { includeTerms, includeSecrets, password });
-    const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `open-translate-backup-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    flashStatus("✓ 配置备份已导出");
-  });
-
-  const importFile = document.getElementById("importFile");
-  document.getElementById("importBtn").addEventListener("click", () => importFile.click());
-  importFile.addEventListener("change", async () => {
-    const f = importFile.files?.[0];
-    if (!f) return;
-    try {
-      const parsed = JSON.parse(await f.text());
-      const password = document.getElementById("cryptoPass").value;
-      await rpc("importEncryptedConfig", { config: parsed, password });
-      location.reload();
-    } catch (err) {
-      flashStatus(`导入失败：${err.message}`, true);
-    }
-  });
-
-  document.getElementById("clearCacheBtn").addEventListener("click", async () => {
-    const res = await rpc("clearCache");
-    await refreshDiagnostics();
-    flashStatus(`✓ 已清空 ${res?.clearedCount || 0} 条缓存`);
-  });
-  document.getElementById("refreshPermitBtn").addEventListener("click", refreshDiagnostics);
-  document.getElementById("resetAllBtn").addEventListener("click", async () => {
-    if (!confirm("确定要恢复全部出厂默认设置吗？")) return;
-    await rpc("resetConfig");
-    location.reload();
-  });
-
-  await refreshDiagnostics();
+  await backupCtrl.refreshDiagnostics();
 }
 
-function syncAllSegmentedControls() {
-  document.querySelectorAll(".seg-control[data-bind]").forEach((group) => {
-    const sel = document.getElementById(group.dataset.bind);
-    if (!sel) return;
-    const val = sel.value;
-    group.querySelectorAll("button[data-val]").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.val === val);
-    });
-  });
-}
-
-function initSegmentedControls() {
-  document.querySelectorAll(".seg-control[data-bind]").forEach((group) => {
-    if (group.dataset.segWired === "1") return;
-    group.dataset.segWired = "1";
-    const sel = document.getElementById(group.dataset.bind);
-    if (!sel) return;
-    group.querySelectorAll("button[data-val]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        if (sel.value === btn.dataset.val) return;
-        sel.value = btn.dataset.val;
-        syncAllSegmentedControls();
-        sel.dispatchEvent(new Event("change", { bubbles: true }));
-      });
-    });
-  });
-}
-
-init();
+init().catch((err) => {
+  flashStatus(`初始化失败：${err.message}`, true);
+});

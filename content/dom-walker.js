@@ -337,7 +337,7 @@ export function isAlreadyTargetLanguage(text, targetLanguage = "zh-CN", configur
   if (base === "zh") {
     const looksChinese = zhCount / total >= 0.35 && kanaCount / total < 0.08 && koCount / total < 0.08;
     if (!looksChinese) return false;
-    return isSameLang("zh-CN", target, configuredPairs) || isSameLang("zh-TW", target, configuredPairs);
+    return isSameLang("zh-CN", target, configuredPairs) && isSameLang("zh-TW", target, configuredPairs);
   }
   if (base === "ja") return (kanaCount + zhCount) / total >= 0.45 && kanaCount >= 1;
   if (base === "ko") return koCount / total >= 0.35;
@@ -1748,7 +1748,59 @@ export async function collectTranslatableElementsAsync(
     activeStyleCache = prevCache;
   }
 
-  return finalizeDeferredWalkEntries(orderedEntries, ctx, tracker, onStats);
+  const finalized = finalizeDeferredWalkEntries(orderedEntries, ctx, tracker, onStats);
+  if (finalized.length === 0 && ctx.useRuleSelectors && !opts.strictSelectors && !hasTranslationBoundaryAncestor(root)) {
+    const fallbackEntries = [];
+    const fallbackTracker = createSeenTracker();
+    const fallbackCtx = { ...ctx, useRuleSelectors: false, includeSelectors: [] };
+    const fallbackStack = [root];
+    const tryAddFallback = (el) => {
+      if (!el || fallbackTracker.has(el)) return;
+      if (hasTranslationBoundaryAncestor(el, fallbackTracker.seen) || fallbackTracker.hasDescendant(el)) return;
+      const isPreLike = fallbackCtx.preLineActive && isPreLikeElement(el, siteRule);
+      if (fallbackCtx.isExcluded(el, isPreLike)) return;
+      if (!isElementVisible(el, { checkAncestors: true, contentVisibilityAuto: fallbackCtx.checkContentVisibilityAuto })) return;
+      if (shouldSkipRepetitiveWidget(el)) return;
+      if (!fallbackCtx.canTranslateElement(el)) return;
+      fallbackTracker.add(el);
+      fallbackEntries.push({ kind: "el", el });
+    };
+    const prevFbCache = activeStyleCache;
+    activeStyleCache = new WeakMap();
+    try {
+      while (fallbackStack.length > 0) {
+        const el = fallbackStack.pop();
+        if (!el || el.nodeType !== 1 || hasTranslationBoundaryAncestor(el, fallbackTracker.seen)) continue;
+        const isPreLike = fallbackCtx.preLineActive && isPreLikeElement(el, siteRule);
+        if (fallbackCtx.isExcluded(el, isPreLike)) continue;
+        if (!isElementVisible(el, { checkZeroRect: false, checkAncestors: el === root, contentVisibilityAuto: fallbackCtx.checkContentVisibilityAuto })) continue;
+        if (fallbackCtx.translationArea === "main" && el !== root && el.matches?.(MAIN_AREA_CHROME_SELECTOR)) continue;
+        if (isPreLike) {
+          tryAddFallback(el);
+        } else if (el.shadowRoot && el.id !== "bilingual-flow-shadow-host") {
+          onShadowRoot?.(el.shadowRoot);
+          if (hasDirectNonEmptyText(el)) fallbackEntries.push({ kind: "mixed", el });
+          const kids = [...Array.from(el.shadowRoot.children || []), ...Array.from(el.children || [])];
+          for (let i = kids.length - 1; i >= 0; i--) fallbackStack.push(kids[i]);
+        } else if ((el.textContent || "").trim() || el.children?.length > 0) {
+          const hasText = Boolean((el.textContent || "").trim());
+          if (shouldDescendIntoChildren(el, fallbackCtx.atomicBlockSelectors, fallbackCtx)) {
+            if (hasText && hasDirectNonEmptyText(el)) fallbackEntries.push({ kind: "mixed", el });
+            const kids = Array.from(el.children || []);
+            for (let i = kids.length - 1; i >= 0; i--) fallbackStack.push(kids[i]);
+          } else if (hasText && fallbackCtx.brLimit > 0 && el.querySelectorAll?.("br")?.length > 0 && planBrSegments(el, fallbackCtx.brLimit)) {
+            fallbackEntries.push({ kind: "br", el });
+          } else if (hasText) {
+            tryAddFallback(el);
+          }
+        }
+      }
+    } finally {
+      activeStyleCache = prevFbCache;
+    }
+    return finalizeDeferredWalkEntries(fallbackEntries, fallbackCtx, fallbackTracker, onStats);
+  }
+  return finalized;
 }
 
 export function collectElementTextNodes(

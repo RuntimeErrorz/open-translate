@@ -1,8 +1,9 @@
 /**
- * Cross-tab per-service concurrency permit gate & minimum-interval rate limiter.
+ * Cross-tab per-service concurrency permit gate & adaptive 429 AIMD rate limiter.
  * Supports:
  * - Two-tier priority queues ("high" for interactive hover/selection/input vs "normal" for page batches)
- * - Instant AbortSignal cancellation while queued or waiting for minIntervalMs pacing
+ * - Shared 429 Retry-After cooldown + AIMD concurrency halving & smooth recovery across all tabs
+ * - Instant AbortSignal cancellation while queued or waiting for pacing/cooldown
  * - Automatic reclamation of in-flight and queued slots when a tab navigates or closes
  */
 
@@ -39,10 +40,15 @@ export class PermitGate {
     const id = key || "default";
     let bucket = this.buckets.get(id);
     if (!bucket) {
+      const maxLim = Math.max(1, Number(limit) || 4);
       bucket = {
         key: id,
-        limit: Math.max(1, Number(limit) || 4),
+        limit: maxLim,
+        effectiveLimit: maxLim,
         minIntervalMs: Math.max(0, Number(minIntervalMs) || 0),
+        cooldownUntil: 0,
+        rateLimitHits: 0,
+        successStreak: 0,
         inFlight: 0,
         lastDispatchAt: 0,
         activeOwners: new Map(),
@@ -51,10 +57,52 @@ export class PermitGate {
       };
       this.buckets.set(id, bucket);
     } else {
-      if (Number.isFinite(limit) && limit >= 1) bucket.limit = Math.floor(limit);
+      if (Number.isFinite(limit) && limit >= 1) {
+        const nextMax = Math.floor(limit);
+        bucket.limit = nextMax;
+        if (bucket.effectiveLimit > nextMax || bucket.rateLimitHits === 0) {
+          bucket.effectiveLimit = Math.min(bucket.effectiveLimit, nextMax);
+          if (bucket.rateLimitHits === 0) bucket.effectiveLimit = nextMax;
+        }
+      }
       if (Number.isFinite(minIntervalMs) && minIntervalMs >= 0) bucket.minIntervalMs = minIntervalMs;
     }
     return bucket;
+  }
+
+  /**
+   * Called when a provider returns HTTP 429 / rate limit:
+   * halves effective concurrency and enforces a shared cooldown across all tabs.
+   */
+  reportRateLimit(key, retryAfterMs = 0) {
+    const bucket = this._getBucket(key);
+    bucket.rateLimitHits += 1;
+    bucket.successStreak = 0;
+    bucket.effectiveLimit = Math.max(1, Math.floor(bucket.effectiveLimit / 2));
+
+    const expBackoff = Math.min(15000, 1200 * Math.pow(2, Math.min(4, bucket.rateLimitHits - 1)));
+    const parsedRetry = Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? Math.min(30000, retryAfterMs) : 0;
+    const waitMs = Math.max(parsedRetry, expBackoff);
+    bucket.cooldownUntil = Math.max(bucket.cooldownUntil, Date.now() + waitMs);
+  }
+
+  /**
+   * Called on successful provider completion to smoothly ramp AIMD concurrency back to configured limit.
+   */
+  reportSuccess(key) {
+    const bucket = this.buckets.get(key || "default");
+    if (!bucket) return;
+    bucket.successStreak += 1;
+    if (bucket.effectiveLimit < bucket.limit && bucket.successStreak >= 3) {
+      bucket.effectiveLimit = Math.min(bucket.limit, bucket.effectiveLimit + 1);
+      bucket.successStreak = 0;
+      if (bucket.effectiveLimit >= bucket.limit) {
+        bucket.rateLimitHits = 0;
+      }
+      this._drain(bucket);
+    } else if (bucket.effectiveLimit >= bucket.limit && bucket.rateLimitHits > 0 && bucket.successStreak >= 3) {
+      bucket.rateLimitHits = 0;
+    }
   }
 
   async acquire(key, { limit = 4, minIntervalMs = 0, tabId = null, ownerId = null, priority = "normal", signal = null } = {}) {
@@ -63,7 +111,7 @@ export class PermitGate {
     const resolvedOwner = ownerId || `own_${this.nextOwnerSeq++}`;
     const targetQueue = priority === "high" ? bucket.highQueue : bucket.queue;
 
-    if (bucket.inFlight >= bucket.limit) {
+    if (bucket.inFlight >= bucket.effectiveLimit) {
       await new Promise((resolve, reject) => {
         const entry = { resolve, reject, tabId, ownerId: resolvedOwner, signal, onAbort: null };
         if (signal) {
@@ -81,18 +129,20 @@ export class PermitGate {
       bucket.activeOwners.set(resolvedOwner, { tabId, acquiredAt: Date.now() });
     }
 
-    // Respect per-service minimum dispatch interval (abortable, releasing slot cleanly if cancelled)
-    if (bucket.minIntervalMs > 0) {
-      const now = Date.now();
-      const waitMs = Math.max(0, bucket.lastDispatchAt + bucket.minIntervalMs - now);
+    // Respect both per-service minimum dispatch interval and shared 429 cooldown
+    const now = Date.now();
+    const intervalWait = bucket.minIntervalMs > 0 ? Math.max(0, bucket.lastDispatchAt + bucket.minIntervalMs - now) : 0;
+    const cooldownWait = Math.max(0, bucket.cooldownUntil - now);
+    const waitMs = Math.max(intervalWait, cooldownWait);
+    if (bucket.minIntervalMs > 0 || cooldownWait > 0) {
       bucket.lastDispatchAt = now + waitMs;
-      if (waitMs > 0) {
-        try {
-          await abortableWait(waitMs, signal);
-        } catch (err) {
-          this.release(key, resolvedOwner);
-          throw err;
-        }
+    }
+    if (waitMs > 0) {
+      try {
+        await abortableWait(waitMs, signal);
+      } catch (err) {
+        this.release(key, resolvedOwner);
+        throw err;
       }
     }
 
@@ -115,7 +165,7 @@ export class PermitGate {
   }
 
   _drain(bucket) {
-    while (bucket.inFlight < bucket.limit && (bucket.highQueue.length > 0 || bucket.queue.length > 0)) {
+    while (bucket.inFlight < bucket.effectiveLimit && (bucket.highQueue.length > 0 || bucket.queue.length > 0)) {
       const next = bucket.highQueue.length > 0 ? bucket.highQueue.shift() : bucket.queue.shift();
       if (next.signal && next.onAbort) {
         next.signal.removeEventListener("abort", next.onAbort);
@@ -164,12 +214,15 @@ export class PermitGate {
   }
 
   snapshot() {
+    const now = Date.now();
     return Array.from(this.buckets.values()).map((b) => ({
       key: b.key,
       limit: b.limit,
+      effectiveLimit: b.effectiveLimit,
       inFlight: b.inFlight,
       waiting: b.highQueue.length + b.queue.length,
       highWaiting: b.highQueue.length,
+      cooldownMs: Math.max(0, b.cooldownUntil - now),
     }));
   }
 }

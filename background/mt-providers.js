@@ -204,17 +204,68 @@ export function buildAzureOpenAiUrl(endpoint = "", deployment = "gpt-4o-mini", a
   return `${depBase}/chat/completions?api-version=${encodeURIComponent(apiVersion || "2024-10-21")}`;
 }
 
+export function parseRetryAfterMs(headerVal) {
+  if (!headerVal) return 0;
+  const secs = Number(headerVal);
+  if (Number.isFinite(secs) && secs > 0) return Math.round(secs * 1000);
+  const ts = Date.parse(headerVal);
+  if (Number.isFinite(ts)) return Math.max(0, ts - Date.now());
+  return 0;
+}
+
+export async function fetchMtWithRetry(url, init = {}, { retries = 2, timeoutMs = 25000, signal } = {}) {
+  let lastErr;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(new Error("MT request timeout")), timeoutMs);
+    const onAbort = () => ctrl.abort(signal?.reason);
+    if (signal?.aborted) ctrl.abort(signal.reason);
+    else signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      const res = await fetch(url, { ...init, signal: ctrl.signal });
+      if (res.status === 429 || res.status >= 500) {
+        const retryAfterMs = parseRetryAfterMs(res.headers?.get?.("retry-after"));
+        const body = await res.text().catch(() => "");
+        const err = new Error(`HTTP ${res.status}: ${body.slice(0, 200)}`);
+        err.status = res.status;
+        err.retryAfterMs = retryAfterMs;
+        throw err;
+      }
+      return res;
+    } catch (err) {
+      lastErr = err;
+      if (signal?.aborted || attempt === retries) throw err;
+      const delay = Math.min(8000, err?.retryAfterMs || 350 * Math.pow(2, attempt));
+      await new Promise((r) => setTimeout(r, delay));
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+  throw lastErr;
+}
+
 let bingEdgeToken = null;
+let bingEdgeTokenPromise = null;
 async function getBingEdgeToken(signal, forceRefresh = false) {
   if (!forceRefresh && bingEdgeToken && bingEdgeToken.expiresAt > Date.now()) {
     return bingEdgeToken.value;
   }
-  const res = await fetch("https://edge.microsoft.com/translate/auth", { method: "GET", signal });
-  if (!res.ok) throw new Error(`Bing Edge auth error ${res.status}`);
-  const token = (await res.text()).trim();
-  if (!token) throw new Error("Bing Edge auth returned empty token.");
-  bingEdgeToken = { value: token, expiresAt: Date.now() + 8 * 60 * 1000 };
-  return token;
+  if (!forceRefresh && bingEdgeTokenPromise) {
+    return bingEdgeTokenPromise;
+  }
+  const fetchToken = (async () => {
+    const res = await fetchMtWithRetry("https://edge.microsoft.com/translate/auth", { method: "GET" }, { signal, timeoutMs: 12000 });
+    if (!res.ok) throw new Error(`Bing Edge auth error ${res.status}`);
+    const token = (await res.text()).trim();
+    if (!token) throw new Error("Bing Edge auth returned empty token.");
+    bingEdgeToken = { value: token, expiresAt: Date.now() + 8 * 60 * 1000 };
+    return token;
+  })();
+  bingEdgeTokenPromise = fetchToken.finally(() => {
+    if (bingEdgeTokenPromise === fetchToken) bingEdgeTokenPromise = null;
+  });
+  return bingEdgeTokenPromise;
 }
 
 export function encodeHtmlNewlines(text) {
@@ -237,20 +288,26 @@ async function translateBingFreeV3(texts, from, to, signal) {
   const htmlTexts = texts.map((Text) => ({ Text: encodeHtmlNewlines(Text) }));
 
   let token = await getBingEdgeToken(signal, false);
-  let res = await fetch(url, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify(htmlTexts),
-    signal,
-  });
-  if (res.status === 401 || res.status === 403) {
-    token = await getBingEdgeToken(signal, true);
-    res = await fetch(url, {
+  let res = await fetchMtWithRetry(
+    url,
+    {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
       body: JSON.stringify(htmlTexts),
-      signal,
-    });
+    },
+    { signal, timeoutMs: 15000 },
+  );
+  if (res.status === 401 || res.status === 403) {
+    token = await getBingEdgeToken(signal, true);
+    res = await fetchMtWithRetry(
+      url,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(htmlTexts),
+      },
+      { signal, timeoutMs: 15000 },
+    );
   }
   if (res.ok) {
     const data = await res.json();
@@ -263,12 +320,15 @@ async function translateBingFreeV3(texts, from, to, signal) {
   }
 
   // Fallback to translatetext JSON endpoint
-  const fallbackRes = await fetch("https://edge.microsoft.com/translate/translatetext", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ from: mappedFrom, to: LANGUAGE_MAPS.bing[to] || "zh-Hans", texts }),
-    signal,
-  });
+  const fallbackRes = await fetchMtWithRetry(
+    "https://edge.microsoft.com/translate/translatetext",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ from: mappedFrom, to: LANGUAGE_MAPS.bing[to] || "zh-Hans", texts }),
+    },
+    { signal, timeoutMs: 15000 },
+  );
   if (!fallbackRes.ok) {
     throw new Error(`Bing translate error ${res.status}/${fallbackRes.status}`);
   }
@@ -301,15 +361,18 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
       const sourceLang = from !== "auto" ? LANGUAGE_MAPS.deeplx[from] || from.toUpperCase() : undefined;
       return Promise.all(
         texts.map(async (text) => {
-          const res = await fetch(apiUrl, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}),
+          const res = await fetchMtWithRetry(
+            apiUrl,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}),
+              },
+              body: JSON.stringify({ text, target_lang: targetLang, ...(sourceLang ? { source_lang: sourceLang } : {}) }),
             },
-            body: JSON.stringify({ text, target_lang: targetLang, ...(sourceLang ? { source_lang: sourceLang } : {}) }),
-            signal,
-          });
+            { signal, timeoutMs: Number(cfg.timeoutMs) || 20000 },
+          );
           if (!res.ok) throw new Error(`DeepLX HTTP ${res.status}`);
           const json = await res.json();
           if (typeof json?.data === "string") return json.data;
@@ -328,17 +391,20 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
       if (from !== "auto" && LANGUAGE_MAPS.azure[from]) params.set("from", LANGUAGE_MAPS.azure[from]);
       const base = (cfg.apiUrl || "https://api.cognitive.microsofttranslator.com/translate").replace(/\/+$/, "");
       const url = base.endsWith("/translate") ? `${base}?${params}` : `${base}/translate?${params}`;
-      const res = await fetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Ocp-Apim-Subscription-Key": cfg.apiKey,
-          ...(cfg.region ? { "Ocp-Apim-Subscription-Region": cfg.region } : {}),
-          "X-ClientTraceId": crypto.randomUUID(),
+      const res = await fetchMtWithRetry(
+        url,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Ocp-Apim-Subscription-Key": cfg.apiKey,
+            ...(cfg.region ? { "Ocp-Apim-Subscription-Region": cfg.region } : {}),
+            "X-ClientTraceId": crypto.randomUUID(),
+          },
+          body: JSON.stringify(texts.map((Text) => ({ Text }))),
         },
-        body: JSON.stringify(texts.map((Text) => ({ Text }))),
-        signal,
-      });
+        { signal, timeoutMs: Number(cfg.timeoutMs) || 25000 },
+      );
       if (!res.ok) throw new Error(`Azure Translator HTTP ${res.status}`);
       const data = await res.json();
       return data.map((item, idx) => item?.translations?.[0]?.text ?? texts[idx]);
@@ -369,17 +435,20 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
       const kService = await hmac("SHA-256", kRegion, "translate");
       const kSigning = await hmac("SHA-256", kService, "request");
       const sig = await hmacHex("SHA-256", kSigning, stringToSign);
-      const res = await fetch(`${base}/?${query}`, {
-        method: "POST",
-        headers: {
-          Authorization: `HMAC-SHA256 Credential=${cfg.accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${sig}`,
-          "Content-Type": contentType,
-          "X-Date": xDate,
-          "X-Content-Sha256": bodyHash,
+      const res = await fetchMtWithRetry(
+        `${base}/?${query}`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `HMAC-SHA256 Credential=${cfg.accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${sig}`,
+            "Content-Type": contentType,
+            "X-Date": xDate,
+            "X-Content-Sha256": bodyHash,
+          },
+          body,
         },
-        body,
-        signal,
-      });
+        { signal, timeoutMs: Number(cfg.timeoutMs) || 25000 },
+      );
       const json = await res.json();
       const list = json?.Result?.TranslationList;
       if (!res.ok || !Array.isArray(list)) {
@@ -412,19 +481,22 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
         const kSvc = await hmac("SHA-256", kDate, "tmt");
         const kSigning = await hmac("SHA-256", kSvc, "tc3_request");
         const sig = await hmacHex("SHA-256", kSigning, stringToSign);
-        const res = await fetch(base, {
-          method: "POST",
-          headers: {
-            Authorization: `TC3-HMAC-SHA256 Credential=${cfg.secretId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${sig}`,
-            "Content-Type": contentType,
-            "X-TC-Action": "TextTranslate",
-            "X-TC-Timestamp": timestamp,
-            "X-TC-Version": "2018-03-21",
-            "X-TC-Region": cfg.region || "ap-beijing",
+        const res = await fetchMtWithRetry(
+          base,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `TC3-HMAC-SHA256 Credential=${cfg.secretId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${sig}`,
+              "Content-Type": contentType,
+              "X-TC-Action": "TextTranslate",
+              "X-TC-Timestamp": timestamp,
+              "X-TC-Version": "2018-03-21",
+              "X-TC-Region": cfg.region || "ap-beijing",
+            },
+            body,
           },
-          body,
-          signal,
-        });
+          { signal, timeoutMs: Number(cfg.timeoutMs) || 25000 },
+        );
         const json = await res.json();
         if (json?.Response?.Error) throw new Error(json.Response.Error.Message || "Tencent TMT error");
         results.push(json?.Response?.TargetText ?? text);
@@ -446,12 +518,15 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
           salt,
           sign,
         });
-        const res = await fetch(cfg.apiUrl || "https://fanyi-api.baidu.com/api/trans/vip/translate", {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: form,
-          signal,
-        });
+        const res = await fetchMtWithRetry(
+          cfg.apiUrl || "https://fanyi-api.baidu.com/api/trans/vip/translate",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: form,
+          },
+          { signal, timeoutMs: Number(cfg.timeoutMs) || 20000 },
+        );
         const json = await res.json();
         if (json?.error_msg) throw new Error(json.error_msg);
         results.push((json?.trans_result || []).map((r) => r.dst).join("\n") || text);
@@ -477,12 +552,15 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
           signType: "v3",
           curtime,
         });
-        const res = await fetch(cfg.apiUrl || "https://openapi.youdao.com/api", {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: form,
-          signal,
-        });
+        const res = await fetchMtWithRetry(
+          cfg.apiUrl || "https://openapi.youdao.com/api",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: form,
+          },
+          { signal, timeoutMs: Number(cfg.timeoutMs) || 20000 },
+        );
         const json = await res.json();
         if (json?.errorCode && json.errorCode !== "0") throw new Error(`Youdao error ${json.errorCode}`);
         results.push(json?.translation?.[0] ?? text);
@@ -491,20 +569,23 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
     }
 
     case "caiyun": {
-      const res = await fetch(cfg.apiUrl || "https://api.interpreter.caiyunai.com/v1/translator", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(cfg.token ? { "x-authorization": `token ${cfg.token}` } : {}),
+      const res = await fetchMtWithRetry(
+        cfg.apiUrl || "https://api.interpreter.caiyunai.com/v1/translator",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(cfg.token ? { "x-authorization": `token ${cfg.token}` } : {}),
+          },
+          body: JSON.stringify({
+            source: texts,
+            trans_type: `${LANGUAGE_MAPS.caiyun[from] || "auto"}2${LANGUAGE_MAPS.caiyun[to] || "zh"}`,
+            request_id: crypto.randomUUID(),
+            detect: from === "auto",
+          }),
         },
-        body: JSON.stringify({
-          source: texts,
-          trans_type: `${LANGUAGE_MAPS.caiyun[from] || "auto"}2${LANGUAGE_MAPS.caiyun[to] || "zh"}`,
-          request_id: crypto.randomUUID(),
-          detect: from === "auto",
-        }),
-        signal,
-      });
+        { signal, timeoutMs: Number(cfg.timeoutMs) || 20000 },
+      );
       const json = await res.json();
       if (!res.ok || !Array.isArray(json?.target)) throw new Error(json?.message || `Caiyun HTTP ${res.status}`);
       return json.target;
@@ -535,12 +616,15 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
           .map(([k, v]) => `${percentEncode(k)}=${percentEncode(v)}`)
           .join("&");
         params.Signature = toBase64(await hmac("SHA-1", `${cfg.accessKeySecret}&`, `POST&%2F&${percentEncode(canonical)}`));
-        const res = await fetch(cfg.apiUrl || "https://mt.cn-hangzhou.aliyuncs.com/", {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: new URLSearchParams(params),
-          signal,
-        });
+        const res = await fetchMtWithRetry(
+          cfg.apiUrl || "https://mt.cn-hangzhou.aliyuncs.com/",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams(params),
+          },
+          { signal, timeoutMs: Number(cfg.timeoutMs) || 20000 },
+        );
         const json = await res.json();
         if (json?.Message && json?.Data?.Translated === undefined) throw new Error(json.Message);
         results.push(json?.Data?.Translated ?? text);
@@ -552,20 +636,23 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
       if (!cfg.clientId || !cfg.clientSecret) throw new Error("Papago requires clientId and clientSecret.");
       const results = [];
       for (const text of texts) {
-        const res = await fetch(cfg.apiUrl || "https://papago.apigw.ntruss.com/nmt/v1/translation", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-NCP-APIGW-API-KEY-ID": cfg.clientId,
-            "X-NCP-APIGW-API-KEY": cfg.clientSecret,
+        const res = await fetchMtWithRetry(
+          cfg.apiUrl || "https://papago.apigw.ntruss.com/nmt/v1/translation",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-NCP-APIGW-API-KEY-ID": cfg.clientId,
+              "X-NCP-APIGW-API-KEY": cfg.clientSecret,
+            },
+            body: JSON.stringify({
+              source: LANGUAGE_MAPS.papago[from] || "auto",
+              target: LANGUAGE_MAPS.papago[to] || to,
+              text,
+            }),
           },
-          body: JSON.stringify({
-            source: LANGUAGE_MAPS.papago[from] || "auto",
-            target: LANGUAGE_MAPS.papago[to] || to,
-            text,
-          }),
-          signal,
-        });
+          { signal, timeoutMs: Number(cfg.timeoutMs) || 20000 },
+        );
         const json = await res.json();
         const out = json?.translatedText ?? json?.message?.result?.translatedText;
         if (!res.ok || typeof out !== "string") throw new Error(`Papago HTTP ${res.status}`);
@@ -579,30 +666,36 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
       const yt = LANGUAGE_MAPS["yandex-free"][to] || "zh";
       const form = new URLSearchParams({ lang: yf === "auto" ? yt : `${yf}-${yt}`, options: "1" });
       for (const text of texts) form.append("text", text);
-      const res = await fetch(cfg.apiUrl || "https://translate.yandex.net/api/v1/tr.json/translate", {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: form,
-        signal,
-      });
+      const res = await fetchMtWithRetry(
+        cfg.apiUrl || "https://translate.yandex.net/api/v1/tr.json/translate",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: form,
+        },
+        { signal, timeoutMs: Number(cfg.timeoutMs) || 20000 },
+      );
       const json = await res.json();
       if (!res.ok || !Array.isArray(json?.text)) throw new Error(json?.message || `Yandex HTTP ${res.status}`);
       return json.text;
     }
 
     case "transmart": {
-      const res = await fetch(cfg.apiUrl || "https://transmart.qq.com/api/imt", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          header: { fn: "auto_translation", session: crypto.randomUUID(), ...(cfg.token ? { token: cfg.token } : {}) },
-          type: "plain",
-          model_category: "normal",
-          source: { lang: LANGUAGE_MAPS.transmart[from] || "auto", text_list: texts },
-          target: { lang: LANGUAGE_MAPS.transmart[to] || "zh" },
-        }),
-        signal,
-      });
+      const res = await fetchMtWithRetry(
+        cfg.apiUrl || "https://transmart.qq.com/api/imt",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            header: { fn: "auto_translation", session: crypto.randomUUID(), ...(cfg.token ? { token: cfg.token } : {}) },
+            type: "plain",
+            model_category: "normal",
+            source: { lang: LANGUAGE_MAPS.transmart[from] || "auto", text_list: texts },
+            target: { lang: LANGUAGE_MAPS.transmart[to] || "zh" },
+          }),
+        },
+        { signal, timeoutMs: Number(cfg.timeoutMs) || 20000 },
+      );
       const json = await res.json();
       const vals = json?.target?.text_list ?? json?.auto_translation;
       if (!res.ok || !Array.isArray(vals)) throw new Error(json?.message || `TranSmart HTTP ${res.status}`);
@@ -612,17 +705,20 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
     case "niutrans": {
       const results = [];
       for (const text of texts) {
-        const res = await fetch(cfg.apiUrl || "https://api.niutrans.com/NiuTransServer/translation", {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: new URLSearchParams({
-            from: LANGUAGE_MAPS.niutrans[from] || "auto",
-            to: LANGUAGE_MAPS.niutrans[to] || "zh",
-            src_text: text,
-            ...(cfg.apiKey ? { apikey: cfg.apiKey } : {}),
-          }),
-          signal,
-        });
+        const res = await fetchMtWithRetry(
+          cfg.apiUrl || "https://api.niutrans.com/NiuTransServer/translation",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({
+              from: LANGUAGE_MAPS.niutrans[from] || "auto",
+              to: LANGUAGE_MAPS.niutrans[to] || "zh",
+              src_text: text,
+              ...(cfg.apiKey ? { apikey: cfg.apiKey } : {}),
+            }),
+          },
+          { signal, timeoutMs: Number(cfg.timeoutMs) || 20000 },
+        );
         const json = await res.json();
         if (json?.error_msg) throw new Error(json.error_msg);
         results.push(json?.tgt_text ?? text);
@@ -633,19 +729,22 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
     case "openl": {
       const results = [];
       for (const text of texts) {
-        const res = await fetch(cfg.apiUrl || "https://api.openl.club/translate", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}),
+        const res = await fetchMtWithRetry(
+          cfg.apiUrl || "https://api.openl.club/translate",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}),
+            },
+            body: JSON.stringify({
+              source_lang: LANGUAGE_MAPS.openl[from] || "auto",
+              target_lang: LANGUAGE_MAPS.openl[to] || to,
+              text,
+            }),
           },
-          body: JSON.stringify({
-            source_lang: LANGUAGE_MAPS.openl[from] || "auto",
-            target_lang: LANGUAGE_MAPS.openl[to] || to,
-            text,
-          }),
-          signal,
-        });
+          { signal, timeoutMs: Number(cfg.timeoutMs) || 20000 },
+        );
         const json = await res.json();
         const out = json?.translatedText ?? json?.translation;
         if (!res.ok || typeof out !== "string") throw new Error(`OpenL HTTP ${res.status}`);
@@ -655,25 +754,41 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
     }
 
     case "custom-http": {
-      if (!cfg.url) throw new Error("Custom HTTP requires a target URL.");
+      const targetUrl = String(cfg.url || cfg.apiUrl || "").trim();
+      if (!targetUrl) throw new Error("Custom HTTP requires a target URL.");
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(targetUrl);
+      } catch {
+        throw new Error("Custom HTTP target URL is invalid.");
+      }
+      if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+        throw new Error("Custom HTTP target URL must use http or https.");
+      }
       let extraHeaders = {};
       try {
-        if (cfg.headersJson) extraHeaders = JSON.parse(cfg.headersJson);
+        if (cfg.headersJson) {
+          const parsedHeaders = JSON.parse(cfg.headersJson);
+          if (!parsedHeaders || typeof parsedHeaders !== "object" || Array.isArray(parsedHeaders)) {
+            throw new Error("must be an object");
+          }
+          extraHeaders = parsedHeaders;
+        }
       } catch {
         throw new Error("Custom HTTP headersJson is invalid JSON.");
       }
       const method = (cfg.method || "POST").toUpperCase();
+      const timeoutMs = Math.max(1000, Number(cfg.timeoutMs) || 25000);
       const results = [];
       for (const text of texts) {
         const reqInit = {
           method,
           headers: { "Content-Type": "application/json", ...extraHeaders },
-          signal,
         };
         if (method !== "GET" && method !== "HEAD") {
           reqInit.body = renderBodyTemplate(cfg.requestBodyTemplate, { text, from, to });
         }
-        const res = await fetch(cfg.url, reqInit);
+        const res = await fetchMtWithRetry(parsedUrl.href, reqInit, { signal, timeoutMs, retries: 1 });
         if (!res.ok) throw new Error(`Custom HTTP error ${res.status}`);
         const json = await res.json();
         const extracted = readJsonPath(json, cfg.responseJsonPath || "$.translation");

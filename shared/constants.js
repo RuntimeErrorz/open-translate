@@ -5,7 +5,7 @@
  */
 
 import {
-  BUILTIN_SITE_RULES,
+  CURATED_HAND_TUNED_RULES,
   GENERAL_RULE,
   findSiteRule,
   matchUrlPattern,
@@ -13,10 +13,11 @@ import {
   resolveEffectiveTranslationArea,
   resolveMergedSiteRule,
   validateSiteRules,
-} from "./site-rules.js";
+} from "./site-rules-core.js";
 
 export {
-  BUILTIN_SITE_RULES,
+  CURATED_HAND_TUNED_RULES,
+  CURATED_HAND_TUNED_RULES as BUILTIN_SITE_RULES,
   GENERAL_RULE,
   findSiteRule,
   matchUrlPattern,
@@ -85,6 +86,7 @@ export const THEMES = [
   { id: "thinDashed", label: "极细虚线下划线" },
   { id: "highlight", label: "荧光高亮" },
   { id: "marker", label: "马克笔高亮" },
+  { id: "background", label: "浅色背景块" },
   { id: "paper", label: "暖纸卡片" },
   { id: "quote", label: "左侧引用竖线" },
   { id: "blockquote", label: "块级引用卡片" },
@@ -642,7 +644,7 @@ export const DEFAULT_CONFIG = {
   },
 };
 
-export const SITE_RULES = BUILTIN_SITE_RULES;
+export const SITE_RULES = CURATED_HAND_TUNED_RULES;
 
 export function resolveSceneProviderId(config, scene = "webpage") {
   const assigned = config?.sceneServices?.[scene];
@@ -652,44 +654,56 @@ export function resolveSceneProviderId(config, scene = "webpage") {
   return config?.activeProvider || "google-free";
 }
 
+function stripUnsafeKeys(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return {};
+  const clean = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    clean[k] = v;
+  }
+  return clean;
+}
+
 export function mergeConfig(stored) {
   const base = structuredClone(DEFAULT_CONFIG);
-  if (!stored || typeof stored !== "object") return base;
-  const merged = { ...base, ...stored };
+  if (!stored || typeof stored !== "object" || Array.isArray(stored)) return base;
+  const safeStored = stripUnsafeKeys(stored);
+  const merged = { ...base, ...safeStored };
 
   // Migrate legacy sidebar input toggle (which wrote enableTripleSpaceInput=false before enableInputTranslation existed)
-  if (stored.enableInputTranslation === undefined && stored.enableTripleSpaceInput === false) {
+  if (safeStored.enableInputTranslation === undefined && safeStored.enableTripleSpaceInput === false) {
     merged.enableInputTranslation = false;
   }
 
   // Sync legacy selectionMode <-> selectionTriggerMode cleanly
-  if (stored.selectionMode && !stored.selectionTriggerMode) {
+  if (safeStored.selectionMode && !safeStored.selectionTriggerMode) {
     merged.selectionTriggerMode =
-      stored.selectionMode === "icon" ? "icon-click" : stored.selectionMode;
-  } else if (stored.selectionTriggerMode && !stored.selectionMode) {
+      safeStored.selectionMode === "icon" ? "icon-click" : safeStored.selectionMode;
+  } else if (safeStored.selectionTriggerMode && !safeStored.selectionMode) {
     merged.selectionMode =
-      stored.selectionTriggerMode === "icon-hover" || stored.selectionTriggerMode === "icon-click"
+      safeStored.selectionTriggerMode === "icon-hover" || safeStored.selectionTriggerMode === "icon-click"
         ? "icon"
-        : stored.selectionTriggerMode;
+        : safeStored.selectionTriggerMode;
   }
 
-  merged.localShortcuts = { ...DEFAULT_LOCAL_SHORTCUTS, ...(stored.localShortcuts || {}) };
-  merged.sceneServices = { ...base.sceneServices, ...(stored.sceneServices || {}) };
-  merged.aiRefined = { ...base.aiRefined, ...(stored.aiRefined || {}) };
-  merged.builtinGlossaryEnabled = { ...(stored.builtinGlossaryEnabled || {}) };
-  merged.remoteRules = { ...base.remoteRules, ...(stored.remoteRules || {}) };
-  merged.selectionVoices = { ...(stored.selectionVoices || {}) };
-  merged.translationModeUrlPattern = { ...(stored.translationModeUrlPattern || {}) };
-  merged.translationModeLanguagePattern = { ...(stored.translationModeLanguagePattern || {}) };
-  merged.translationThemePatterns = { ...(stored.translationThemePatterns || {}) };
+  merged.localShortcuts = { ...DEFAULT_LOCAL_SHORTCUTS, ...stripUnsafeKeys(safeStored.localShortcuts) };
+  merged.sceneServices = { ...base.sceneServices, ...stripUnsafeKeys(safeStored.sceneServices) };
+  merged.aiRefined = { ...base.aiRefined, ...stripUnsafeKeys(safeStored.aiRefined) };
+  merged.builtinGlossaryEnabled = { ...stripUnsafeKeys(safeStored.builtinGlossaryEnabled) };
+  merged.remoteRules = { ...base.remoteRules, ...stripUnsafeKeys(safeStored.remoteRules) };
+  merged.selectionVoices = { ...stripUnsafeKeys(safeStored.selectionVoices) };
+  merged.translationModeUrlPattern = { ...stripUnsafeKeys(safeStored.translationModeUrlPattern) };
+  merged.translationModeLanguagePattern = { ...stripUnsafeKeys(safeStored.translationModeLanguagePattern) };
+  merged.translationThemePatterns = { ...stripUnsafeKeys(safeStored.translationThemePatterns) };
 
+  const storedProviders = stripUnsafeKeys(safeStored.providers);
   merged.providers = {};
   for (const [id, def] of Object.entries(base.providers)) {
-    merged.providers[id] = { ...def, ...(stored.providers?.[id] || {}) };
+    merged.providers[id] = { ...def, ...stripUnsafeKeys(storedProviders[id]) };
   }
-  if (stored.providers) {
-    for (const [id, customVal] of Object.entries(stored.providers)) {
-      if (!merged.providers[id]) merged.providers[id] = customVal;
+  for (const [id, customVal] of Object.entries(storedProviders)) {
+    if (!merged.providers[id] && customVal && typeof customVal === "object" && !Array.isArray(customVal)) {
+      merged.providers[id] = stripUnsafeKeys(customVal);
     }
   }
   return merged;
