@@ -25,6 +25,7 @@ const ADDITIONAL_FIELD_MAP = Object.freeze({
 });
 
 const REMOVE_FIELD_MAP = Object.freeze({
+  removeSelectors: "selectors",
   removeExcludeSelectors: "excludeSelectors",
   removeStayOriginalSelectors: "stayOriginalSelectors",
   removeAtomicBlockSelectors: "atomicBlockSelectors",
@@ -83,6 +84,7 @@ export const GENERAL_DEFAULTS_OVERLAY = Object.freeze({
   ],
   targetWrapperTag: "font",
   isTranslateTitle: true,
+  enableAutoTranslateByReferrer: true,
   wrapperPrefix: "smart",
   wrapperSuffix: "smart",
   isTransformPreTagNewLine: false,
@@ -230,20 +232,60 @@ export const CURATED_HAND_TUNED_RULES = [
   {
     id: "twitter-x",
     matches: ["x.com", "twitter.com", "mobile.twitter.com"],
-    mainFrameSelector: "main[role='main']",
+    mainFrameSelector: "main[role='main'], main",
     additionalSelectors: [
       "[data-testid='tweetText']",
+      "[data-testid='cardPoll']",
       "[data-testid='UserDescription']",
       "[data-testid='card.wrapper'] span",
       "[data-testid='tweet-text-show-more-link']",
+      "article div[dir='auto'].whitespace-pre-wrap.letterforms-chirp",
+      "[data-navigation-stop] > article > article > div > div > div > div[dir='auto'].text-body.text-primary.whitespace-pre-wrap",
+      "[data-slot='embedded-tweet-frame'] article div[dir='auto'].text-body.text-primary.whitespace-pre-wrap",
     ],
-    additionalExcludeSelectors: ["[data-testid='User-Name']", "time"],
-    additionalStayOriginalSelectors: ["[data-testid='User-Name']", "a[href^='/']"],
+    removeSelectors: [
+      "[data-testid='tweet'] .css-175oi2r span",
+      "span[class='css-1jxf684 r-bcqeeo r-1ttztb7 r-qvutc0 r-poiln3 r-n6v787 r-1cwl3u0']",
+    ],
+    additionalExcludeSelectors: [
+      "[data-testid='User-Name']",
+      "[data-testid='Tweet-User-Avatar'] + div",
+      "[data-testid='tweet'] [role='link'] .r-1wbh5a2.r-dnmrzs",
+      "[data-testid='tweet'] div:has([data-testid='Tweet-User-Avatar']):has(time):not(:has([data-testid='tweetText'], [data-testid='tweetPhoto'], [data-testid='videoPlayer'], [data-testid='card.wrapper']))",
+      "[data-testid='tweet'] div:has([data-testid^='UserAvatar-Container-']):has(time):not(:has([data-testid='tweetText'], [data-testid='tweetPhoto'], [data-testid='videoPlayer'], [data-testid='card.wrapper']))",
+      "[data-testid='tweet'] div:has([data-testid^='UserAvatar-Container-']):not(:has([data-testid='tweetText'], [data-testid='tweetPhoto'], [data-testid='videoPlayer'], [data-testid='card.wrapper'], [role='link']))",
+      "[data-testid='tweet'] div:has(img[src*='profile_images']):has(time):not(:has([data-testid='tweetText'], [data-testid='tweetPhoto'], [data-testid='videoPlayer'], [data-testid='card.wrapper']))",
+      "article[data-testid='tweet'] [role='group']",
+      "[data-testid='reply']",
+      "[data-testid='retweet']",
+      "[data-testid='unretweet']",
+      "[data-testid='like']",
+      "[data-testid='unlike']",
+      "[data-testid='bookmark']",
+      "[data-testid='removeBookmark']",
+      "[data-testid='app-text-transition-container']",
+      "[id$='-author']",
+      "[id$='-social']",
+      "[id$='-counts']",
+      ".x-middot-group",
+      "[data-anchor-to-hovered-child]",
+      "[data-slot='embedded-tweet-frame'] .truncate",
+      "[data-engagement-action]",
+      "button.x-engagement-button",
+      ".x-animated-count-visual",
+      "article [role='group']",
+      "time",
+    ],
+    additionalStayOriginalSelectors: ["[data-testid='User-Name']", ".x-middot-group", "a[href^='/']"],
     likePreSelectors: [
       "[data-testid='tweetText']",
       "[data-testid='tweetText'] *",
       "[data-testid='longformRichTextComponent'] .longform-unstyled span[data-text]",
+      "article div[dir='auto'].whitespace-pre-wrap.letterforms-chirp",
     ],
+    additionalGlobalStyles: {
+      "[data-slot='embedded-tweet-frame'] .line-clamp-5": "-webkit-line-clamp: unset;",
+    },
     isTransformPreTagNewLine: true,
     advanceTransformPreTagNewLine: true,
   },
@@ -719,6 +761,54 @@ export function globToRegExp(glob) {
   );
 }
 
+const MULTI_PART_PUBLIC_SUFFIXES = new Set([
+  "co.uk", "org.uk", "gov.uk", "ac.uk", "me.uk", "net.uk",
+  "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+  "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "ed.jp",
+  "com.tw", "org.tw", "gov.tw", "edu.tw", "idv.tw",
+  "com.hk", "org.hk", "gov.hk", "edu.hk",
+  "com.au", "net.au", "org.au", "gov.au", "edu.au",
+  "co.kr", "or.kr", "go.kr", "ac.kr",
+  "com.sg", "org.sg", "gov.sg", "edu.sg",
+  "com.br", "org.br", "gov.br", "net.br",
+  "co.in", "org.in", "gov.in", "ac.in", "net.in",
+  "co.nz", "org.nz", "govt.nz",
+  "com.mx", "com.tr", "com.my", "com.vn", "co.th", "co.id", "co.za",
+]);
+
+/**
+ * Extract the registrable main domain (eTLD+1) for http(s) URLs, or directory scope for file:// URLs.
+ */
+export function getMainDomain(url) {
+  if (!url || typeof url !== "string") return "";
+  try {
+    const u = new URL(url);
+    if (u.protocol === "file:") {
+      const idx = u.pathname.lastIndexOf("/");
+      return `file://${idx >= 0 ? u.pathname.slice(0, idx + 1) : "/"}`;
+    }
+    if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+    const host = u.hostname.toLowerCase().replace(/\.$/, "");
+    if (!host) return "";
+    if (host === "localhost" || /^[\d.]+$/.test(host) || host.includes(":")) return host;
+    const parts = host.split(".").filter(Boolean);
+    if (parts.length <= 2) return host;
+    const lastTwo = parts.slice(-2).join(".");
+    if (MULTI_PART_PUBLIC_SUFFIXES.has(lastTwo) && parts.length >= 3) {
+      return parts.slice(-3).join(".");
+    }
+    return lastTwo;
+  } catch {
+    return "";
+  }
+}
+
+export function isSameMainDomain(urlA, urlB) {
+  const a = getMainDomain(urlA);
+  const b = getMainDomain(urlB);
+  return Boolean(a && b && a === b);
+}
+
 export function matchUrlPattern(url, patterns) {
   if (!url || !patterns?.length) return false;
   let host = "";
@@ -882,7 +972,7 @@ export function findSiteRule(url, customRules = [], remoteRules = [], doc = null
 }
 
 const KNOWN_VALID_RULE_ARRAY_FIELDS = [
-  "matches", "excludeMatches", "selectorMatches", "selectors", "additionalSelectors", "containerSelectors",
+  "matches", "excludeMatches", "selectorMatches", "selectors", "additionalSelectors", "removeSelectors", "containerSelectors",
   "additionalMainFrameSelector",
   "excludeSelectors", "additionalExcludeSelectors", "removeExcludeSelectors",
   "excludeSelectorsRegexes", "additionalExcludeSelectorsRegexes",
@@ -906,7 +996,7 @@ const KNOWN_VALID_RULE_ARRAY_FIELDS = [
 const KNOWN_RULE_KEYS = new Set([
   ...KNOWN_VALID_RULE_ARRAY_FIELDS,
   "id", "name", "description", "service", "theme", "translationMode", "translationArea",
-  "mainFrameSelector", "autoTranslate", "enableRichTranslate", "allowNotranslate",
+  "mainFrameSelector", "autoTranslate", "enableAutoTranslateByReferrer", "enableRichTranslate", "allowNotranslate",
   "isTranslateTitle", "isTransformPreTagNewLine", "advanceTransformPreTagNewLine", "forceFormatPre",
   "observeUrlChange", "urlChangeDelay", "domCheckTimeout", "mutationChangeDelay",
   "paragraphStableWindow", "paragraphStableWindowMs",

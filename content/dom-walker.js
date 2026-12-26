@@ -196,10 +196,12 @@ export function countEffectiveWords(text) {
   return tokens.length;
 }
 
+const INVISIBLE_FORMAT_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+
 export function isTranslatableText(text, minTextCount = 2, noTranslateRegexes = [], minWordCount = 1) {
-  const s = String(text || "").trim();
+  const s = String(text || "").replace(INVISIBLE_FORMAT_RE, "").trim();
   if (s.length < Math.max(1, minTextCount)) return false;
-  if (/^[\d\s.,:%$€£¥+\-*/=<>()[\]{}!?@#&|^~`'"\\/_—–·•…|]+$/.test(s)) return false;
+  if (/^[\d\s.,:%$€£¥￥₽₩₹+\-*/=<>()[\]{}!?@#&|^~`'"\\/_—–·•…|]+$/.test(s)) return false;
   if (/^https?:\/\/\S+$/i.test(s)) return false;
   if (/^@\w+$/.test(s)) return false;
   if (/^#[^\s#]+$/.test(s)) return false;
@@ -316,9 +318,10 @@ export function stripPlaceholderTags(str) {
 export function isAlreadyTargetLanguage(text, targetLanguage = "zh-CN", configuredPairs = []) {
   const clean = stripPlaceholderTags(text)
     .replace(/https?:\/\/\S+/g, "")
+    .replace(INVISIBLE_FORMAT_RE, "")
     .replace(/[\d\s\p{P}\p{S}]/gu, "");
 
-  if (clean.length < 2) return false;
+  if (clean.length === 0) return false;
 
   const target = normalizeLang(targetLanguage);
   if (target === "auto") return false;
@@ -333,6 +336,16 @@ export function isAlreadyTargetLanguage(text, targetLanguage = "zh-CN", configur
   const arCount = (clean.match(/[\u0600-\u06ff]/g) || []).length;
   const thCount = (clean.match(/[\u0e00-\u0e7f]/g) || []).length;
   const latinCount = (clean.match(/[A-Za-z\u00c0-\u024f]/g) || []).length;
+
+  // Single CJK/Kana/Hangul letter mixed with digits (e.g. "1.7万", "5天", "3件") is already target language
+  if (total < 2) {
+    if (base === "zh" && zhCount === 1) {
+      return isSameLang("zh-CN", target, configuredPairs) && isSameLang("zh-TW", target, configuredPairs);
+    }
+    if (base === "ja" && kanaCount === 1) return true;
+    if (base === "ko" && koCount === 1) return true;
+    return false;
+  }
 
   if (base === "zh") {
     const looksChinese = zhCount / total >= 0.35 && kanaCount / total < 0.08 && koCount / total < 0.08;
@@ -531,11 +544,43 @@ export function isExcludedElement(
   }
   if (!rescuedBySkipIgnore && matchesAnySelector(el, stayOriginalSelectors)) return true;
   if (!rescuedBySkipIgnore && matchesSelectorRegexes(el, excludeSelectorsRegexes)) return true;
-  if (matchesAnySelector(el, excludeSelectors)) {
-    // Match official 1.35.4_0 iE(): explicit rule `selectors` / `skipIgnoreSelectors` directly matching el override soft `excludeSelectors`
-    if (rescuedBySkipIgnore) return false;
-    if (includeSelectors?.length && matchesSelectorDirect(el, includeSelectors)) return false;
-    return true;
+  if (excludeSelectors?.length) {
+    let directExcluded = false;
+    let ancestorExcluded = false;
+    for (const sel of excludeSelectors) {
+      let hit = null;
+      try {
+        if (el.matches?.(sel)) {
+          directExcluded = true;
+          continue;
+        }
+        hit = el.closest?.(sel) || null;
+      } catch {}
+      if (!hit) continue;
+      if (hit === el) {
+        directExcluded = true;
+      } else {
+        // Match official 1.36.5_0 hb(): an excluded strict ancestor prunes its entire subtree
+        // unless that ancestor itself is matched by `includeSelectors` / `skipIgnoreSelectors`.
+        // Broad descendant selectors (e.g. `[data-testid='tweet'] .css-175oi2r span`) must NOT
+        // rescue children out of excluded ancestors like quoted-tweet usernames or action bars.
+        const ancestorRescued =
+          (skipIgnoreSelectors?.length && matchesSelectorDirect(hit, skipIgnoreSelectors)) ||
+          (includeSelectors?.length && matchesSelectorDirect(hit, includeSelectors));
+        if (!ancestorRescued) {
+          ancestorExcluded = true;
+          break;
+        }
+      }
+    }
+    if (ancestorExcluded) {
+      return !rescuedBySkipIgnore;
+    }
+    if (directExcluded) {
+      if (rescuedBySkipIgnore) return false;
+      if (includeSelectors?.length && matchesSelectorDirect(el, includeSelectors)) return false;
+      return true;
+    }
   }
   return false;
 }
@@ -658,7 +703,12 @@ export function isElementVisible(
 export function mainContentScore(element) {
   if (!element || element.nodeType !== 1) return 0;
   try {
-    if (element.matches?.(READABILITY_EXCLUDED_ANCESTORS) || element.closest?.(READABILITY_EXCLUDED_ANCESTORS)) {
+    if (
+      element.matches?.(READABILITY_EXCLUDED_ANCESTORS) ||
+      element.closest?.(READABILITY_EXCLUDED_ANCESTORS) ||
+      element.tagName === "A" ||
+      element.closest?.("a")
+    ) {
       return 0;
     }
   } catch {}
@@ -751,7 +801,13 @@ export function resolveTranslationRoots(doc, siteRule = null, translationArea = 
         best = c;
       }
     }
-    if (best && best !== body && bestScore > 25) return [best];
+    if (best && best !== body && bestScore > 25) {
+      const bodyTextLen = (body.textContent || "").replace(/\s+/g, " ").trim().length;
+      const bestTextLen = (best.textContent || "").replace(/\s+/g, " ").trim().length;
+      if (bestTextLen >= 120 && (bodyTextLen < 400 || bestTextLen >= bodyTextLen * 0.2)) {
+        return [best];
+      }
+    }
   } catch {}
 
   return [body];
@@ -1567,7 +1623,7 @@ export function collectTranslatableElements(
   opts = {},
 ) {
   if (!root) return [];
-  const { onShadowRoot = null, onStats = null } = opts;
+  const { onShadowRoot = null, onHiddenSkipped = null, onStats = null } = opts;
   const ctx = createRuleWalkerContext(siteRule, targetLanguage, opts);
 
   const tracker = createSeenTracker();
@@ -1578,7 +1634,10 @@ export function collectTranslatableElements(
     if (hasTranslationBoundaryAncestor(el, tracker.seen) || tracker.hasDescendant(el)) return;
     const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
     if (ctx.isExcluded(el, isPreLike)) return;
-    if (!isElementVisible(el, { checkAncestors: true, contentVisibilityAuto: ctx.checkContentVisibilityAuto })) return;
+    if (!isElementVisible(el, { checkAncestors: true, contentVisibilityAuto: ctx.checkContentVisibilityAuto })) {
+      onHiddenSkipped?.(el);
+      return;
+    }
     if (shouldSkipRepetitiveWidget(el)) return;
     if (!ctx.canTranslateElement(el)) return;
 
@@ -1591,7 +1650,10 @@ export function collectTranslatableElements(
     if (hasTranslationBoundaryAncestor(el, tracker.seen)) return;
     const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
     if (ctx.isExcluded(el, isPreLike)) return;
-    if (!isElementVisible(el, { checkZeroRect: false, checkAncestors: ctx.useRuleSelectors || el === root, contentVisibilityAuto: ctx.checkContentVisibilityAuto })) return;
+    if (!isElementVisible(el, { checkZeroRect: false, checkAncestors: ctx.useRuleSelectors || el === root, contentVisibilityAuto: ctx.checkContentVisibilityAuto })) {
+      onHiddenSkipped?.(el);
+      return;
+    }
 
     if (ctx.translationArea === "main" && el !== root && el.matches?.(MAIN_AREA_CHROME_SELECTOR)) {
       return;
@@ -1658,6 +1720,7 @@ export async function collectTranslatableElementsAsync(
   if (!root) return [];
   const {
     onShadowRoot = null,
+    onHiddenSkipped = null,
     onStats = null,
     sliceBudgetMs = 14,
     schedulerPriority = "user-visible",
@@ -1688,7 +1751,10 @@ export async function collectTranslatableElementsAsync(
     if (hasTranslationBoundaryAncestor(el, tracker.seen) || tracker.hasDescendant(el)) return;
     const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
     if (ctx.isExcluded(el, isPreLike)) return;
-    if (!isElementVisible(el, { checkAncestors: true, contentVisibilityAuto: ctx.checkContentVisibilityAuto })) return;
+    if (!isElementVisible(el, { checkAncestors: true, contentVisibilityAuto: ctx.checkContentVisibilityAuto })) {
+      onHiddenSkipped?.(el);
+      return;
+    }
     if (shouldSkipRepetitiveWidget(el)) return;
     if (!ctx.canTranslateElement(el)) return;
 
@@ -1705,7 +1771,10 @@ export async function collectTranslatableElementsAsync(
       if (!el || el.nodeType !== 1 || hasTranslationBoundaryAncestor(el, tracker.seen)) continue;
       const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
       if (ctx.isExcluded(el, isPreLike)) continue;
-      if (!isElementVisible(el, { checkZeroRect: false, checkAncestors: ctx.useRuleSelectors || el === root, contentVisibilityAuto: ctx.checkContentVisibilityAuto })) continue;
+      if (!isElementVisible(el, { checkZeroRect: false, checkAncestors: ctx.useRuleSelectors || el === root, contentVisibilityAuto: ctx.checkContentVisibilityAuto })) {
+        onHiddenSkipped?.(el);
+        continue;
+      }
 
       if (ctx.translationArea === "main" && el !== root && el.matches?.(MAIN_AREA_CHROME_SELECTOR)) continue;
 
@@ -1759,7 +1828,10 @@ export async function collectTranslatableElementsAsync(
       if (hasTranslationBoundaryAncestor(el, fallbackTracker.seen) || fallbackTracker.hasDescendant(el)) return;
       const isPreLike = fallbackCtx.preLineActive && isPreLikeElement(el, siteRule);
       if (fallbackCtx.isExcluded(el, isPreLike)) return;
-      if (!isElementVisible(el, { checkAncestors: true, contentVisibilityAuto: fallbackCtx.checkContentVisibilityAuto })) return;
+      if (!isElementVisible(el, { checkAncestors: true, contentVisibilityAuto: fallbackCtx.checkContentVisibilityAuto })) {
+        onHiddenSkipped?.(el);
+        return;
+      }
       if (shouldSkipRepetitiveWidget(el)) return;
       if (!fallbackCtx.canTranslateElement(el)) return;
       fallbackTracker.add(el);
@@ -1773,7 +1845,10 @@ export async function collectTranslatableElementsAsync(
         if (!el || el.nodeType !== 1 || hasTranslationBoundaryAncestor(el, fallbackTracker.seen)) continue;
         const isPreLike = fallbackCtx.preLineActive && isPreLikeElement(el, siteRule);
         if (fallbackCtx.isExcluded(el, isPreLike)) continue;
-        if (!isElementVisible(el, { checkZeroRect: false, checkAncestors: el === root, contentVisibilityAuto: fallbackCtx.checkContentVisibilityAuto })) continue;
+        if (!isElementVisible(el, { checkZeroRect: false, checkAncestors: el === root, contentVisibilityAuto: fallbackCtx.checkContentVisibilityAuto })) {
+          onHiddenSkipped?.(el);
+          continue;
+        }
         if (fallbackCtx.translationArea === "main" && el !== root && el.matches?.(MAIN_AREA_CHROME_SELECTOR)) continue;
         if (isPreLike) {
           tryAddFallback(el);

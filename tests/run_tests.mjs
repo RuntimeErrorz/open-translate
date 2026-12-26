@@ -3273,4 +3273,221 @@ console.log("31. Testing SW rule offloading, AIMD PermitGate, cache fallback, re
   console.log("   OK");
 }
 
+// 32. Same-Site Navigation Continuity (MPA Page 1 -> Page 2, Referrer-less, Opener Tab, Reload, Session Hydration) & Main-Area Gallery Guard
+console.log("32. Testing same-site navigation continuity & main-area gallery fallback...");
+{
+  const { getMainDomain, isSameMainDomain } = await import("../shared/site-rules-core.js");
+  const { NavigationContinuityStore } = await import("../background/navigation-state.js");
+  const { mainContentScore, resolveTranslationRoots } = await import("../content/dom-walker.js");
+
+  assert.equal(getMainDomain("https://docs.example.com/page/1"), "example.com");
+  assert.equal(getMainDomain("https://shop.bbc.co.uk/news/1"), "bbc.co.uk");
+  assert.equal(getMainDomain("https://sub.site.com.cn/a"), "site.com.cn");
+  assert.equal(isSameMainDomain("https://www.example.com/list?p=1", "https://m.example.com/list?p=2"), true);
+  assert.equal(isSameMainDomain("https://a.example.com/1", "https://b.other.com/2"), false);
+  assert.equal(isSameMainDomain("file:///D:/docs/page1.html", "file:///D:/docs/page2.html"), true);
+  assert.equal(isSameMainDomain("file:///D:/docs/page1.html", "file:///D:/other/page2.html"), false);
+
+  let fakeNow = 1_700_000_000_000;
+  const sessionMem = {};
+  const fakeSession = {
+    get: async (k) => ({ [k]: sessionMem[k] }),
+    set: async (obj) => { Object.assign(sessionMem, structuredClone(obj)); },
+  };
+  const baseCfg = mergeConfig({ autoTranslateSameSite: true });
+  const store = new NavigationContinuityStore({ sessionStorage: fakeSession, nowFn: () => fakeNow });
+
+  // 1) Page 1 translated -> same-tab Page 2 continues even with empty referrer (Referrer-Policy: no-referrer)
+  store.recordTopFrameState(10, { active: true, url: "https://site.example.com/list?page=1", mode: "translation", area: "all", mask: true });
+  store.onTabLoading(10);
+  // Simulate a 302 redirect firing onTabLoading a second time before Page 2 runs
+  store.onTabLoading(10);
+  const contP2 = store.resolveContinuation({
+    tabId: 10,
+    pageUrl: "https://site.example.com/list?page=2",
+    referrer: "",
+    navigationType: "navigate",
+    config: baseCfg,
+  });
+  assert.equal(contP2?.active, true);
+  assert.equal(contP2?.reason, "same-tab");
+  assert.equal(contP2?.mode, "translation");
+  assert.equal(contP2?.mask, true);
+
+  // 2) Session hydration survives MV3 Service Worker cold restart between Page 2 and Page 3
+  store.recordTopFrameState(10, { active: true, url: "https://site.example.com/list?page=2", mode: "dual", area: "all", mask: false });
+  store.onTabLoading(10);
+  const coldStore = new NavigationContinuityStore({ sessionStorage: fakeSession, nowFn: () => fakeNow + 5000 });
+  await coldStore.ensureHydrated();
+  const contP3 = coldStore.resolveContinuation({
+    tabId: 10,
+    pageUrl: "https://site.example.com/list?page=3",
+    referrer: "",
+    navigationType: "navigate",
+    config: baseCfg,
+  });
+  assert.equal(contP3?.active, true);
+  assert.equal(contP3?.reason, "same-tab");
+
+  // 3) Explicit reload resets to original (does NOT continue)
+  coldStore.recordTopFrameState(10, { active: true, url: "https://site.example.com/list?page=3", mode: "dual" });
+  coldStore.onTabLoading(10);
+  const reloadRes = coldStore.resolveContinuation({
+    tabId: 10,
+    pageUrl: "https://site.example.com/list?page=3",
+    referrer: "https://site.example.com/list?page=3",
+    navigationType: "reload",
+    config: baseCfg,
+  });
+  assert.equal(reloadRes, null);
+
+  // 4) Cross-domain navigation does NOT continue and clears pending state
+  coldStore.recordTopFrameState(10, { active: true, url: "https://site.example.com/list?page=3", mode: "dual" });
+  coldStore.onTabLoading(10);
+  const crossRes = coldStore.resolveContinuation({
+    tabId: 10,
+    pageUrl: "https://unrelated.org/home",
+    referrer: "https://site.example.com/list?page=3",
+    navigationType: "navigate",
+    config: baseCfg,
+  });
+  assert.equal(crossRes, null);
+
+  // 5) New tab (target="_blank" + rel="noopener noreferrer") continues via openerTabId
+  coldStore.recordTopFrameState(20, { active: true, url: "https://news.example.co.uk/index", mode: "dual", area: "main" });
+  const openerRes = coldStore.resolveContinuation({
+    tabId: 21,
+    openerTabId: 20,
+    pageUrl: "https://www.example.co.uk/article/42",
+    referrer: "",
+    navigationType: "navigate",
+    config: baseCfg,
+  });
+  assert.equal(openerRes?.active, true);
+  assert.equal(openerRes?.reason, "opener-tab");
+  assert.equal(openerRes?.area, "main");
+
+  // 6) Referrer continuation works with strict-origin root referrer too
+  const refRes = coldStore.resolveContinuation({
+    tabId: 22,
+    openerTabId: null,
+    pageUrl: "https://news.example.co.uk/page/2",
+    referrer: "https://news.example.co.uk/",
+    navigationType: "navigate",
+    config: baseCfg,
+  });
+  assert.equal(refRes?.active, true);
+  assert.equal(refRes?.reason, "referrer");
+
+  // 7) User explicitly turns OFF translation -> next page does NOT continue
+  coldStore.recordTopFrameState(20, { active: false, url: "https://news.example.co.uk/index" });
+  coldStore.onTabLoading(20);
+  const afterOff = coldStore.resolveContinuation({
+    tabId: 20,
+    pageUrl: "https://news.example.co.uk/page/2",
+    referrer: "https://news.example.co.uk/index",
+    navigationType: "navigate",
+    config: baseCfg,
+  });
+  assert.equal(afterOff, null);
+
+  // 8) autoTranslateSameSite: false or siteRule.enableAutoTranslateByReferrer: false disables continuation
+  coldStore.recordTopFrameState(30, { active: true, url: "https://docs.test.dev/1" });
+  coldStore.onTabLoading(30);
+  assert.equal(
+    coldStore.resolveContinuation({
+      tabId: 30,
+      pageUrl: "https://docs.test.dev/2",
+      config: mergeConfig({ autoTranslateSameSite: false }),
+    }),
+    null,
+  );
+
+  // 9) tempTranslateDomainMinutes window works and expires cleanly
+  const tempCfg = mergeConfig({ autoTranslateSameSite: false, tempTranslateDomainMinutes: 15 });
+  coldStore.recordTopFrameState(40, { active: true, url: "https://temp.dev/p1" }, { tempTranslateDomainMinutes: 15 });
+  const withinTemp = coldStore.resolveContinuation({
+    tabId: 41,
+    pageUrl: "https://temp.dev/p2",
+    config: tempCfg,
+  });
+  assert.equal(withinTemp?.reason, "temp-domain");
+  fakeNow += 20 * 60 * 1000;
+  const expiredTemp = coldStore.resolveContinuation({
+    tabId: 42,
+    pageUrl: "https://temp.dev/p3",
+    config: tempCfg,
+  });
+  assert.equal(expiredTemp, null);
+
+  // 10) mainContentScore rejects a <div> nested inside an <a> banner link
+  const bannerDiv = {
+    nodeType: 1,
+    tagName: "DIV",
+    textContent: "Introducing Nova.storage €19.20/year for 1 TB storage • S3 API • FTP • rclone",
+    matches: () => false,
+    closest: (sel) => (sel === "a" ? { tagName: "A" } : null),
+    cloneNode: function () { return { textContent: this.textContent, querySelectorAll: () => [] }; },
+  };
+  assert.equal(mainContentScore(bannerDiv), 0, "DIV nested inside an <a> banner must score 0");
+  console.log("   OK");
+}
+
+// 33. Excluded Ancestor Precedence (X.com Quoted Username & Action Bar in Main Mode) + Bidi/Compact Count Filter
+console.log("33. Testing excluded ancestor precedence (x.com main-area) & bidi/compact count filtering...");
+{
+  const { isExcludedElement, isTranslatableText, isAlreadyTargetLanguage } = await import("../content/dom-walker.js");
+  const { resolveMergedSiteRule } = await import("../shared/site-rules.js");
+
+  // 1) Bidi-wrapped numbers, pure currency/punctuation, & single-CJK-char counts ("1.7万", "5天")
+  assert.equal(isTranslatableText("\u20662347\u2069"), false);
+  assert.equal(isTranslatableText("2347\u200E"), false);
+  assert.equal(isTranslatableText("$19.99"), false);
+  assert.equal(isTranslatableText("￥199.00"), false);
+  assert.equal(isTranslatableText("10m"), true);
+  assert.equal(isTranslatableText("€19.20/year for 1 TB storage"), true);
+  assert.equal(isAlreadyTargetLanguage("1.7万", "zh-CN"), true);
+  assert.equal(isAlreadyTargetLanguage("5天", "zh-CN"), true);
+  assert.equal(isAlreadyTargetLanguage("1.7万", "en"), false);
+
+  // 2) Strict ancestor matching excludeSelectors must NOT be rescued by broad descendant includeSelectors
+  const excludedAnc = {
+    nodeType: 1,
+    tagName: "DIV",
+    matches: (sel) => sel === "[class='css-175oi2r r-1wbh5a2 r-dnmrzs']",
+  };
+  const quotedNameSpan = {
+    nodeType: 1,
+    tagName: "SPAN",
+    matches: (sel) => sel === "[data-testid='tweet'] .css-175oi2r span",
+    closest: (sel) => (sel === "[class='css-175oi2r r-1wbh5a2 r-dnmrzs']" ? excludedAnc : null),
+  };
+  assert.equal(
+    isExcludedElement(quotedNameSpan, ["[class='css-175oi2r r-1wbh5a2 r-dnmrzs']"], [], {
+      includeSelectors: ["[data-testid='tweet'] .css-175oi2r span"],
+    }),
+    true,
+    "Quoted username <span> inside excluded ancestor must stay excluded even in main-area selector mode",
+  );
+
+  // 3) Merged x.com rule must drop overly broad tweet-span selectors and include semantic action bar & structural quoted-author excludes
+  const xRule = resolveMergedSiteRule("https://x.com/home");
+  assert.equal(xRule.selectors.includes("[data-testid='tweet'] .css-175oi2r span"), false);
+  assert.equal(xRule.selectors.includes("span[class='css-1jxf684 r-bcqeeo r-1ttztb7 r-qvutc0 r-poiln3 r-n6v787 r-1cwl3u0']"), false);
+  assert.ok(xRule.selectors.includes("[data-testid='tweetText']"));
+  assert.ok(xRule.selectors.includes("[data-testid='cardPoll']"));
+  assert.ok(xRule.excludeSelectors.includes("[data-testid='like']"));
+  assert.ok(xRule.excludeSelectors.includes("[data-testid='app-text-transition-container']"));
+  assert.ok(xRule.excludeSelectors.includes("[data-testid='Tweet-User-Avatar'] + div"));
+  assert.ok(xRule.excludeSelectors.some((s) => s.includes("UserAvatar-Container-") && s.includes(":has(time)")));
+  assert.ok(xRule.selectors.includes("article div[dir='auto'].whitespace-pre-wrap.letterforms-chirp"));
+  assert.ok(xRule.coreExcludeSelectors.includes(".x-middot-group"));
+  assert.ok(xRule.coreExcludeSelectors.includes("[data-anchor-to-hovered-child]"));
+  assert.ok(xRule.coreExcludeSelectors.includes("[data-engagement-action]"));
+  assert.ok(xRule.coreExcludeSelectors.includes(".x-animated-count-visual"));
+  assert.ok(xRule.coreExcludeSelectors.includes("[id$='-counts']"));
+  assert.ok(xRule.excludeSelectors.includes("article[data-testid='tweet'] [role='group']"));
+  console.log("   OK");
+}
+
 console.log("\nALL TESTS PASSED!");

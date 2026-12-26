@@ -106,11 +106,22 @@ export async function runContentMain() {
   if (initialized) return;
   initialized = true;
 
-  const bootstrap = await rpcCall("getFrameBootstrap", { pageUrl: location.href }).catch(() => null);
+  let navigationType = "navigate";
+  try {
+    const navEntry = performance.getEntriesByType?.("navigation")?.[0];
+    if (navEntry?.type) navigationType = navEntry.type;
+  } catch {}
+  const bootstrap = await rpcCall("getFrameBootstrap", {
+    pageUrl: location.href,
+    referrer: document.referrer || "",
+    navigationType,
+    isTopFrame: window === window.top,
+  }).catch(() => null);
   let config = bootstrap?.config ? mergeConfig(bootstrap.config) : await rpcCall("getConfig").catch(() => mergeConfig(null));
   setUiLocaleOverride(config.uiLanguage);
   let remoteRules = Array.isArray(bootstrap?.remoteRules) ? bootstrap.remoteRules : await rpcCall("getRemoteRules").catch(() => []);
   let generatedRules = Array.isArray(bootstrap?.generatedRules) ? bootstrap.generatedRules : [];
+  let pendingContinuation = window === window.top && bootstrap?.continueTranslation?.active === true ? bootstrap.continueTranslation : null;
   const getConfig = () => config;
   let directHoverActive = Boolean(config.hoverDirectMode);
 
@@ -173,7 +184,7 @@ export async function runContentMain() {
 
   const syncTopFrameBridge = (partialState) => {
     if (window !== window.top) return;
-    rpcCall("syncTopFrameState", partialState).catch(() => {});
+    rpcCall("syncTopFrameState", { url: location.href, ...partialState }).catch(() => {});
   };
 
   const canTranslateInFrame = () => {
@@ -200,7 +211,13 @@ export async function runContentMain() {
         ? await rpcCall("queryTabFrameState").catch(() => null)
         : null;
     const inheritTopActive = Boolean(topFrameState?.active === true);
-    if (!inheritTopActive && !shouldAutoTranslatePage(location.href, config, document, remoteRules, generatedRules)) {
+    const continuationState = !inheritTopActive && pendingContinuation?.active === true ? pendingContinuation : null;
+    const shouldContinue = Boolean(continuationState && config.enabled !== false && !matchUrlPattern(location.href, config.userBlockUrls));
+    if (
+      !inheritTopActive &&
+      !shouldContinue &&
+      !shouldAutoTranslatePage(location.href, config, document, remoteRules, generatedRules)
+    ) {
       return;
     }
 
@@ -208,15 +225,24 @@ export async function runContentMain() {
     try {
       config = await rpcCall("getConfig").catch(() => config);
       if (translator.active || manualDisabledKey === routeKey(location.href)) return;
-      if (!inheritTopActive && !shouldAutoTranslatePage(location.href, config, document, remoteRules, generatedRules)) {
+      const stillAllowedToContinue = Boolean(
+        continuationState && config.enabled !== false && !matchUrlPattern(location.href, config.userBlockUrls),
+      );
+      if (
+        !inheritTopActive &&
+        !stillAllowedToContinue &&
+        !shouldAutoTranslatePage(location.href, config, document, remoteRules, generatedRules)
+      ) {
         return;
       }
-      const startCfg = inheritTopActive
+      if (stillAllowedToContinue) pendingContinuation = null;
+      const inherited = inheritTopActive ? topFrameState : stillAllowedToContinue ? continuationState : null;
+      const startCfg = inherited
         ? {
             ...config,
-            ...(topFrameState.mode ? { translationMode: topFrameState.mode } : {}),
-            ...(topFrameState.area ? { translationArea: topFrameState.area } : {}),
-            ...(topFrameState.mask !== undefined ? { translationMask: topFrameState.mask } : {}),
+            ...(inherited.mode ? { translationMode: inherited.mode } : {}),
+            ...(inherited.area ? { translationArea: inherited.area } : {}),
+            ...(inherited.mask !== undefined ? { translationMask: inherited.mask } : {}),
           }
         : config;
       await translator.start(startCfg, {
@@ -225,11 +251,22 @@ export async function runContentMain() {
       syncUi(translator);
       syncTopFrameBridge({
         active: true,
-        mode: config.translationMode,
-        area: config.translationArea,
-        mask: Boolean(config.translationMask),
+        url: location.href,
+        mode: startCfg.translationMode,
+        area: startCfg.translationArea,
+        mask: Boolean(startCfg.translationMask),
         articleContext: translator.articleContext || null,
       });
+      if (window === window.top) {
+        broadcastToFrames("syncFrameState", {
+          active: true,
+          url: location.href,
+          mode: startCfg.translationMode,
+          area: startCfg.translationArea,
+          mask: Boolean(startCfg.translationMask),
+          articleContext: translator.articleContext || null,
+        });
+      }
     } finally {
       autoStartInFlight = false;
     }
@@ -252,6 +289,16 @@ export async function runContentMain() {
         })
         .catch(() => {});
       const nextKey = routeKey(newHref);
+      if (translator.active && window === window.top) {
+        syncTopFrameBridge({
+          active: true,
+          url: newHref,
+          mode: config.translationMode,
+          area: config.translationArea,
+          mask: Boolean(config.translationMask),
+          articleContext: translator.articleContext || null,
+        });
+      }
       if (nextKey !== lastAutoCheckKey) {
         const samePathInPlaceUpdate =
           reason === "replaceState" &&
@@ -306,11 +353,13 @@ export async function runContentMain() {
   function handleTogglePage(syncFrames = true) {
     const run = async () => {
       config = await rpcCall("getConfig").catch(() => config);
+      pendingContinuation = null;
       const active = await translator.toggle(config);
       manualDisabledKey = active ? null : routeKey(location.href);
       syncUi(translator);
       syncTopFrameBridge({
         active,
+        url: location.href,
         mode: config.translationMode,
         area: config.translationArea,
         mask: Boolean(config.translationMask),
@@ -319,6 +368,7 @@ export async function runContentMain() {
       if (syncFrames) {
         broadcastToFrames("syncFrameState", {
           active,
+          url: location.href,
           mode: config.translationMode,
           area: config.translationArea,
           mask: Boolean(config.translationMask),
@@ -508,6 +558,20 @@ export async function runContentMain() {
     modifierChordUsed = false;
     clearTimeout(directHoverTimer);
   });
+
+  if (window === window.top) {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState !== "visible") return;
+      syncTopFrameBridge({
+        active: translator.active,
+        url: location.href,
+        mode: config.translationMode,
+        area: config.translationArea,
+        mask: Boolean(config.translationMask),
+        articleContext: translator.articleContext || null,
+      });
+    });
+  }
 
   document.addEventListener("keyup", (ev) => {
     const modKey = config.hoverModifierKey || "Alt";

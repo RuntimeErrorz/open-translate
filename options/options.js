@@ -456,6 +456,8 @@ async function init() {
         lineBreakMaxTextCount: Math.max(0, Number(document.getElementById("lineBreakMaxTextCount").value) || 0),
         translationMask: document.getElementById("translationMask").checked,
         enableEditTranslation: document.getElementById("enableEditTranslation").checked,
+        autoTranslateSameSite: document.getElementById("autoTranslateSameSite").checked,
+        tempTranslateDomainMinutes: Math.max(0, Math.min(1440, Number(document.getElementById("tempTranslateDomainMinutes").value) || 0)),
         translateToPageEndImmediately: document.getElementById("translateToPageEndImmediately").checked,
         immediateConcurrency: Math.max(1, Math.min(8, Number(document.getElementById("immediateConcurrency").value) || 4)),
         enablePreLineTranslation: document.getElementById("enablePreLineTranslation").checked,
@@ -601,6 +603,8 @@ async function init() {
   document.getElementById("lineBreakMaxTextCount").value = config.lineBreakMaxTextCount ?? 0;
   document.getElementById("translationMask").checked = Boolean(config.translationMask);
   document.getElementById("enableEditTranslation").checked = config.enableEditTranslation !== false;
+  document.getElementById("autoTranslateSameSite").checked = config.autoTranslateSameSite !== false;
+  document.getElementById("tempTranslateDomainMinutes").value = config.tempTranslateDomainMinutes ?? 0;
   document.getElementById("translateToPageEndImmediately").checked = Boolean(config.translateToPageEndImmediately);
   document.getElementById("immediateConcurrency").value = config.immediateConcurrency ?? 4;
   document.getElementById("enablePreLineTranslation").checked = config.enablePreLineTranslation !== false;

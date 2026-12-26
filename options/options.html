@@ -1222,6 +1222,20 @@
           </div>
           <div class="row">
             <div class="row-info">
+              <div class="row-title">同站翻页 / 跳转自动延续翻译</div>
+              <div class="row-sub">在当前页面开启翻译后，点击同站下一页或链接时自动保持翻译状态（刷新页面则恢复原文）</div>
+            </div>
+            <input type="checkbox" id="autoTranslateSameSite" />
+          </div>
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">临时自动翻译当前网站时长（分钟）</div>
+              <div class="row-sub">设为大于 0 时，手动翻译后在该时长内访问同域名均自动翻译；0 表示关闭</div>
+            </div>
+            <input type="number" id="tempTranslateDomainMinutes" class="row-inline-input" min="0" max="1440" />
+          </div>
+          <div class="row">
+            <div class="row-info">
               <div class="row-title">立即全页并发翻译到底</div>
               <div class="row-sub">跳过滚动懒加载，立即按并发数从上到下翻译完整页面</div>
             </div>

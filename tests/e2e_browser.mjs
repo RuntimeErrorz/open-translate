@@ -222,6 +222,90 @@ const server = http.createServer((req, res) => {
       </script></body></html>`);
     return;
   }
+  if (urlPath === "/gallery.html") {
+    const cards = Array.from({ length: 12 }, (_, i) => {
+      const longTitle =
+        i % 2 === 0
+          ? `Episode ${i + 1} - A very long video gallery item title that already wraps beyond the fixed card height.mp4`
+          : `Episode ${i + 1} - Short gallery item clip title.mp4`;
+      return `<a class="file" id="card-${i}" href="#item=${i}"><div class="icon_container"> </div>${longTitle}</a>`;
+    }).join("\n");
+    res.writeHead(200, { "Content-Type": MIME[".html"] });
+    res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Gallery & Pagination Fixture</title>
+      <style>
+        *, *::before, *::after { box-sizing: border-box; }
+        body { margin: 0; font: 17px/1.2em system-ui, sans-serif; }
+        .gallery { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px; width: 640px; }
+        .file { width: 200px; height: 200px; overflow: hidden; display: inline-block; word-break: break-all; text-align: center; background: #eee; color: #222; text-decoration: none; }
+        .icon_container { height: 148px; margin: 3px; background: #555; }
+        .banner { display: flex; padding: 8px; background: #111; color: #fff; text-decoration: none; }
+        .progress_bar_outer { position: relative; height: 18px; overflow: hidden; width: 400px; background: #ddd; }
+        .progress_bar_inner { position: absolute; height: 100%; width: 8px; white-space: nowrap; overflow: hidden; }
+        .tab-panel.is-hidden { display: none; }
+      </style></head><body>
+      <div class="gallery" id="gallery">${cards}</div>
+      <a class="banner" href="https://example.com/ad">
+        <div><b>Introducing Nova.storage</b> €19.20/year for 1 TB storage • S3 API • FTP • rclone</div>
+      </a>
+      <div class="progress_bar_outer">
+        <div class="progress_bar_inner">Download limit used: 77.3 MB of 6.00 GB</div>
+      </div>
+      <div id="tab-page-1" class="tab-panel"><p id="tab-p1">First tab page paragraph visible on initial render.</p></div>
+      <div id="tab-page-2" class="tab-panel is-hidden"><p id="tab-p2">Second tab page paragraph hidden by CSS class until user clicks next page.</p></div>
+      <div id="reuse-host"><p id="reuse-p">Reusable pagination slot page 1 content.</p></div>
+      <div id="x-sim-root" style="display:none;margin-top:12px;">
+        <div id="_r_5l_" role="article" tabindex="0" data-navigation-stop="">
+          <article class="flex flex-col gap-1" role="none">
+            <div class="flex gap-2">
+              <div class="flex min-w-0 flex-1 flex-col gap-3">
+                <div class="x-middot-group">
+                  <div id="base-ui-_r_5n_" data-anchor-to-hovered-child="">
+                    <div id="_r_5k_-author">
+                      <span><a href="/terahashmining1"><div dir="auto">Ryan Matthew</div></a></span>
+                      <span><a href="/terahashmining1"><span dir="ltr">@terahashmining1</span></a></span>
+                    </div>
+                  </div>
+                </div>
+                <div class="max-w-full text-body font-normal text-primary whitespace-pre-wrap letterforms-chirp wrap-anywhere" dir="auto" lang="en">
+                  <span id="_r_5k_-text"><span>Top-level 2026 X tweet body text that must be translated.</span></span>
+                </div>
+                <div data-slot="embedded-tweet-frame" id="_r_7e_" role="link" tabindex="0" data-navigation-stop="" class="embedded-tweet">
+                  <article>
+                    <div class="flex flex-col gap-1 p-3">
+                      <div class="x-middot-group">
+                        <div id="base-ui-_r_7g_" data-anchor-to-hovered-child="">
+                          <div>
+                            <span><div id="quoted-author-1" class="block truncate" dir="auto">Jean-Luc Mélenchon</div></span>
+                            <span><span id="quoted-author-2" dir="ltr">@JLMelenchon</span></span>
+                          </div>
+                        </div>
+                      </div>
+                      <div class="max-w-full text-body font-normal text-primary line-clamp-5 whitespace-pre-wrap letterforms-chirp wrap-anywhere" dir="auto" lang="en">
+                        <span id="quoted-body">Quoted 2026 X tweet body text that must be translated cleanly.</span>
+                      </div>
+                    </div>
+                  </article>
+                </div>
+                <div role="group" id="_r_5k_-counts">
+                  <div data-engagement-action="like">
+                    <button class="group x-engagement-button" type="button">
+                      <span class="x-engagement-pill"><span class="x-animated-count-visual" id="like-count-wan" dir="ltr">1.7万</span></span>
+                    </button>
+                  </div>
+                  <div data-engagement-action="retweet">
+                    <button class="group x-engagement-button" type="button">
+                      <span class="x-engagement-pill"><span class="x-animated-count-visual" id="rt-count-k" dir="ltr">1.2K</span></span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+      </body></html>`);
+    return;
+  }
   const safePath = path.resolve(WORKSPACE, "." + urlPath);
   if (!safePath.startsWith(WORKSPACE) || !fs.existsSync(safePath)) {
     res.writeHead(404);
@@ -765,7 +849,197 @@ try {
   assert.equal(md.leftovers, 0);
   console.log(`  [OK] 11. Modern gate: adoptedStyleSheets (shared=1 sheet, 0 <link>), batchPattern (skipped=${md.skippedByPattern}), deferredRender (${md.deferredBefore}->${md.deferredAfter})`);
 
-  console.log("\nALL 11 REAL-BROWSER CHROMIUM E2E LAYOUT, STRESS & MODERN ENGINE TESTS PASSED!");
+  // 12. Real-browser Gallery Card Height Unlock (non-self-canceling ResizeObserver), Main-Area Gallery Fallback,
+  //     CSS Class-Toggled Page 2 Reveal, 6-Page SPA DOM Reuse, and document.body Replacement
+  const loadGallery = waitForCdpEvent("Page.loadEventFired");
+  await cdp("Page.navigate", { url: `http://127.0.0.1:${port}/gallery.html` });
+  await loadGallery;
+  const galleryEval = await cdp("Runtime.evaluate", {
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `
+      (async () => {
+        globalThis.chrome = {
+          runtime: {
+            getURL: (p) => location.origin + '/' + p,
+          },
+        };
+        const { PageTranslator } = await import(location.origin + '/content/translator.js');
+        const { resolveTranslationRoots } = await import(location.origin + '/content/dom-walker.js');
+        const { mergeConfig, GENERAL_RULE } = await import(location.origin + '/shared/constants.js');
+
+        const mainRoots = resolveTranslationRoots(document, GENERAL_RULE, 'main');
+        const pt = new PageTranslator(async (method, data) => {
+          if (method === 'translateBatch') {
+            return { providerId: 'mock', translations: data.texts.map((t) => '【译】' + t) };
+          }
+          return true;
+        });
+        const cfg = mergeConfig({
+          translationMode: 'dual',
+          translationArea: 'main',
+          targetLanguage: 'zh-CN',
+          activeProvider: 'mock',
+          enableRichInlineTags: true,
+        });
+        await pt.start(cfg, { immediateToEnd: true });
+        await new Promise((r) => setTimeout(r, 450));
+
+        // 12a. Check both pre-overflowed (card-0) and non-overflowed (card-1) fixed-height cards stayed unlocked after rAF + ResizeObserver
+        const cardChecks = [0, 1, 2, 3].map((i) => {
+          const card = document.getElementById('card-' + i);
+          const wrap = card.querySelector('.bf-translate-wrapper');
+          const cRect = card.getBoundingClientRect();
+          const wRect = wrap ? wrap.getBoundingClientRect() : null;
+          return {
+            id: card.id,
+            unlocked: card.hasAttribute('data-bf-height-unlocked'),
+            height: Math.round(cRect.height),
+            wrapperVisible: Boolean(wRect && wRect.height > 0 && wRect.bottom <= cRect.bottom + 2),
+          };
+        });
+        const tinyBarUnlocked = document.querySelector('.progress_bar_inner').hasAttribute('data-bf-nowrap-unlocked');
+
+        // 12b. CSS class-toggled Page 2 panel reveal
+        const tab2Before = Boolean(document.getElementById('tab-p2').querySelector('.bf-translate-wrapper'));
+        document.getElementById('tab-page-2').classList.remove('is-hidden');
+        await new Promise((r) => setTimeout(r, 450));
+        const tab2After = Boolean(document.getElementById('tab-p2').querySelector('.bf-translate-wrapper'));
+
+        // 12c. 6 consecutive SPA in-place DOM reuses on the exact same <p> element (must NOT stall at page 4)
+        const reuseP = document.getElementById('reuse-p');
+        let reuseTranslatedPages = 0;
+        for (let page = 2; page <= 6; page++) {
+          reuseP.firstChild.nodeValue = 'Reusable pagination slot page ' + page + ' fresh content.';
+          await new Promise((r) => setTimeout(r, 450));
+          const w = reuseP.querySelector('.bf-translate-wrapper');
+          if (w && w.textContent.includes('page ' + page)) reuseTranslatedPages += 1;
+        }
+
+        // 12e. Live 2026 X.com Tailwind+Base UI DOM (zero data-testid!) check in BOTH main & all modes
+        pt.restore();
+        document.getElementById('x-sim-root').style.display = 'block';
+        const xCalls = [];
+        const { CURATED_HAND_TUNED_RULES } = await import(location.origin + '/shared/constants.js');
+        const prodXRule = CURATED_HAND_TUNED_RULES.find((r) => r.id === 'twitter-x');
+        const xRule = {
+          ...prodXRule,
+          id: 'twitter-x-live-sim',
+          matches: ['*'],
+          mainFrameSelector: '#x-sim-root',
+          selectors: prodXRule.additionalSelectors,
+        };
+        const xPt = new PageTranslator(async (method, data) => {
+          if (method === 'translateBatch') {
+            xCalls.push(...data.texts);
+            return { providerId: 'mock', translations: data.texts.map((t) => '【译】' + t) };
+          }
+          return true;
+        });
+        await xPt.start(
+          mergeConfig({
+            translationMode: 'dual',
+            translationArea: 'main',
+            targetLanguage: 'zh-CN',
+            activeProvider: 'mock',
+            customSiteRules: [xRule],
+          }),
+          { immediateToEnd: true },
+        );
+        await new Promise((r) => setTimeout(r, 350));
+        const xRes = {
+          quotedAuthor1Translated: Boolean(document.getElementById('quoted-author-1')?.closest('[data-bf-walked], [data-bf-translated]') || document.getElementById('quoted-author-1')?.querySelector('.bf-translate-wrapper')),
+          quotedAuthor2Translated: Boolean(document.getElementById('quoted-author-2')?.closest('[data-bf-walked], [data-bf-translated]') || document.getElementById('quoted-author-2')?.querySelector('.bf-translate-wrapper')),
+          likeWalked: Boolean(document.getElementById('like-count-wan')?.closest('[data-bf-walked], [data-bf-translated]')),
+          rtWalked: Boolean(document.getElementById('rt-count-k')?.closest('[data-bf-walked], [data-bf-translated]')),
+          quotedBodyTranslated: Boolean(document.getElementById('quoted-body')?.closest('[data-bf-translated]')?.querySelector('.bf-translate-wrapper')),
+          xCalls,
+        };
+        xPt.restore();
+        const xPtAll = new PageTranslator(async (method, data) => {
+          if (method === 'translateBatch') {
+            xCalls.push(...data.texts);
+            return { providerId: 'mock', translations: data.texts.map((t) => '【译】' + t) };
+          }
+          return true;
+        });
+        await xPtAll.start(
+          mergeConfig({
+            translationMode: 'translation',
+            translationArea: 'all',
+            targetLanguage: 'zh-CN',
+            activeProvider: 'mock',
+            customSiteRules: [xRule],
+          }),
+          { immediateToEnd: true },
+        );
+        await new Promise((r) => setTimeout(r, 350));
+        const xAllAuthorTranslated = Boolean(
+          document.getElementById('quoted-author-1')?.closest('[data-bf-walked], [data-bf-translated]') ||
+            document.getElementById('quoted-author-1')?.textContent.includes('【译】'),
+        );
+        const xAllLikeWalked = Boolean(
+          document.getElementById('like-count-wan')?.closest('[data-bf-walked], [data-bf-translated]') ||
+            document.getElementById('rt-count-k')?.closest('[data-bf-walked], [data-bf-translated]'),
+        );
+        xPtAll.restore();
+        xRes.xAllAuthorTranslated = xAllAuthorTranslated;
+        xRes.xAllLikeWalked = xAllLikeWalked;
+
+        // 12d. Full document.body replacement (Turbo / HTMX / PJAX)
+        await pt.start(cfg, { immediateToEnd: true });
+        await new Promise((r) => setTimeout(r, 200));
+        const newBody = document.createElement('body');
+        const np = document.createElement('p');
+        np.id = 'swapped-body-p';
+        np.textContent = 'Brand new document body paragraph injected by Turbo navigation.';
+        newBody.appendChild(np);
+        document.documentElement.replaceChild(newBody, document.body);
+        await new Promise((r) => setTimeout(r, 450));
+        const swappedBodyTranslated = Boolean(document.getElementById('swapped-body-p')?.querySelector('.bf-translate-wrapper'));
+
+        pt.restore();
+        const leftovers = document.querySelectorAll('.bf-translate-wrapper, [data-bf-height-unlocked]').length;
+        return {
+          mainRootTag: mainRoots[0]?.tagName,
+          cardChecks,
+          tinyBarUnlocked,
+          tab2Before,
+          tab2After,
+          reuseTranslatedPages,
+          swappedBodyTranslated,
+          xRes,
+          leftovers,
+        };
+      })()
+    `,
+  });
+  if (galleryEval.exceptionDetails) {
+    throw new Error("Gallery/pagination E2E failed: " + JSON.stringify(galleryEval.exceptionDetails, null, 2));
+  }
+  const gd = galleryEval.result.value;
+  assert.equal(gd.mainRootTag, "BODY", "main-area Readability fallback must not pick ad banner inside <a> over gallery");
+  for (const c of gd.cardChecks) {
+    assert.equal(c.unlocked, true, `${c.id} must retain data-bf-height-unlocked after ResizeObserver (${JSON.stringify(c)})`);
+    assert.equal(c.wrapperVisible, true, `${c.id} translation wrapper must be unclipped & visible (${JSON.stringify(c)})`);
+  }
+  assert.equal(gd.tinyBarUnlocked, false, "Tiny 8px absolute progress bar fill must not unlock nowrap");
+  assert.equal(gd.tab2Before, false, "Hidden tab page 2 must be skipped initially");
+  assert.equal(gd.tab2After, true, "Revealing tab page 2 via CSS class removal must auto-translate it");
+  assert.equal(gd.reuseTranslatedPages, 5, `All 5 reused SPA page transitions (pages 2..6) must re-translate, got ${gd.reuseTranslatedPages}`);
+  assert.equal(gd.swappedBodyTranslated, true, "Full document.body replacement must re-attach observer and translate new body");
+  assert.equal(gd.xRes.quotedAuthor1Translated, false, `Quoted author 1 must not be translated in main mode (${JSON.stringify(gd.xRes)})`);
+  assert.equal(gd.xRes.xAllAuthorTranslated, false, `Quoted author 1 must not be translated even in whole-page mode (${JSON.stringify(gd.xRes)})`);
+  assert.equal(gd.xRes.quotedAuthor2Translated, false, `Quoted author 2 must not be translated in main mode (${JSON.stringify(gd.xRes)})`);
+  assert.equal(gd.xRes.likeWalked, false, `Like count must not be walked/spinnered (${JSON.stringify(gd.xRes)})`);
+  assert.equal(gd.xRes.xAllLikeWalked, false, `Like/retweet counts must not be walked even in whole-page mode (${JSON.stringify(gd.xRes)})`);
+  assert.equal(gd.xRes.rtWalked, false, `Retweet compact count must not be walked/spinnered (${JSON.stringify(gd.xRes)})`);
+  assert.equal(gd.xRes.quotedBodyTranslated, true, `Quoted tweet body must still translate (${JSON.stringify(gd.xRes)})`);
+  assert.equal(gd.xRes.xCalls.some((s) => /Jean-Luc|Mélenchon|JLMelenchon|Ryan Matthew|1\.7万|1\.2K/.test(s)), false, `RPC must never be called for quoted authors or counts: ${JSON.stringify(gd.xRes.xCalls)}`);
+  assert.equal(gd.leftovers, 0, "restore() must leave 0 wrappers or height-unlock attributes");
+  console.log(`  [OK] 12. Gallery, pagination & x.com main-area gate: cards unclipped (${gd.cardChecks.map(c => c.height + 'px').join(',')}), CSS-class tab reveal, 6-page DOM reuse, x.com quoted-author/count guard, body-swap`);
+
+  console.log("\nALL 12 REAL-BROWSER CHROMIUM E2E LAYOUT, STRESS & MODERN ENGINE TESTS PASSED!");
 } finally {
   try { ws?.close(); } catch {}
   try { chromeProc.kill(); } catch {}

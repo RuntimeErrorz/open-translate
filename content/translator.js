@@ -34,6 +34,7 @@ import {
   isExcludedElement,
   isInlineDisplayStyle,
   isPreLikeElement,
+  isTranslatableText,
   joinPreLikeTranslation,
   renderTranslatedIntoFragment,
   resolveTranslationRoots,
@@ -192,6 +193,11 @@ export class PageTranslator {
     this.io = null;
     this.deferredIo = null;
     this.mo = null;
+    this.bodyReplacementObserver = null;
+    this._observedBody = null;
+    this._lastKnownHref = typeof location !== "undefined" ? location.href : "";
+    this._notifyUrlChange = null;
+    this.hiddenSkippedElements = new WeakSet();
     this._stableDirtyTimers = new Map();
     this._stableDirtySnapshots = new WeakMap();
     this.resizeObserver = null;
@@ -653,12 +659,12 @@ export class PageTranslator {
 
   _installSpaUrlListener() {
     if (this.urlUnsub || typeof window === "undefined") return;
-    let lastHref = location.href;
+    this._lastKnownHref = location.href;
     let timer = null;
 
     const handleHrefTransition = (reason = "navigation") => {
-      if (location.href === lastHref) return;
-      lastHref = location.href;
+      if (location.href === this._lastKnownHref) return;
+      this._lastKnownHref = location.href;
       this.runtimeAreaOverride = null;
       this.onUrlChange(location.href, reason);
       if (this.active) {
@@ -676,6 +682,7 @@ export class PageTranslator {
       clearTimeout(timer);
       timer = setTimeout(() => handleHrefTransition(reason), 200);
     };
+    this._notifyUrlChange = notifyIfChanged;
 
     if (!window.__bfHistoryPatched) {
       window.__bfHistoryPatched = true;
@@ -697,6 +704,7 @@ export class PageTranslator {
     this.urlUnsub = () => {
       clearTimeout(timer);
       clearTimeout(this.spaRescanTimer);
+      this._notifyUrlChange = null;
       window.removeEventListener("bf:urlchange", notifyIfChanged);
       window.removeEventListener("popstate", notifyIfChanged);
       window.removeEventListener("hashchange", notifyIfChanged);
@@ -739,6 +747,7 @@ export class PageTranslator {
         {
           translationArea: area,
           onShadowRoot: (sr) => this._registerShadowRoot(sr),
+          onHiddenSkipped: (el) => this.hiddenSkippedElements.add(el),
           configuredPairs: this.config.translationLanguagePairs || [],
           enablePreLineTranslation: this.config.enablePreLineTranslation !== false,
           lineBreakMaxTextCount: this.config.lineBreakMaxTextCount || 0,
@@ -805,6 +814,7 @@ export class PageTranslator {
       const elements = await collectTranslatableElementsAsync(root, this.siteRule, config.targetLanguage, {
         translationArea: area,
         onShadowRoot: (sr) => this._registerShadowRoot(sr),
+        onHiddenSkipped: (el) => this.hiddenSkippedElements.add(el),
         onStats: (st) => {
           if (st?.skippedByPattern) skippedTotal += st.skippedByPattern;
         },
@@ -953,10 +963,14 @@ export class PageTranslator {
     this.io?.disconnect();
     this.deferredIo?.disconnect();
     this.mo?.disconnect();
+    this.bodyReplacementObserver?.disconnect();
     this.resizeObserver?.disconnect();
     this.io = null;
     this.deferredIo = null;
     this.mo = null;
+    this.bodyReplacementObserver = null;
+    this._observedBody = null;
+    this.hiddenSkippedElements = new WeakSet();
     this.resizeObserver = null;
     this._observedResizeTargets = new WeakMap();
 
@@ -1093,7 +1107,7 @@ export class PageTranslator {
       characterData: true,
       attributes: true,
       attributeOldValue: true,
-      attributeFilter: ["hidden", "aria-hidden", "style"],
+      attributeFilter: ["hidden", "aria-hidden", "style", "class"],
     });
   }
 
@@ -1154,11 +1168,26 @@ export class PageTranslator {
             overflowClippedCss);
         // Only force layout reads when CSS clipping/clamping properties actually exist
         if (clamped || overflowClippedCss || nowrapClippedCss) {
+          const beforeClientHeight = cur.clientHeight;
+          const beforeScrollHeight = cur.scrollHeight;
+          const beforeClientWidth = cur.clientWidth;
+          const beforeScrollWidth = cur.scrollWidth;
           const hadOverflow =
-            (clamped || overflowClippedCss) && cur.clientHeight > 0 && cur.scrollHeight > cur.clientHeight + 2;
+            (clamped || overflowClippedCss) && beforeClientHeight > 0 && beforeScrollHeight > beforeClientHeight + 2;
           const hadHorizOverflow =
-            nowrapClippedCss && cur.clientWidth > 0 && cur.scrollWidth > cur.clientWidth + 2;
-          metrics.set(cur, { clamped, overflowClippedCss, nowrapClippedCss, hadOverflow, hadHorizOverflow });
+            nowrapClippedCss && beforeClientWidth > 0 && beforeScrollWidth > beforeClientWidth + 2;
+          metrics.set(cur, {
+            clamped,
+            overflowClippedCss,
+            nowrapClippedCss,
+            hadOverflow,
+            hadHorizOverflow,
+            beforeClientHeight,
+            beforeScrollHeight,
+            beforeClientWidth,
+            beforeScrollWidth,
+            position: cs.position || "",
+          });
         }
       } catch {}
       const next = cur.parentElement;
@@ -1172,10 +1201,14 @@ export class PageTranslator {
     return metrics;
   }
 
-  _collectUnlockActions(mode, beforeMetrics) {
+  _collectUnlockActions(mode, beforeMetrics, rec = null) {
     const actions = [];
     if (!beforeMetrics?.size || typeof getComputedStyle !== "function") return actions;
     if (this.siteRule?.mixedMode?.enable === false) return actions;
+    const wrapperRect =
+      mode === "dual" && rec?.wrapper?.isConnected && typeof rec.wrapper.getBoundingClientRect === "function"
+        ? rec.wrapper.getBoundingClientRect()
+        : null;
     for (const [cur, info] of beforeMetrics.entries()) {
       if (!cur?.isConnected) continue;
       if (info.clamped) {
@@ -1189,7 +1222,7 @@ export class PageTranslator {
       if (
         info.nowrapClippedCss &&
         (mode === "dual" || !info.hadHorizOverflow) &&
-        cur.clientWidth > 0 &&
+        cur.clientWidth >= 24 &&
         cur.clientWidth <= 900 &&
         cur.scrollWidth > cur.clientWidth + 2 &&
         !cur.closest?.("pre, code")
@@ -1198,20 +1231,32 @@ export class PageTranslator {
       }
       if (
         info.overflowClippedCss &&
-        !info.hadOverflow &&
         cur.clientHeight > 0 &&
-        cur.clientHeight <= 240 &&
-        cur.scrollHeight > cur.clientHeight + 2 &&
+        cur.clientHeight <= 260 &&
+        !(info.position === "absolute" && cur.clientWidth < 40) &&
         !cur.querySelector?.("video, canvas, iframe")
       ) {
-        actions.push({ el: cur, attr: "data-bf-height-unlocked" });
+        const newlyOverflowed = !info.hadOverflow && cur.scrollHeight > cur.clientHeight + 2;
+        const grewFurtherInDual =
+          mode === "dual" &&
+          cur.scrollHeight > Math.max(cur.clientHeight, info.beforeScrollHeight || 0) + 4;
+        const wrapperClippedBelow = Boolean(
+          wrapperRect &&
+            wrapperRect.height > 0 &&
+            cur.scrollHeight > cur.clientHeight + 2 &&
+            typeof cur.getBoundingClientRect === "function" &&
+            wrapperRect.bottom > cur.getBoundingClientRect().bottom + 2,
+        );
+        if (newlyOverflowed || grewFurtherInDual || wrapperClippedBelow) {
+          actions.push({ el: cur, attr: "data-bf-height-unlocked" });
+        }
       }
     }
     return actions;
   }
 
   _unlockTruncatedAncestors(rec, mode, beforeMetrics) {
-    const actions = this._collectUnlockActions(mode, beforeMetrics);
+    const actions = this._collectUnlockActions(mode, beforeMetrics, rec);
     if (!actions.length) return;
     for (const item of actions) item.el.setAttribute(item.attr, "1");
     rec.clampTargets = actions;
@@ -1487,10 +1532,18 @@ export class PageTranslator {
     this.resizeObserver = new ResizeObserver((entries) => {
       if (!this.active) return;
       for (const entry of entries) {
-        const rec = this._observedResizeTargets.get(entry.target);
-        if (rec && rec.translated && rec.el?.isConnected && rec.beforeMetrics?.size) {
-          this._pendingResizeRecs.add(rec);
+        const meta = this._observedResizeTargets.get(entry.target);
+        if (!meta?.rec || !meta.rec.translated || !meta.rec.el?.isConnected || !meta.rec.beforeMetrics?.size) {
+          continue;
         }
+        // Only re-evaluate unlock constraints when horizontal width actually changed (e.g. viewport resize).
+        // Ignore the initial observe callback and vertical height growth caused by our own height-unlock!
+        const nextWidth = Math.round(
+          entry.contentRect?.width ?? entry.target.getBoundingClientRect?.().width ?? meta.lastWidth,
+        );
+        if (Math.abs(nextWidth - meta.lastWidth) <= 2) continue;
+        meta.lastWidth = nextWidth;
+        this._pendingResizeRecs.add(meta.rec);
       }
       if (this._pendingResizeRecs.size > 0 && this._resizeRafId === null && typeof requestAnimationFrame === "function") {
         this._resizeRafId = requestAnimationFrame(() => {
@@ -1499,17 +1552,20 @@ export class PageTranslator {
           const batch = Array.from(this._pendingResizeRecs);
           this._pendingResizeRecs.clear();
           const currentMode = this._effectiveMode(this.config, this.siteRule);
+          // Temporarily remove existing unlock attributes before re-measuring natural overflow
+          for (const rec of batch) {
+            if (!rec.el?.isConnected || !rec.translated || !rec.clampTargets?.length) continue;
+            for (const old of rec.clampTargets) {
+              if (old.el?.isConnected) old.el.removeAttribute(old.attr);
+            }
+          }
+          const nextBatch = [];
           for (const rec of batch) {
             if (!rec.el?.isConnected || !rec.translated) continue;
-            const actions = this._collectUnlockActions(rec.forcedMode || currentMode, rec.beforeMetrics);
-            const nextKeys = new Set(actions.map((a) => a.attr));
-            if (rec.clampTargets?.length) {
-              for (const old of rec.clampTargets) {
-                if (old.el?.isConnected && !nextKeys.has(old.attr)) {
-                  old.el.removeAttribute(old.attr);
-                }
-              }
-            }
+            const actions = this._collectUnlockActions(rec.forcedMode || currentMode, rec.beforeMetrics, rec);
+            nextBatch.push({ rec, actions });
+          }
+          for (const { rec, actions } of nextBatch) {
             for (const item of actions) item.el.setAttribute(item.attr, "1");
             rec.clampTargets = actions.length ? actions : null;
           }
@@ -1532,6 +1588,7 @@ export class PageTranslator {
       const els = await collectTranslatableElementsAsync(target, this.siteRule, this.config?.targetLanguage, {
         translationArea: area,
         onShadowRoot: (sr) => this._registerShadowRoot(sr),
+        onHiddenSkipped: (el) => this.hiddenSkippedElements.add(el),
         configuredPairs: this.config?.translationLanguagePairs || [],
         enablePreLineTranslation: this.config?.enablePreLineTranslation !== false,
         lineBreakMaxTextCount: this.config?.lineBreakMaxTextCount || 0,
@@ -1763,7 +1820,7 @@ export class PageTranslator {
       } else {
         const unlockBatch = [];
         for (const { rec, mode, beforeMetrics } of clippedItems) {
-          const actions = this._collectUnlockActions(mode === "translation" ? "translation" : "dual", beforeMetrics);
+          const actions = this._collectUnlockActions(mode === "translation" ? "translation" : "dual", beforeMetrics, rec);
           if (actions.length) unlockBatch.push({ rec, actions });
         }
         for (const { rec, actions } of unlockBatch) {
@@ -1786,14 +1843,15 @@ export class PageTranslator {
     const unlockBatch = [];
     for (const { rec, mode, beforeMetrics, gen } of queue) {
       if (!this.active || gen !== this.generation || !rec?.el?.isConnected) continue;
-      const actions = this._collectUnlockActions(mode, beforeMetrics);
+      const actions = this._collectUnlockActions(mode, beforeMetrics, rec);
       if (actions.length) unlockBatch.push({ rec, actions });
     }
     for (const { rec, actions } of unlockBatch) {
       for (const item of actions) item.el.setAttribute(item.attr, "1");
       rec.clampTargets = actions;
       if (this.resizeObserver && rec.el?.isConnected && !this._observedResizeTargets.has(rec.el)) {
-        this._observedResizeTargets.set(rec.el, rec);
+        const lastWidth = Math.round(rec.el.getBoundingClientRect?.().width ?? 0);
+        this._observedResizeTargets.set(rec.el, { rec, lastWidth });
         this.resizeObserver.observe(rec.el);
       }
     }
@@ -1949,9 +2007,17 @@ export class PageTranslator {
           this._stableDirtySnapshots.delete(dirtyEl);
         }
 
-        const count = this.retranslateCounts.get(dirtyEl) || 0;
-        if (count >= 4) continue;
-        this.retranslateCounts.set(dirtyEl, count + 1);
+        // Sliding-window oscillation guard (max 6 retranslates per 10s) instead of a lifetime cap of 4,
+        // so paginating through 5, 10, 50+ SPA pages that reuse DOM nodes never stalls.
+        const now = Date.now();
+        const prevWin = this.retranslateCounts.get(dirtyEl);
+        const withinWindow = prevWin && now - prevWin.windowStart < 10000;
+        const nextCount = withinWindow ? prevWin.count + 1 : 1;
+        if (nextCount > 6) continue;
+        this.retranslateCounts.set(dirtyEl, {
+          count: nextCount,
+          windowStart: withinWindow ? prevWin.windowStart : now,
+        });
         this._detachStaleRecord(rec);
         retranslateTargets.push(dirtyEl);
       }
@@ -1999,6 +2065,7 @@ export class PageTranslator {
         const els = await collectTranslatableElementsAsync(target, this.siteRule, this.config?.targetLanguage, {
           translationArea: area,
           onShadowRoot: (sr) => this._registerShadowRoot(sr),
+          onHiddenSkipped: (el) => this.hiddenSkippedElements.add(el),
           configuredPairs: this.config?.translationLanguagePairs || [],
           enablePreLineTranslation: this.config?.enablePreLineTranslation !== false,
           lineBreakMaxTextCount: this.config?.lineBreakMaxTextCount || 0,
@@ -2035,6 +2102,10 @@ export class PageTranslator {
 
     this.mo = new MutationObserver((mutations) => {
       if (!this.active || moGen !== this.generation) return;
+      // Fallback URL transition check for main-world history.pushState/replaceState when Navigation API isn't fired
+      if (typeof location !== "undefined" && this._lastKnownHref && location.href !== this._lastKnownHref) {
+        this._notifyUrlChange?.({ type: "mutation-url-change" });
+      }
       const moIgnore = getMoIgnoreSelectors();
       let addedAny = false;
       const queueNode = (node) => {
@@ -2055,12 +2126,24 @@ export class PageTranslator {
             !hasTranslationBoundaryAncestor(attrTarget) &&
             !matchesMoIgnore(attrTarget, moIgnore)
           ) {
-            if (m.attributeName === "style") {
+            if (m.attributeName === "class") {
+              // O(1) WeakSet check: only re-scan class toggles on containers previously skipped as hidden
+              // (catches CSS class-toggled Page 2 tabs/panels/drawers/modals with zero hover-animation overhead).
+              if (
+                this.hiddenSkippedElements.has(attrTarget) &&
+                m.oldValue !== attrTarget.getAttribute("class")
+              ) {
+                this.hiddenSkippedElements.delete(attrTarget);
+                queueNode(attrTarget);
+              }
+            } else if (m.attributeName === "style") {
               // O(1) guard: only rescan when an inline style previously hid this container (ignores 60fps transform/layout animations)
               if (HIDDEN_INLINE_STYLE_RE.test(m.oldValue || "") && !HIDDEN_INLINE_STYLE_RE.test(attrTarget.getAttribute("style") || "")) {
+                this.hiddenSkippedElements.delete(attrTarget);
                 queueNode(attrTarget);
               }
             } else if (!attrTarget.hasAttribute("hidden") && attrTarget.getAttribute("aria-hidden") !== "true") {
+              this.hiddenSkippedElements.delete(attrTarget);
               queueNode(attrTarget);
             }
           }
@@ -2136,7 +2219,7 @@ export class PageTranslator {
       characterData: true,
       attributes: true,
       attributeOldValue: true,
-      attributeFilter: ["hidden", "aria-hidden", "style"],
+      attributeFilter: ["hidden", "aria-hidden", "style", "class"],
     };
     const limitSelectors = this.siteRule?.mutationObserverLimitTargetSelectors;
     let observedTargets = [];
@@ -2150,7 +2233,27 @@ export class PageTranslator {
     if (observedTargets.length > 0) {
       for (const t of new Set(observedTargets)) this.mo.observe(t, moOpts);
     } else {
-      this.mo.observe(document.body || document.documentElement, moOpts);
+      this._observedBody = document.body || document.documentElement;
+      this.mo.observe(this._observedBody, moOpts);
+    }
+
+    // Watch document.documentElement for full <body> replacement (Turbo / Turbolinks / HTMX / PJAX — matching official 1.36.5_0)
+    this.bodyReplacementObserver?.disconnect();
+    this.bodyReplacementObserver = null;
+    if (document.documentElement && typeof MutationObserver === "function") {
+      this.bodyReplacementObserver = new MutationObserver(() => {
+        if (!this.active || moGen !== this.generation) return;
+        if (document.body && this._observedBody && document.body !== this._observedBody) {
+          this._observedBody = document.body;
+          try {
+            this.mo?.observe(document.body, moOpts);
+          } catch {}
+          this._rescanActivePage(moGen);
+        }
+      });
+      try {
+        this.bodyReplacementObserver.observe(document.documentElement, { childList: true });
+      } catch {}
     }
   }
 
@@ -2366,8 +2469,7 @@ export class PageTranslator {
     const minWordCount = area !== "main" ? 1 : Math.max(1, this.siteRule?.paragraphMinWordCount ?? 1);
     if (
       !serializedText ||
-      plainSource.length < minLen ||
-      (minWordCount > 1 && countEffectiveWords(plainSource) < minWordCount) ||
+      !isTranslatableText(plainSource, minLen, [], minWordCount) ||
       isAlreadyTargetLanguage(plainSource, targetLang, this.config?.translationLanguagePairs || [])
     ) {
       return null;

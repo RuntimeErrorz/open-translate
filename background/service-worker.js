@@ -19,8 +19,10 @@ import {
 import {
   getBuiltinRulesSummary,
   getGeneratedRulesForUrl,
+  resolveMergedSiteRule,
   validateSiteRules,
 } from "../shared/site-rules.js";
+import { NavigationContinuityStore } from "./navigation-state.js";
 import { PermitGate } from "./permit-gate.js";
 import {
   clearAllCache,
@@ -60,8 +62,8 @@ const permitGate = new PermitGate();
 
 // Track active translation AbortControllers per tab / requestId for instant cancellation
 const activeControllers = new Map(); // key: `${tabId}:${requestId}` -> { tabId, controller }
-// Top-frame -> nested iframe state bridge per tab
-const tabFrameStates = new Map(); // tabId -> { active, mode, area, mask, articleContext, generation, updatedAt }
+// Top-frame -> nested iframe & same-site navigation continuity state per tab (persisted to storage.session)
+const navStore = new NavigationContinuityStore();
 
 function registerController(tabId, requestId) {
   const controller = new AbortController();
@@ -277,13 +279,39 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case "getConfig":
         return getConfig();
       case "getFrameBootstrap": {
+        await navStore.ensureHydrated();
         const cfg = await getConfig();
         const url = data?.pageUrl || sender?.url || sender?.tab?.url || "";
         const remoteRules = await getActiveRemoteRules(cfg).catch(() => []);
+        const generatedRules = getGeneratedRulesForUrl(url);
+        let continueTranslation = null;
+        const isTopFrame = data?.isTopFrame ?? (sender?.frameId === 0 || sender?.frameId === undefined);
+        if (isTopFrame && url) {
+          const tabId = sender?.tab?.id ?? null;
+          let openerTabId = sender?.tab?.openerTabId ?? null;
+          if (openerTabId == null && tabId != null && chrome.tabs?.get) {
+            const tabInfo = await chrome.tabs.get(tabId).catch(() => null);
+            openerTabId = tabInfo?.openerTabId ?? null;
+          }
+          const siteRule = resolveMergedSiteRule(url, {
+            customRules: cfg.customSiteRules || [],
+            remoteRules,
+          });
+          continueTranslation = navStore.resolveContinuation({
+            tabId,
+            openerTabId,
+            pageUrl: url,
+            referrer: data?.referrer || "",
+            navigationType: data?.navigationType || "navigate",
+            config: cfg,
+            siteRule,
+          });
+        }
         return {
           config: cfg,
           remoteRules,
-          generatedRules: getGeneratedRulesForUrl(url),
+          generatedRules,
+          continueTranslation,
         };
       }
       case "getGeneratedRulesForUrl": {
@@ -447,36 +475,38 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return true;
       }
       case "syncTopFrameState": {
+        await navStore.ensureHydrated();
         const tabId = sender?.tab?.id;
         if (!tabId || (sender?.frameId !== undefined && sender.frameId !== 0)) return false;
-        const prev = tabFrameStates.get(tabId) || {};
-        tabFrameStates.set(tabId, {
-          ...prev,
-          ...(data || {}),
-          generation: Number(prev.generation || 0) + 1,
-          updatedAt: Date.now(),
-        });
+        const cfg = await getConfig();
+        navStore.recordTopFrameState(
+          tabId,
+          { ...(data || {}), url: data?.url || sender?.url || sender?.tab?.url || "" },
+          { tempTranslateDomainMinutes: cfg.tempTranslateDomainMinutes || 0 },
+        );
         return true;
       }
       case "queryTabFrameState": {
+        await navStore.ensureHydrated();
         const tabId = sender?.tab?.id;
         if (!tabId) return null;
-        return tabFrameStates.get(tabId) || null;
+        return navStore.getTabState(tabId);
       }
       case "broadcastToTabFrames": {
+        await navStore.ensureHydrated();
         const tabId = sender?.tab?.id ?? data?.tabId;
         if (!tabId) return false;
-        const prev = tabFrameStates.get(tabId) || {};
         if (data?.payload && typeof data.payload === "object") {
-          tabFrameStates.set(tabId, {
-            ...prev,
-            ...(data.payload.active !== undefined ? { active: data.payload.active } : {}),
-            ...(data.payload.mode !== undefined ? { mode: data.payload.mode } : {}),
-            ...(data.payload.area !== undefined ? { area: data.payload.area } : {}),
-            ...(data.payload.mask !== undefined ? { mask: data.payload.mask } : {}),
-            ...(data.payload.articleContext !== undefined ? { articleContext: data.payload.articleContext } : {}),
-            generation: Number(prev.generation || 0) + 1,
-            updatedAt: Date.now(),
+          const cfg = await getConfig();
+          const patch = {};
+          if (data.payload.active !== undefined) patch.active = data.payload.active;
+          if (data.payload.mode !== undefined) patch.mode = data.payload.mode;
+          if (data.payload.area !== undefined) patch.area = data.payload.area;
+          if (data.payload.mask !== undefined) patch.mask = data.payload.mask;
+          if (data.payload.articleContext !== undefined) patch.articleContext = data.payload.articleContext;
+          if (data.payload.url || sender?.tab?.url) patch.url = data.payload.url || sender?.tab?.url;
+          navStore.recordTopFrameState(tabId, patch, {
+            tempTranslateDomainMinutes: cfg.tempTranslateDomainMinutes || 0,
           });
         }
         return chrome.tabs
@@ -579,17 +609,19 @@ chrome.runtime.onConnect.addListener((port) => {
 });
 
 // --- Tab Lifecycle Cleanup ---
-chrome.tabs.onRemoved.addListener((tabId) => {
+chrome.tabs.onRemoved.addListener(async (tabId) => {
   abortControllersForTab(tabId);
   permitGate.releaseTab(tabId);
-  tabFrameStates.delete(tabId);
+  await navStore.ensureHydrated();
+  navStore.onTabRemoved(tabId);
 });
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
   if (changeInfo.status === "loading") {
     abortControllersForTab(tabId);
     permitGate.releaseTab(tabId);
-    tabFrameStates.delete(tabId);
+    await navStore.ensureHydrated();
+    navStore.onTabLoading(tabId);
     applyTabBadge(tabId, { status: "idle" });
   }
 });
