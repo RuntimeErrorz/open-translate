@@ -10,7 +10,9 @@ import { resolveMergedSiteRule } from "../shared/site-rules-core.js";
 
 function matchesRulePaths(pathname, paths) {
   if (!Array.isArray(paths) || !paths.length) return true;
-  return paths.includes(pathname);
+  const norm = (p) => (p.length > 1 ? p.replace(/\/+$/, "") : p);
+  const cur = norm(String(pathname || "/"));
+  return paths.some((p) => norm(String(p || "")) === cur);
 }
 
 /**
@@ -79,6 +81,7 @@ export class SearchEnhancement {
     this.getRuleSources = getRuleSources || (() => ({}));
     this.host = null;
     this.gen = 0;
+    this.lastKey = "";
   }
 
   mount() {
@@ -101,13 +104,19 @@ export class SearchEnhancement {
   }
 
   async triggerCurrentSearch() {
+    if (window !== window.top) return;
     await this._run(true);
   }
 
   _removeBar() {
     this.gen += 1;
+    this.lastKey = "";
     document.querySelector('[data-bf-search="1"]')?.remove();
     this.host = null;
+  }
+
+  destroy() {
+    this._removeBar();
   }
 
   async _run(forceEvenIfEn) {
@@ -134,6 +143,11 @@ export class SearchEnhancement {
       return;
     }
 
+    const nextKey = `${pageUrl.origin}${pageUrl.pathname}|${page.query}|${targetLang}|${Boolean(forceEvenIfEn)}`;
+    if (!forceEvenIfEn && this.host?.isConnected && this.lastKey === nextKey) {
+      return;
+    }
+
     const myGen = ++this.gen;
     try {
       const res = await this.rpcCall("translateBatch", {
@@ -147,7 +161,15 @@ export class SearchEnhancement {
       const enQuery = String(res?.translations?.[0] || "").trim();
       if (!enQuery || enQuery.toLowerCase() === page.query.toLowerCase()) return;
 
-      const anchor = (page.mountSelector ? document.querySelector(page.mountSelector) : null) || document.body;
+      let anchor = null;
+      if (page.mountSelector) {
+        try {
+          anchor = document.querySelector(page.mountSelector);
+        } catch {
+          anchor = null;
+        }
+      }
+      anchor = anchor || document.body;
       if (!anchor) return;
       document.querySelector('[data-bf-search="1"]')?.remove();
 
@@ -167,13 +189,14 @@ export class SearchEnhancement {
             background: rgba(238, 242, 255, 0.65); color: #1e293b;
             font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
           }
-          @media (prefers-color-scheme: dark) {
-            .bar { background: rgba(49, 46, 129, 0.35); color: #e2e8f0; border-color: rgba(129, 140, 248, 0.35); }
-            a { color: #a5b4fc !important; }
-          }
           .tag { font-weight: 600; color: #4f46e5; font-size: 12px; }
           a { color: #3730a3; font-weight: 600; text-decoration: none; }
           a:hover { text-decoration: underline; }
+          @media (prefers-color-scheme: dark) {
+            .bar { background: rgba(49, 46, 129, 0.35); color: #e2e8f0; border-color: rgba(129, 140, 248, 0.35); }
+            .tag { color: #c7d2fe; }
+            a { color: #a5b4fc; }
+          }
         </style>
         <div class="bar">
           <span class="tag">双语扩展搜索</span>
@@ -186,6 +209,7 @@ export class SearchEnhancement {
       enLink.textContent = enQuery;
       anchor.prepend(host);
       this.host = host;
+      this.lastKey = nextKey;
     } catch {
       // silent failure on network error
     }

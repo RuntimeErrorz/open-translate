@@ -11,6 +11,43 @@
  */
 
 import { detectLang, isSameLang, normalizeLang } from "../shared/lang.js";
+import {
+  decodeHtmlEntitiesText,
+  escapeHtmlText,
+  renderTranslatedIntoFragment,
+  stripPlaceholderTags,
+} from "./inline-serializer.js";
+import {
+  dedupeNestedRoots,
+  mainContentScore,
+  resolveTranslationRootsWithVisibility,
+} from "./readability.js";
+
+export { decodeHtmlEntitiesText, mainContentScore, renderTranslatedIntoFragment, stripPlaceholderTags };
+
+const OWN_UI_SHADOW_HOST_IDS = new Set([
+  "bilingual-flow-shadow-host",
+  "bf-selection-shadow-host",
+  "bf-input-bar-host",
+  "bf-translate-area-root",
+  "bf-rule-picker-host",
+]);
+
+function isOwnExtensionShadowHost(node) {
+  if (!node || node.nodeType !== 1) return false;
+  if (node.id && OWN_UI_SHADOW_HOST_IDS.has(node.id)) return true;
+  if (node.getAttribute?.("data-bf-search") === "1") return true;
+  return false;
+}
+
+function upperTagOf(node) {
+  return String(node?.tagName || "").toUpperCase();
+}
+
+function isForeignNamespaceNode(node) {
+  const ns = node?.namespaceURI;
+  return Boolean(ns && ns !== "http://www.w3.org/1999/xhtml");
+}
 
 const CORE_EXCLUDE_TAGS = new Set([
   "SCRIPT", "STYLE", "NOSCRIPT", "SVG", "G", "PATH", "MATH", "CANVAS",
@@ -79,11 +116,6 @@ const PRESERVED_INLINE_TAGS = new Set([
 const MAIN_AREA_CHROME_SELECTOR =
   "nav, aside, header, footer, [role='navigation'], [role='complementary'], [role='banner'], [role='contentinfo']";
 
-const READABILITY_EXCLUDED_ANCESTORS =
-  "nav, aside, footer, [role='navigation'], [aria-hidden='true']";
-const READABILITY_CANDIDATES = "article, main, [role='main'], section, div";
-const READABILITY_EXPLICIT = "article, main, [role='main']";
-
 export const WALKED_ATTR = "data-bf-walked";
 export const QUEUED_ATTR = "data-bf-queued";
 export const TRANSLATED_ATTR = "data-bf-translated";
@@ -148,14 +180,14 @@ function collectUniqueSelectorTargets(root, selectors = [], onShadowRoot = null)
     }
     // Pierce open Shadow DOMs under scope so Web Component targets are discoverable in main-area mode too
     try {
-      if (scope.nodeType === 1 && scope.shadowRoot && scope.id !== "bilingual-flow-shadow-host") {
+      if (scope.nodeType === 1 && scope.shadowRoot && !isOwnExtensionShadowHost(scope)) {
         onShadowRoot?.(scope.shadowRoot);
         scanRoot(scope.shadowRoot);
       }
       const allNodes = scope.querySelectorAll?.("*");
       if (allNodes) {
         for (const node of allNodes) {
-          if (node.shadowRoot && node.id !== "bilingual-flow-shadow-host") {
+          if (node.shadowRoot && !isOwnExtensionShadowHost(node)) {
             onShadowRoot?.(node.shadowRoot);
             scanRoot(node.shadowRoot);
           }
@@ -222,14 +254,14 @@ function querySelectorDeep(root, sel) {
     if (root.nodeType === 1 && root.matches?.(sel)) return root;
     const direct = root.querySelector?.(sel) || root.querySelectorAll?.(sel)?.[0] || null;
     if (direct) return direct;
-    if (root.nodeType === 1 && root.shadowRoot && root.id !== "bilingual-flow-shadow-host") {
+    if (root.nodeType === 1 && root.shadowRoot && !isOwnExtensionShadowHost(root)) {
       const ownShadowHit = querySelectorDeep(root.shadowRoot, sel);
       if (ownShadowHit) return ownShadowHit;
     }
     const allNodes = root.querySelectorAll?.("*");
     if (allNodes) {
       for (const node of allNodes) {
-        if (node.shadowRoot && node.id !== "bilingual-flow-shadow-host") {
+        if (node.shadowRoot && !isOwnExtensionShadowHost(node)) {
           const hit = querySelectorDeep(node.shadowRoot, sel);
           if (hit) return hit;
         }
@@ -271,11 +303,13 @@ export function waitForRuleSelectors(
     let settled = false;
     let obs = null;
     let timer = null;
+    let checkTimer = null;
 
     const finish = (result) => {
       if (settled) return;
       settled = true;
       if (timer !== null) clearTimeout(timer);
+      if (checkTimer !== null) clearTimeout(checkTimer);
       obs?.disconnect();
       obs = null;
       resolve(result);
@@ -288,9 +322,18 @@ export function waitForRuleSelectors(
         finish({ matched: false, timedOut: false, aborted: true });
         return;
       }
-      if (allPresent()) {
-        finish({ matched: true, timedOut: false, aborted: false });
-      }
+      if (checkTimer !== null) return;
+      checkTimer = setTimeout(() => {
+        checkTimer = null;
+        if (settled) return;
+        if (isAborted?.()) {
+          finish({ matched: false, timedOut: false, aborted: true });
+          return;
+        }
+        if (allPresent()) {
+          finish({ matched: true, timedOut: false, aborted: false });
+        }
+      }, 40);
     });
 
     try {
@@ -304,15 +347,6 @@ export function waitForRuleSelectors(
       finish({ matched: allPresent(), timedOut: !allPresent(), aborted: false });
     }, boundedMs);
   });
-}
-
-export function stripPlaceholderTags(str) {
-  return String(str || "")
-    .replace(/<span\b[^>]*\bid\s*=\s*["']?[\d\s]+["']?[^>]*>/gi, "")
-    .replace(/<\/span\s*>/gi, "")
-    .replace(/<a\s+i\s*=\s*["']?[\d\s]+["']?\s*>/gi, "")
-    .replace(/<\/a\s*>/gi, "")
-    .replace(/<\/?t\s*[\d\s]+>/gi, "");
 }
 
 export function isAlreadyTargetLanguage(text, targetLanguage = "zh-CN", configuredPairs = []) {
@@ -370,8 +404,90 @@ export function isAlreadyTargetLanguage(text, targetLanguage = "zh-CN", configur
   return detected !== "auto" && isSameLang(detected, target, configuredPairs);
 }
 
+const COMPOUND_SELECTOR_CACHE = new WeakMap();
+let compoundProbeEl = null;
+
+function getCompoundSelector(selectors) {
+  if (!Array.isArray(selectors) || selectors.length === 0) return "";
+  const cached = COMPOUND_SELECTOR_CACHE.get(selectors);
+  if (cached && cached.len === selectors.length) return cached.joined;
+  const cleaned = [];
+  for (let i = 0; i < selectors.length; i++) {
+    const s = String(selectors[i] || "").trim();
+    if (s) cleaned.push(s);
+  }
+  if (!cleaned.length) {
+    COMPOUND_SELECTOR_CACHE.set(selectors, { len: selectors.length, joined: "" });
+    return "";
+  }
+  let joined = cleaned.join(", ");
+  if (typeof document !== "undefined" && typeof document.createElement === "function") {
+    if (!compoundProbeEl) compoundProbeEl = document.createElement("div");
+    try {
+      compoundProbeEl.matches(joined);
+    } catch {
+      const valid = cleaned.filter((s) => {
+        try {
+          compoundProbeEl.matches(s);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      joined = valid.join(", ");
+    }
+  }
+  COMPOUND_SELECTOR_CACHE.set(selectors, { len: selectors.length, joined });
+  return joined;
+}
+
+let activeSelectorCache = null;
+
+function getSelectorCacheMap(selectors) {
+  if (!activeSelectorCache || !selectors) return null;
+  let map = activeSelectorCache.get(selectors);
+  if (!map) {
+    map = new WeakMap();
+    activeSelectorCache.set(selectors, map);
+  }
+  return map;
+}
+
 function matchesAnySelector(el, selectors) {
   if (!selectors?.length || !el) return false;
+  const compound = getCompoundSelector(selectors);
+  if (compound) {
+    const memo = getSelectorCacheMap(selectors);
+    if (memo) {
+      const path = [];
+      let cur = el;
+      let hit = false;
+      while (cur && cur.nodeType === 1) {
+        const cached = memo.get(cur);
+        if (cached !== undefined) {
+          hit = cached;
+          break;
+        }
+        path.push(cur);
+        let selfMatched = false;
+        try {
+          selfMatched = Boolean(cur.matches?.(compound));
+        } catch {}
+        if (selfMatched) {
+          hit = true;
+          break;
+        }
+        cur = cur.parentElement;
+      }
+      for (let i = 0; i < path.length; i++) {
+        memo.set(path[i], hit);
+      }
+      return hit;
+    }
+    try {
+      return Boolean(el.closest?.(compound) || el.matches?.(compound));
+    } catch {}
+  }
   for (const sel of selectors) {
     try {
       if (el.matches?.(sel) || el.closest?.(sel)) return true;
@@ -382,12 +498,37 @@ function matchesAnySelector(el, selectors) {
 
 function matchesSelectorDirect(el, selectors) {
   if (!selectors?.length || !el) return false;
+  const compound = getCompoundSelector(selectors);
+  if (compound) {
+    try {
+      return Boolean(el.matches?.(compound));
+    } catch {}
+  }
   for (const sel of selectors) {
     try {
       if (el.matches?.(sel)) return true;
     } catch {}
   }
   return false;
+}
+
+const REGEX_CACHE = new Map();
+function getCachedRegex(raw, defaultFlags = "") {
+  const key = `${defaultFlags}\u0000${raw}`;
+  if (REGEX_CACHE.has(key)) return REGEX_CACHE.get(key);
+  let compiled = null;
+  try {
+    const str = String(raw || "");
+    const slashMatch = str.match(/^\/(.+)\/([gimsuy]*)$/);
+    compiled = slashMatch
+      ? new RegExp(slashMatch[1], slashMatch[2].replace("g", ""))
+      : new RegExp(str, defaultFlags);
+  } catch {
+    compiled = null;
+  }
+  if (REGEX_CACHE.size > 512) REGEX_CACHE.clear();
+  REGEX_CACHE.set(key, compiled);
+  return compiled;
 }
 
 function matchesSelectorRegexes(el, regexSpec) {
@@ -399,9 +540,8 @@ function matchesSelectorRegexes(el, regexSpec) {
     const descriptor = `${el.tagName || ""} ${id} ${cls}`.trim();
     if (!descriptor) return false;
     for (const raw of regexSpec) {
-      try {
-        if (new RegExp(raw, "i").test(descriptor)) return true;
-      } catch {}
+      const re = getCachedRegex(raw, "i");
+      if (re?.test(descriptor)) return true;
     }
     return false;
   }
@@ -415,12 +555,8 @@ function matchesSelectorRegexes(el, regexSpec) {
       } catch {}
       if (!matched) continue;
       for (const raw of patterns) {
-        try {
-          const str = String(raw || "");
-          const slashMatch = str.match(/^\/(.+)\/([gimsuy]*)$/);
-          const re = slashMatch ? new RegExp(slashMatch[1], slashMatch[2].replace("g", "")) : new RegExp(str);
-          if (re.test(text)) return true;
-        } catch {}
+        const re = getCachedRegex(raw, "");
+        if (re?.test(text)) return true;
       }
     }
   }
@@ -525,7 +661,10 @@ export function isExcludedElement(
   } = {},
 ) {
   if (!el || el.nodeType !== 1) return true;
-  if (!(allowPre && el.tagName === "PRE") && excludeTagSet.has(el.tagName)) return true;
+  if (isOwnExtensionShadowHost(el)) return true;
+  const tagUpper = upperTagOf(el);
+  if (isForeignNamespaceNode(el)) return true;
+  if (!(allowPre && tagUpper === "PRE") && excludeTagSet.has(tagUpper)) return true;
   if (el.isContentEditable) return true;
   if (el.classList?.contains(WRAPPER_CLASS) || el.closest?.(`.${WRAPPER_CLASS}`)) return true;
   const rescuedBySkipIgnore = skipIgnoreSelectors?.length && matchesSelectorDirect(el, skipIgnoreSelectors);
@@ -545,6 +684,9 @@ export function isExcludedElement(
   if (!rescuedBySkipIgnore && matchesAnySelector(el, stayOriginalSelectors)) return true;
   if (!rescuedBySkipIgnore && matchesSelectorRegexes(el, excludeSelectorsRegexes)) return true;
   if (excludeSelectors?.length) {
+    // Fast C++ pre-check (with ancestor memoization inside withStyleCache):
+    // if neither `el` nor any ancestor matches the compound exclude selector, skip the per-selector loop completely.
+    if (!matchesAnySelector(el, excludeSelectors)) return false;
     let directExcluded = false;
     let ancestorExcluded = false;
     for (const sel of excludeSelectors) {
@@ -587,14 +729,15 @@ export function isExcludedElement(
 
 let activeStyleCache = null;
 
-function getSafeStyle(el) {
+function getSafeStyle(el, styleCache = null) {
   if (!el || typeof getComputedStyle !== "function") return null;
-  if (activeStyleCache && activeStyleCache.has(el)) {
-    return activeStyleCache.get(el);
+  const cache = styleCache || activeStyleCache;
+  if (cache && cache.has(el)) {
+    return cache.get(el);
   }
   try {
     const cs = getComputedStyle(el);
-    if (activeStyleCache && cs) activeStyleCache.set(el, cs);
+    if (cache && cs) cache.set(el, cs);
     return cs;
   } catch {
     return null;
@@ -602,12 +745,15 @@ function getSafeStyle(el) {
 }
 
 export function withStyleCache(fn) {
-  const prev = activeStyleCache;
+  const prevStyle = activeStyleCache;
+  const prevSel = activeSelectorCache;
   activeStyleCache = new WeakMap();
+  activeSelectorCache = new WeakMap();
   try {
     return fn();
   } finally {
-    activeStyleCache = prev;
+    activeStyleCache = prevStyle;
+    activeSelectorCache = prevSel;
   }
 }
 
@@ -637,13 +783,35 @@ function isVisuallyHiddenStyle(style) {
 
 export function isElementVisible(
   el,
-  { checkZeroRect = true, checkAncestors = false, contentVisibilityAuto = false } = {},
+  {
+    checkZeroRect = true,
+    checkAncestors = false,
+    contentVisibilityAuto = false,
+    styleCache = null,
+    skipLayoutReads = false,
+  } = {},
 ) {
   if (!el || el.nodeType !== 1) return false;
   if (el.hidden === true || el.hasAttribute?.("hidden")) return false;
-  const style = getSafeStyle(el);
+  const style = getSafeStyle(el, styleCache);
   const isContents = style?.display === "contents";
   if (isVisuallyHiddenStyle(style)) return false;
+
+  // CSS-only visibility fast path for pre-paint cache hydration: checks hidden/display/visibility/opacity/clip
+  // via getComputedStyle (Style Recalc only, ZERO synchronous Layout/Reflow).
+  if (skipLayoutReads) {
+    if (checkAncestors) {
+      let cur = nextParentOrShadowHost(el);
+      while (cur && cur.nodeType === 1) {
+        if (cur.hidden === true || cur.hasAttribute?.("hidden")) return false;
+        const cs = getSafeStyle(cur, styleCache);
+        if (isVisuallyHiddenStyle(cs)) return false;
+        if (cur.tagName === "BODY" || cur.tagName === "HTML") break;
+        cur = nextParentOrShadowHost(cur);
+      }
+    }
+    return true;
+  }
 
   // Native Chromium C++ visibility check covers ancestor display:none / opacity:0 / visibility:hidden / content-visibility:hidden
   // across Shadow DOM boundaries. Skip for `display: contents` because Chromium's checkVisibility() returns false for boxless wrappers.
@@ -687,7 +855,7 @@ export function isElementVisible(
     let cur = nextParentOrShadowHost(el);
     while (cur && cur.nodeType === 1) {
       if (cur.hidden === true || cur.hasAttribute?.("hidden")) return false;
-      const cs = getSafeStyle(cur);
+      const cs = getSafeStyle(cur, styleCache);
       if (isVisuallyHiddenStyle(cs)) return false;
       if (cur.tagName === "BODY" || cur.tagName === "HTML") break;
       cur = nextParentOrShadowHost(cur);
@@ -698,119 +866,14 @@ export function isElementVisible(
 }
 
 /**
- * Readability-style main prose scoring heuristic (penalizes link density & deep chrome).
- */
-export function mainContentScore(element) {
-  if (!element || element.nodeType !== 1) return 0;
-  try {
-    if (
-      element.matches?.(READABILITY_EXCLUDED_ANCESTORS) ||
-      element.closest?.(READABILITY_EXCLUDED_ANCESTORS) ||
-      element.tagName === "A" ||
-      element.closest?.("a")
-    ) {
-      return 0;
-    }
-  } catch {}
-  const clone = element.cloneNode(true);
-  try {
-    clone.querySelectorAll?.(READABILITY_EXCLUDED_ANCESTORS).forEach((n) => n.remove());
-  } catch {}
-  const textLen = (clone.textContent || "").replace(/\s+/g, " ").trim().length;
-  if (textLen < 40) return 0;
-  let linkLen = 0;
-  clone.querySelectorAll?.("a").forEach((a) => {
-    linkLen += (a.textContent || "").replace(/\s+/g, " ").trim().length;
-  });
-  const linkRatio = Math.min(1, linkLen / textLen);
-  const descendants = clone.querySelectorAll?.("*").length || 1;
-  const paragraphs = clone.querySelectorAll?.("p, li, blockquote, h1, h2, h3").length || 0;
-  const semanticBonus = element.matches?.(READABILITY_EXPLICIT) ? 1.8 : 1;
-  return (textLen * Math.max(0.08, 1 - linkRatio) * semanticBonus * (1 + Math.log2(paragraphs + 1))) / Math.sqrt(descendants + 1);
-}
-
-function dedupeNestedRoots(elements) {
-  const unique = Array.from(new Set(elements.filter(Boolean)));
-  return unique.filter(
-    (el) => !unique.some((other) => other !== el && other.contains?.(el)),
-  );
-}
-
-/**
  * Resolves the root container(s) to translate based on `translationArea` ("main" | "all")
  * and `siteRule.mainFrameSelector` + Readability mainContentScore fallback.
  */
-export function resolveTranslationRoots(doc, siteRule = null, translationArea = "all") {
-  const body = doc?.body;
-  if (!body) return [];
-  if (translationArea !== "main") return [body];
-
-  // 1. Explicit site rule mainFrameSelector / containerSelectors
-  const mainSel = siteRule?.mainFrameSelector || (siteRule?.containerSelectors?.length ? siteRule.containerSelectors.join(", ") : "");
-  if (mainSel) {
-    try {
-      const matched = Array.from(doc.querySelectorAll(mainSel)).filter((el) =>
-        isElementVisible(el, { checkAncestors: true }),
-      );
-      if (matched.length > 0) return dedupeNestedRoots(matched);
-    } catch {}
-  }
-
-  // 2. Semantic HTML5 main / article / role="main" (+ visible WAI-ARIA live log panes like chat panels)
-  const semanticCandidates = [];
-  for (const sel of ["main", "[role='main']", "article", "#main-content", "#content", ".post-content", ".article-content"]) {
-    try {
-      const els = Array.from(doc.querySelectorAll(sel)).filter(
-        (el) => isElementVisible(el, { checkAncestors: true }) && (el.textContent || "").trim().length >= 120,
-      );
-      if (els.length > 0) {
-        semanticCandidates.push(...els);
-        break;
-      }
-    } catch {}
-  }
-  if (semanticCandidates.length > 0) {
-    try {
-      const liveLogs = Array.from(doc.querySelectorAll("[role='log']")).filter((el) => {
-        if (!isElementVisible(el, { checkAncestors: true })) return false;
-        if (typeof el.getBoundingClientRect === "function") {
-          const rect = el.getBoundingClientRect();
-          if (rect.width < 120 || rect.height < 80) return false;
-        } else if ((el.textContent || "").trim().length < 20) {
-          return false;
-        }
-        return !semanticCandidates.some((c) => c === el || c.contains?.(el));
-      });
-      if (liveLogs.length > 0) semanticCandidates.push(...liveLogs);
-    } catch {}
-    return dedupeNestedRoots(semanticCandidates);
-  }
-
-  // 3. Readability heuristic scoring fallback for div-heavy layouts
-  try {
-    const candidates = [
-      ...(body.matches?.(READABILITY_CANDIDATES) ? [body] : []),
-      ...Array.from(body.querySelectorAll(READABILITY_CANDIDATES)).slice(0, 120),
-    ].filter(isElementVisible);
-    let best = null;
-    let bestScore = 0;
-    for (const c of candidates) {
-      const score = mainContentScore(c);
-      if (score > bestScore) {
-        bestScore = score;
-        best = c;
-      }
-    }
-    if (best && best !== body && bestScore > 25) {
-      const bodyTextLen = (body.textContent || "").replace(/\s+/g, " ").trim().length;
-      const bestTextLen = (best.textContent || "").replace(/\s+/g, " ").trim().length;
-      if (bestTextLen >= 120 && (bodyTextLen < 400 || bestTextLen >= bodyTextLen * 0.2)) {
-        return [best];
-      }
-    }
-  } catch {}
-
-  return [body];
+export function resolveTranslationRoots(doc, siteRule = null, translationArea = "all", { skipLayoutReads = false } = {}) {
+  const visFn = skipLayoutReads
+    ? (el, visOpts = {}) => isElementVisible(el, { ...visOpts, skipLayoutReads: true })
+    : isElementVisible;
+  return resolveTranslationRootsWithVisibility(doc, siteRule, translationArea, visFn);
 }
 
 export function isInlineDisplayStyle(style) {
@@ -831,26 +894,27 @@ function hasDirectNonEmptyText(el) {
   return false;
 }
 
-function isVisibleLineBreak(node, extraInlineSelectors = []) {
+function isVisibleLineBreak(node, extraInlineSelectors = [], styleCache = null) {
   if (!node || node.nodeType !== 1 || node.tagName !== "BR") return false;
   if (matchesSelectorDirect(node, extraInlineSelectors)) return false;
   if (node.hidden === true || node.hasAttribute?.("hidden")) return false;
-  const cs = getSafeStyle(node);
+  const cs = getSafeStyle(node, styleCache);
   if (cs && cs.display === "none") return false;
   return true;
 }
 
 function hasBlockDescendant(el, opts = {}, depth = 0) {
   if (!el?.children?.length || depth > 4) return false;
-  const { extraInlineSelectors = [], extraBlockSelectors = [] } = opts;
+  const { extraInlineSelectors = [], extraBlockSelectors = [], inlineTagSet = null, extraBlockTagSet = null, styleCache = null } = opts;
   for (const child of el.children) {
-    if (matchesSelectorDirect(child, extraInlineSelectors)) continue;
-    if (isVisibleLineBreak(child, extraInlineSelectors)) return true;
-    if (!isElementVisible(child)) continue;
-    if (matchesSelectorDirect(child, extraBlockSelectors)) return true;
-    if (CONTAINER_BLOCK_TAGS.has(child.tagName) && child.tagName !== "DIV") return true;
-    const cs = getSafeStyle(child);
-    if (child.tagName === "DIV") {
+    const tag = upperTagOf(child);
+    if (matchesSelectorDirect(child, extraInlineSelectors) || inlineTagSet?.has(tag)) continue;
+    if (isVisibleLineBreak(child, extraInlineSelectors, styleCache)) return true;
+    if (!isElementVisible(child, { styleCache })) continue;
+    if (matchesSelectorDirect(child, extraBlockSelectors) || extraBlockTagSet?.has(tag)) return true;
+    if (CONTAINER_BLOCK_TAGS.has(tag) && tag !== "DIV") return true;
+    const cs = getSafeStyle(child, styleCache);
+    if (tag === "DIV") {
       if (!isInlineDisplayStyle(cs)) return true;
     } else if (cs && isBlockFlowDisplay(cs.display)) {
       return true;
@@ -883,15 +947,16 @@ function hasInlineProseContext(parent, selfEl, opts = {}) {
 export function isInlineLayoutDiv(
   el,
   parent = null,
-  { extraInlineSelectors = [], extraBlockSelectors = [], forSerialization = false } = {},
+  { extraInlineSelectors = [], extraBlockSelectors = [], inlineTagSet = null, extraBlockTagSet = null, forSerialization = false, styleCache = null } = {},
 ) {
   if (!el || el.nodeType !== 1) return false;
-  if (matchesSelectorDirect(el, extraInlineSelectors)) return true;
-  if (matchesSelectorDirect(el, extraBlockSelectors)) return false;
-  if (el.tagName !== "DIV") return false;
-  const cs = getSafeStyle(el);
+  const tag = upperTagOf(el);
+  if (matchesSelectorDirect(el, extraInlineSelectors) || inlineTagSet?.has(tag)) return true;
+  if (matchesSelectorDirect(el, extraBlockSelectors) || extraBlockTagSet?.has(tag)) return false;
+  if (tag !== "DIV") return false;
+  const cs = getSafeStyle(el, styleCache);
   if (!isInlineDisplayStyle(cs)) return false;
-  const opts = { extraInlineSelectors, extraBlockSelectors };
+  const opts = { extraInlineSelectors, extraBlockSelectors, inlineTagSet, extraBlockTagSet, styleCache };
   if (hasBlockDescendant(el, opts)) return false;
   if (cs.display === "inline" || forSerialization) return true;
   return hasInlineProseContext(parent, el, opts);
@@ -903,7 +968,7 @@ function isFlexOrGridBlockifiedInline(child, parentEl, parentStyle, opts = {}) {
   if (parentDisp !== "inline-flex" && parentDisp !== "flex" && parentDisp !== "inline-grid") return false;
   if (CONTAINER_BLOCK_TAGS.has(child.tagName)) return false;
   if (matchesSelectorDirect(child, opts.extraBlockSelectors)) return false;
-  const cs = getSafeStyle(child);
+  const cs = getSafeStyle(child, opts.styleCache);
   if (cs && ((cs.float && cs.float !== "none") || cs.position === "absolute" || cs.position === "fixed")) {
     return false;
   }
@@ -916,7 +981,7 @@ function isFlexOrGridBlockifiedInline(child, parentEl, parentStyle, opts = {}) {
   // icon SVGs are flex-item-blockified rather than vertical prose block boundaries.
   const dir = String(parentStyle.flexDirection || "row").toLowerCase();
   if (!dir.startsWith("row")) return false;
-  if (child.tagName === "SVG") return true;
+  if (upperTagOf(child) === "SVG") return true;
   if (hasDirectNonEmptyText(parentEl)) return true;
   return false;
 }
@@ -924,7 +989,7 @@ function isFlexOrGridBlockifiedInline(child, parentEl, parentStyle, opts = {}) {
 export function shouldDescendIntoChildren(
   el,
   atomicBlockSelectors = [],
-  { extraInlineSelectors = [], extraBlockSelectors = [] } = {},
+  { extraInlineSelectors = [], extraBlockSelectors = [], inlineTagSet = null, extraBlockTagSet = null, styleCache = null } = {},
 ) {
   if (!el || el.nodeType !== 1) return false;
   if (el.shadowRoot) return true;
@@ -933,14 +998,15 @@ export function shouldDescendIntoChildren(
   const allChildren = Array.from(el.children || []).filter((c) => !c.classList?.contains(WRAPPER_CLASS));
   if (!allChildren.length) return false;
 
-  const inlineOpts = { extraInlineSelectors, extraBlockSelectors };
+  const inlineOpts = { extraInlineSelectors, extraBlockSelectors, inlineTagSet, extraBlockTagSet, styleCache };
   for (const child of allChildren) {
-    if (matchesSelectorDirect(child, extraInlineSelectors)) continue;
-    if (matchesSelectorDirect(child, extraBlockSelectors)) return true;
+    const childTag = upperTagOf(child);
+    if (matchesSelectorDirect(child, extraInlineSelectors) || inlineTagSet?.has(childTag)) continue;
+    if (matchesSelectorDirect(child, extraBlockSelectors) || extraBlockTagSet?.has(childTag)) return true;
     if (child.shadowRoot) return true;
-    if (isVisibleLineBreak(child, extraInlineSelectors) || child.tagName === "HR") return true;
-    if (CONTAINER_BLOCK_TAGS.has(child.tagName)) {
-      if (child.tagName === "DIV" && isInlineLayoutDiv(child, el, inlineOpts)) continue;
+    if (isVisibleLineBreak(child, extraInlineSelectors, styleCache) || childTag === "HR") return true;
+    if (CONTAINER_BLOCK_TAGS.has(childTag)) {
+      if (childTag === "DIV" && isInlineLayoutDiv(child, el, inlineOpts)) continue;
       return true;
     }
     if (hasBlockDescendant(child, inlineOpts)) return true;
@@ -951,7 +1017,7 @@ export function shouldDescendIntoChildren(
     }
   }
 
-  const children = allChildren.filter((c) => isElementVisible(c));
+  const children = allChildren.filter((c) => isElementVisible(c, { styleCache }));
   if (!children.length) {
     const hasDirectText = Array.from(el.childNodes).some(
       (n) => n.nodeType === 3 && (n.nodeValue || "").trim().length > 0,
@@ -959,12 +1025,13 @@ export function shouldDescendIntoChildren(
     return !hasDirectText;
   }
 
-  const selfStyle = getSafeStyle(el);
+  const selfStyle = getSafeStyle(el, styleCache);
   for (const child of children) {
-    if (matchesSelectorDirect(child, extraInlineSelectors)) continue;
-    if (child.tagName === "DIV" && isInlineLayoutDiv(child, el, inlineOpts)) continue;
+    const childTag = upperTagOf(child);
+    if (matchesSelectorDirect(child, extraInlineSelectors) || inlineTagSet?.has(childTag)) continue;
+    if (childTag === "DIV" && isInlineLayoutDiv(child, el, inlineOpts)) continue;
     if (isFlexOrGridBlockifiedInline(child, el, selfStyle, inlineOpts)) continue;
-    const cs = getSafeStyle(child);
+    const cs = getSafeStyle(child, styleCache);
     if (cs) {
       if (isBlockFlowDisplay(cs.display)) return true;
       if (cs.float && cs.float !== "none") return true;
@@ -985,7 +1052,7 @@ export function shouldDescendIntoChildren(
   }
 
   const hasMedia = children.some(
-    (c) => MEDIA_OR_CONTROL_TAGS.has(c.tagName) || Boolean(c.querySelector?.("img, svg, picture")),
+    (c) => MEDIA_OR_CONTROL_TAGS.has(upperTagOf(c)) || Boolean(c.querySelector?.("img, svg, picture")),
   );
   if (hasMedia) {
     const hasDirectText = Array.from(el.childNodes).some(
@@ -1037,17 +1104,18 @@ function isBlockBoundaryForRun(node, parentEl, opts, parentStyle = null) {
   ) {
     return true;
   }
-  if (node.shadowRoot && node.id !== "bilingual-flow-shadow-host") return true;
-  if (BLOCK_RUN_EXCLUDE_TAGS.has(node.tagName)) return true;
-  if (matchesSelectorDirect(node, opts.extraInlineSelectors)) return false;
-  if (node.tagName === "BR" || node.tagName === "HR") return true;
-  if (matchesSelectorDirect(node, opts.extraBlockSelectors)) return true;
-  if (node.tagName === "DIV" && isInlineLayoutDiv(node, parentEl, opts)) return false;
-  if (CONTAINER_BLOCK_TAGS.has(node.tagName)) return true;
-  if (isFlexOrGridBlockifiedInline(node, parentEl, parentStyle || getSafeStyle(parentEl), opts)) {
+  if (node.shadowRoot && !isOwnExtensionShadowHost(node)) return true;
+  const tag = upperTagOf(node);
+  if (BLOCK_RUN_EXCLUDE_TAGS.has(tag)) return true;
+  if (matchesSelectorDirect(node, opts.extraInlineSelectors) || opts.inlineTagSet?.has(tag)) return false;
+  if (tag === "BR" || tag === "HR") return true;
+  if (matchesSelectorDirect(node, opts.extraBlockSelectors) || opts.extraBlockTagSet?.has(tag)) return true;
+  if (tag === "DIV" && isInlineLayoutDiv(node, parentEl, opts)) return false;
+  if (CONTAINER_BLOCK_TAGS.has(tag)) return true;
+  if (isFlexOrGridBlockifiedInline(node, parentEl, parentStyle || getSafeStyle(parentEl, opts.styleCache), opts)) {
     return hasBlockDescendant(node, opts);
   }
-  const cs = getSafeStyle(node);
+  const cs = getSafeStyle(node, opts.styleCache);
   if (cs && (isBlockFlowDisplay(cs.display) || (cs.float && cs.float !== "none") || cs.position === "absolute" || cs.position === "fixed")) {
     return true;
   }
@@ -1195,7 +1263,10 @@ function batchStructureKey(el) {
   const parts = [];
   let cur = el;
   for (let i = 0; i < 4 && cur && cur.nodeType === 1; i++) {
-    parts.push(cur.tagName);
+    const cls = typeof cur.className === "string"
+      ? cur.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).sort().join(".")
+      : "";
+    parts.push(cls ? `${cur.tagName}.${cls}` : cur.tagName);
     if (cur.tagName === "BODY" || cur.tagName === "MAIN" || cur.tagName === "ARTICLE") break;
     cur = cur.parentElement;
   }
@@ -1316,20 +1387,20 @@ function applyBrSegments(el, groups) {
   const doc = el.ownerDocument || document;
   const nodeText = (n) => (n?.nodeType === 3 ? n.nodeValue : n?.textContent) || "";
   const created = [];
-  el.textContent = "";
-  groups.forEach((nodes, idx) => {
+  for (const nodes of groups) {
+    if (!nodes?.length) continue;
     const hasText = nodes.some((n) => nodeText(n).trim().length > 0);
-    if (hasText) {
-      const seg = doc.createElement("font");
-      seg.className = "bf-br-segment";
-      nodes.forEach((n) => seg.appendChild(n));
-      el.appendChild(seg);
-      created.push(seg);
-    } else {
-      nodes.forEach((n) => el.appendChild(n));
+    if (!hasText) continue;
+    const first = nodes[0];
+    if (!first || first.parentNode !== el) continue;
+    const seg = doc.createElement("font");
+    seg.className = "bf-br-segment";
+    el.insertBefore(seg, first);
+    for (const n of nodes) {
+      if (n.parentNode === el) seg.appendChild(n);
     }
-    if (idx < groups.length - 1) el.appendChild(doc.createElement("br"));
-  });
+    created.push(seg);
+  }
   return created;
 }
 
@@ -1374,6 +1445,16 @@ function createRuleWalkerContext(siteRule = null, targetLanguage = "zh-CN", opts
     ...(siteRule?.noTranslateRegexp || []),
     ...(siteRule?.excludeRegexps || []),
   ]);
+  const inlineTagSet =
+    Array.isArray(siteRule?.inlineTags) && siteRule.inlineTags.length
+      ? new Set(siteRule.inlineTags.map((t) => String(t || "").toUpperCase()).filter(Boolean))
+      : null;
+  const extraBlockTagSet =
+    Array.isArray(siteRule?.allBlockTags) && siteRule.allBlockTags.length
+      ? new Set(siteRule.allBlockTags.map((t) => String(t || "").toUpperCase()).filter(Boolean))
+      : null;
+  const skipTargetLangCheck =
+    siteRule?.detectParagraphLanguage === false || siteRule?.sameLangCheck === false;
   const preLineActive =
     enablePreLineTranslation &&
     (siteRule?.isTransformPreTagNewLine === true || siteRule?.advanceTransformPreTagNewLine === true);
@@ -1392,9 +1473,12 @@ function createRuleWalkerContext(siteRule = null, targetLanguage = "zh-CN", opts
     atomicBlockSelectors,
     extraInlineSelectors,
     extraBlockSelectors,
+    inlineTagSet,
+    extraBlockTagSet,
     excludeSelectorsRegexes,
     excludeTagSet,
     allowNotranslate,
+    skipTargetLangCheck,
     minTextCount,
     minWordCount,
     noTranslateRegexes,
@@ -1402,11 +1486,14 @@ function createRuleWalkerContext(siteRule = null, targetLanguage = "zh-CN", opts
     brLimit,
     checkContentVisibilityAuto: Boolean(checkContentVisibilityAuto),
     enableBatchPattern: Boolean(enableBatchPattern && siteRule?.enableBatchPatternDetection !== false),
+    styleCache: null,
     mixedOpts: {
       excludeSelectors,
       stayOriginalSelectors,
       extraInlineSelectors,
       extraBlockSelectors,
+      inlineTagSet,
+      extraBlockTagSet,
       excludeSelectorsRegexes,
       minTextCount,
     },
@@ -1432,7 +1519,7 @@ function createRuleWalkerContext(siteRule = null, targetLanguage = "zh-CN", opts
         text = (el.textContent || "").trim();
       }
       if (!isTranslatableText(text, minTextCount, noTranslateRegexes, minWordCount)) return false;
-      if (isAlreadyTargetLanguage(text, targetLanguage, configuredPairs)) return false;
+      if (!skipTargetLangCheck && isAlreadyTargetLanguage(text, targetLanguage, configuredPairs)) return false;
       return true;
     },
   };
@@ -1568,6 +1655,7 @@ function finalizeDeferredWalkEntries(orderedEntries, ctx, tracker, onStats = nul
 
   // Phase 2b: pure write-only DOM wrapping (zero style/layout reads between writes!)
   const createdBySlot = new Map();
+  const swallowedByCreated = new Set();
   for (const job of plannedWrites) {
     if (job.kind === "mixed") {
       const created = applyMixedBlockInlineRuns(job.el, job.runs);
@@ -1575,6 +1663,19 @@ function finalizeDeferredWalkEntries(orderedEntries, ctx, tracker, onStats = nul
     } else if (job.kind === "br") {
       const created = applyBrSegments(job.el, job.groups);
       if (created.length > 0) createdBySlot.set(job.slot, created);
+    }
+  }
+  // Remove any previously collected child elements that were wrapped inside a newly created inline run / br segment
+  if (createdBySlot.size > 0 && tracker.seen.size > 0) {
+    const allCreated = [];
+    for (const list of createdBySlot.values()) {
+      for (const n of list) allCreated.push(n);
+    }
+    for (const s of Array.from(tracker.seen)) {
+      if (allCreated.some((wrapper) => wrapper !== s && wrapper.contains?.(s))) {
+        swallowedByCreated.add(s);
+        tracker.seen.delete(s);
+      }
     }
   }
 
@@ -1595,7 +1696,7 @@ function finalizeDeferredWalkEntries(orderedEntries, ctx, tracker, onStats = nul
     for (let i = 0; i < orderedEntries.length; i++) {
       const entry = orderedEntries[i];
       if (entry.kind === "el") {
-        rawResults.push(entry.el);
+        if (!swallowedByCreated.has(entry.el)) rawResults.push(entry.el);
       } else {
         const created = createdBySlot.get(i);
         if (!created) continue;
@@ -1616,6 +1717,101 @@ function finalizeDeferredWalkEntries(orderedEntries, ctx, tracker, onStats = nul
   return rawResults.filter((_, idx) => !skipped.has(idx));
 }
 
+function tryAddWalkCandidate(el, ctx, siteRule, tracker, orderedEntries, onHiddenSkipped) {
+  if (!el || tracker.has(el)) return;
+  if (hasTranslationBoundaryAncestor(el, tracker.seen) || tracker.hasDescendant(el)) return;
+  const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
+  if (ctx.isExcluded(el, isPreLike)) return;
+  if (
+    !isElementVisible(el, {
+      checkAncestors: true,
+      contentVisibilityAuto: ctx.checkContentVisibilityAuto,
+      styleCache: ctx.styleCache,
+    })
+  ) {
+    onHiddenSkipped?.(el);
+    return;
+  }
+  if (shouldSkipRepetitiveWidget(el)) return;
+  if (!ctx.canTranslateElement(el)) return;
+  tracker.add(el);
+  orderedEntries.push({ kind: "el", el });
+}
+
+function processWalkNode(el, state, pushChildren) {
+  const { root, ctx, siteRule, tracker, orderedEntries, onShadowRoot, onHiddenSkipped, checkAncestorsAll } = state;
+  if (!el || el.nodeType !== 1 || hasTranslationBoundaryAncestor(el, tracker.seen)) return;
+  const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
+  if (ctx.isExcluded(el, isPreLike)) return;
+  if (
+    !isElementVisible(el, {
+      checkZeroRect: false,
+      checkAncestors: checkAncestorsAll || el === root,
+      contentVisibilityAuto: ctx.checkContentVisibilityAuto,
+      styleCache: ctx.styleCache,
+    })
+  ) {
+    onHiddenSkipped?.(el);
+    return;
+  }
+  if (ctx.translationArea === "main" && el !== root && el.matches?.(MAIN_AREA_CHROME_SELECTOR)) return;
+
+  if (isPreLike) {
+    tryAddWalkCandidate(el, ctx, siteRule, tracker, orderedEntries, onHiddenSkipped);
+    return;
+  }
+
+  if (el.shadowRoot && !isOwnExtensionShadowHost(el)) {
+    onShadowRoot?.(el.shadowRoot);
+    if (hasDirectNonEmptyText(el)) {
+      orderedEntries.push({ kind: "mixed", el });
+    }
+    pushChildren([...Array.from(el.shadowRoot.children || []), ...Array.from(el.children || [])]);
+    return;
+  }
+
+  const hasText = Boolean((el.textContent || "").trim());
+  if (!hasText && !(el.children?.length > 0)) return;
+  if (shouldDescendIntoChildren(el, ctx.atomicBlockSelectors, ctx)) {
+    if (hasText && hasDirectNonEmptyText(el)) {
+      orderedEntries.push({ kind: "mixed", el });
+    }
+    pushChildren(Array.from(el.children || []));
+    return;
+  }
+  if (!hasText) return;
+
+  if (ctx.brLimit > 0 && el.querySelectorAll?.("br")?.length > 0 && planBrSegments(el, ctx.brLimit)) {
+    orderedEntries.push({ kind: "br", el });
+    return;
+  }
+  tryAddWalkCandidate(el, ctx, siteRule, tracker, orderedEntries, onHiddenSkipped);
+}
+
+async function runTimeSlicedWalk(initialNodes, state, sliceBudgetMs, schedulerPriority) {
+  const stack = [];
+  for (let i = initialNodes.length - 1; i >= 0; i--) stack.push(initialNodes[i]);
+  const pushChildren = (kids) => {
+    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+  };
+  let sliceStart = typeof performance !== "undefined" ? performance.now() : Date.now();
+  state.ctx.styleCache = new WeakMap();
+  try {
+    while (stack.length > 0) {
+      processWalkNode(stack.pop(), state, pushChildren);
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (now - sliceStart >= sliceBudgetMs && stack.length > 0) {
+        state.ctx.styleCache = null;
+        await yieldToHostScheduler(schedulerPriority);
+        state.ctx.styleCache = new WeakMap();
+        sliceStart = typeof performance !== "undefined" ? performance.now() : Date.now();
+      }
+    }
+  } finally {
+    state.ctx.styleCache = null;
+  }
+}
+
 export function collectTranslatableElements(
   root = document.body,
   siteRule = null,
@@ -1625,72 +1821,23 @@ export function collectTranslatableElements(
   if (!root) return [];
   const { onShadowRoot = null, onHiddenSkipped = null, onStats = null } = opts;
   const ctx = createRuleWalkerContext(siteRule, targetLanguage, opts);
-
   const tracker = createSeenTracker();
   const orderedEntries = [];
-
-  const tryAdd = (el) => {
-    if (!el || tracker.has(el)) return;
-    if (hasTranslationBoundaryAncestor(el, tracker.seen) || tracker.hasDescendant(el)) return;
-    const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
-    if (ctx.isExcluded(el, isPreLike)) return;
-    if (!isElementVisible(el, { checkAncestors: true, contentVisibilityAuto: ctx.checkContentVisibilityAuto })) {
-      onHiddenSkipped?.(el);
-      return;
-    }
-    if (shouldSkipRepetitiveWidget(el)) return;
-    if (!ctx.canTranslateElement(el)) return;
-
-    tracker.add(el);
-    orderedEntries.push({ kind: "el", el });
+  const state = {
+    root,
+    ctx,
+    siteRule,
+    tracker,
+    orderedEntries,
+    onShadowRoot,
+    onHiddenSkipped,
+    checkAncestorsAll: ctx.useRuleSelectors,
   };
-
-  function walk(el) {
-    if (!el || el.nodeType !== 1) return;
-    if (hasTranslationBoundaryAncestor(el, tracker.seen)) return;
-    const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
-    if (ctx.isExcluded(el, isPreLike)) return;
-    if (!isElementVisible(el, { checkZeroRect: false, checkAncestors: ctx.useRuleSelectors || el === root, contentVisibilityAuto: ctx.checkContentVisibilityAuto })) {
-      onHiddenSkipped?.(el);
-      return;
-    }
-
-    if (ctx.translationArea === "main" && el !== root && el.matches?.(MAIN_AREA_CHROME_SELECTOR)) {
-      return;
-    }
-
-    if (isPreLike) {
-      tryAdd(el);
-      return;
-    }
-
-    if (el.shadowRoot && el.id !== "bilingual-flow-shadow-host") {
-      onShadowRoot?.(el.shadowRoot);
-      if (hasDirectNonEmptyText(el)) {
-        orderedEntries.push({ kind: "mixed", el });
-      }
-      for (const sChild of Array.from(el.shadowRoot.children || [])) walk(sChild);
-      for (const lChild of Array.from(el.children || [])) walk(lChild);
-      return;
-    }
-
-    const text = (el.textContent || "").trim();
-    if (shouldDescendIntoChildren(el, ctx.atomicBlockSelectors, ctx)) {
-      if (text && hasDirectNonEmptyText(el)) {
-        orderedEntries.push({ kind: "mixed", el });
-      }
-      for (const child of Array.from(el.children)) walk(child);
-      return;
-    }
-    if (!text) return;
-
-    if (ctx.brLimit > 0 && el.querySelectorAll?.("br")?.length > 0 && planBrSegments(el, ctx.brLimit)) {
-      orderedEntries.push({ kind: "br", el });
-      return;
-    }
-
-    tryAdd(el);
-  }
+  const walk = (el) => {
+    processWalkNode(el, state, (kids) => {
+      for (const child of kids) walk(child);
+    });
+  };
 
   if (ctx.useRuleSelectors) {
     const targets = collectUniqueSelectorTargets(root, siteRule.selectors, onShadowRoot);
@@ -1726,153 +1873,62 @@ export async function collectTranslatableElementsAsync(
     schedulerPriority = "user-visible",
   } = opts;
   const ctx = createRuleWalkerContext(siteRule, targetLanguage, opts);
-
   const tracker = createSeenTracker();
   const orderedEntries = [];
-  const stack = [];
+  const initialNodes = [];
 
   if (ctx.useRuleSelectors) {
     const targets = collectUniqueSelectorTargets(root, siteRule.selectors, onShadowRoot);
     if (targets.length) {
-      stack.push(...targets);
-      stack.reverse();
+      initialNodes.push(...targets);
     } else if (opts.strictSelectors) {
       onStats?.({ skippedByPattern: 0 });
       return [];
     } else if (!hasTranslationBoundaryAncestor(root)) {
-      stack.push(root);
+      initialNodes.push(root);
     }
   } else if (!hasTranslationBoundaryAncestor(root)) {
-    stack.push(root);
+    initialNodes.push(root);
   }
 
-  const tryAdd = (el) => {
-    if (!el || tracker.has(el)) return;
-    if (hasTranslationBoundaryAncestor(el, tracker.seen) || tracker.hasDescendant(el)) return;
-    const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
-    if (ctx.isExcluded(el, isPreLike)) return;
-    if (!isElementVisible(el, { checkAncestors: true, contentVisibilityAuto: ctx.checkContentVisibilityAuto })) {
-      onHiddenSkipped?.(el);
-      return;
-    }
-    if (shouldSkipRepetitiveWidget(el)) return;
-    if (!ctx.canTranslateElement(el)) return;
-
-    tracker.add(el);
-    orderedEntries.push({ kind: "el", el });
-  };
-
-  let sliceStart = typeof performance !== "undefined" ? performance.now() : Date.now();
-  const prevCache = activeStyleCache;
-  activeStyleCache = new WeakMap();
-  try {
-    while (stack.length > 0) {
-      const el = stack.pop();
-      if (!el || el.nodeType !== 1 || hasTranslationBoundaryAncestor(el, tracker.seen)) continue;
-      const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
-      if (ctx.isExcluded(el, isPreLike)) continue;
-      if (!isElementVisible(el, { checkZeroRect: false, checkAncestors: ctx.useRuleSelectors || el === root, contentVisibilityAuto: ctx.checkContentVisibilityAuto })) {
-        onHiddenSkipped?.(el);
-        continue;
-      }
-
-      if (ctx.translationArea === "main" && el !== root && el.matches?.(MAIN_AREA_CHROME_SELECTOR)) continue;
-
-      if (isPreLike) {
-        tryAdd(el);
-      } else if (el.shadowRoot && el.id !== "bilingual-flow-shadow-host") {
-        onShadowRoot?.(el.shadowRoot);
-        if (hasDirectNonEmptyText(el)) {
-          orderedEntries.push({ kind: "mixed", el });
-        }
-        const kids = [
-          ...Array.from(el.shadowRoot.children || []),
-          ...Array.from(el.children || []),
-        ];
-        for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
-      } else if ((el.textContent || "").trim() || el.children?.length > 0) {
-        const hasText = Boolean((el.textContent || "").trim());
-        if (shouldDescendIntoChildren(el, ctx.atomicBlockSelectors, ctx)) {
-          if (hasText && hasDirectNonEmptyText(el)) {
-            orderedEntries.push({ kind: "mixed", el });
-          }
-          const kids = Array.from(el.children || []);
-          for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
-        } else if (hasText && ctx.brLimit > 0 && el.querySelectorAll?.("br")?.length > 0 && planBrSegments(el, ctx.brLimit)) {
-          orderedEntries.push({ kind: "br", el });
-        } else if (hasText) {
-          tryAdd(el);
-        }
-      }
-
-      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-      if (now - sliceStart >= sliceBudgetMs && stack.length > 0) {
-        activeStyleCache = prevCache;
-        await yieldToHostScheduler(schedulerPriority);
-        activeStyleCache = new WeakMap();
-        sliceStart = typeof performance !== "undefined" ? performance.now() : Date.now();
-      }
-    }
-  } finally {
-    activeStyleCache = prevCache;
-  }
+  await runTimeSlicedWalk(
+    initialNodes,
+    {
+      root,
+      ctx,
+      siteRule,
+      tracker,
+      orderedEntries,
+      onShadowRoot,
+      onHiddenSkipped,
+      checkAncestorsAll: ctx.useRuleSelectors,
+    },
+    sliceBudgetMs,
+    schedulerPriority,
+  );
 
   const finalized = finalizeDeferredWalkEntries(orderedEntries, ctx, tracker, onStats);
   if (finalized.length === 0 && ctx.useRuleSelectors && !opts.strictSelectors && !hasTranslationBoundaryAncestor(root)) {
     const fallbackEntries = [];
     const fallbackTracker = createSeenTracker();
-    const fallbackCtx = { ...ctx, useRuleSelectors: false, includeSelectors: [] };
-    const fallbackStack = [root];
-    const tryAddFallback = (el) => {
-      if (!el || fallbackTracker.has(el)) return;
-      if (hasTranslationBoundaryAncestor(el, fallbackTracker.seen) || fallbackTracker.hasDescendant(el)) return;
-      const isPreLike = fallbackCtx.preLineActive && isPreLikeElement(el, siteRule);
-      if (fallbackCtx.isExcluded(el, isPreLike)) return;
-      if (!isElementVisible(el, { checkAncestors: true, contentVisibilityAuto: fallbackCtx.checkContentVisibilityAuto })) {
-        onHiddenSkipped?.(el);
-        return;
-      }
-      if (shouldSkipRepetitiveWidget(el)) return;
-      if (!fallbackCtx.canTranslateElement(el)) return;
-      fallbackTracker.add(el);
-      fallbackEntries.push({ kind: "el", el });
-    };
-    const prevFbCache = activeStyleCache;
-    activeStyleCache = new WeakMap();
-    try {
-      while (fallbackStack.length > 0) {
-        const el = fallbackStack.pop();
-        if (!el || el.nodeType !== 1 || hasTranslationBoundaryAncestor(el, fallbackTracker.seen)) continue;
-        const isPreLike = fallbackCtx.preLineActive && isPreLikeElement(el, siteRule);
-        if (fallbackCtx.isExcluded(el, isPreLike)) continue;
-        if (!isElementVisible(el, { checkZeroRect: false, checkAncestors: el === root, contentVisibilityAuto: fallbackCtx.checkContentVisibilityAuto })) {
-          onHiddenSkipped?.(el);
-          continue;
-        }
-        if (fallbackCtx.translationArea === "main" && el !== root && el.matches?.(MAIN_AREA_CHROME_SELECTOR)) continue;
-        if (isPreLike) {
-          tryAddFallback(el);
-        } else if (el.shadowRoot && el.id !== "bilingual-flow-shadow-host") {
-          onShadowRoot?.(el.shadowRoot);
-          if (hasDirectNonEmptyText(el)) fallbackEntries.push({ kind: "mixed", el });
-          const kids = [...Array.from(el.shadowRoot.children || []), ...Array.from(el.children || [])];
-          for (let i = kids.length - 1; i >= 0; i--) fallbackStack.push(kids[i]);
-        } else if ((el.textContent || "").trim() || el.children?.length > 0) {
-          const hasText = Boolean((el.textContent || "").trim());
-          if (shouldDescendIntoChildren(el, fallbackCtx.atomicBlockSelectors, fallbackCtx)) {
-            if (hasText && hasDirectNonEmptyText(el)) fallbackEntries.push({ kind: "mixed", el });
-            const kids = Array.from(el.children || []);
-            for (let i = kids.length - 1; i >= 0; i--) fallbackStack.push(kids[i]);
-          } else if (hasText && fallbackCtx.brLimit > 0 && el.querySelectorAll?.("br")?.length > 0 && planBrSegments(el, fallbackCtx.brLimit)) {
-            fallbackEntries.push({ kind: "br", el });
-          } else if (hasText) {
-            tryAddFallback(el);
-          }
-        }
-      }
-    } finally {
-      activeStyleCache = prevFbCache;
-    }
+    // Build a fresh rule context with selectors cleared so `isExcluded` does not retain stale includeSelectors
+    const fallbackRule = siteRule ? { ...siteRule, selectors: [] } : null;
+    const fallbackCtx = createRuleWalkerContext(fallbackRule, targetLanguage, opts);
+    await runTimeSlicedWalk(
+      [root],
+      {
+        root,
+        ctx: fallbackCtx,
+        siteRule,
+        tracker: fallbackTracker,
+        orderedEntries: fallbackEntries,
+        onShadowRoot,
+        onHiddenSkipped,
+        checkAncestorsAll: false,
+      },
+      sliceBudgetMs,
+      schedulerPriority,
+    );
     return finalizeDeferredWalkEntries(fallbackEntries, fallbackCtx, fallbackTracker, onStats);
   }
   return finalized;
@@ -1880,7 +1936,12 @@ export async function collectTranslatableElementsAsync(
 
 export function collectElementTextNodes(
   el,
-  { checkVisibility = el?.isConnected !== false, excludeSelectors = [], stayOriginalSelectors = [] } = {},
+  {
+    checkVisibility = el?.isConnected !== false,
+    excludeSelectors = [],
+    stayOriginalSelectors = [],
+    skipLayoutReads = false,
+  } = {},
 ) {
   const nodes = [];
   function dfs(node) {
@@ -1889,9 +1950,9 @@ export function collectElementTextNodes(
       return;
     }
     if (node.nodeType !== 1) return;
-    if (EXCLUDE_TAGS.has(node.tagName) || node.classList?.contains(WRAPPER_CLASS)) return;
+    if (isForeignNamespaceNode(node) || EXCLUDE_TAGS.has(upperTagOf(node)) || node.classList?.contains(WRAPPER_CLASS)) return;
     if (node.getAttribute?.("translate") === "no" || node.classList?.contains("notranslate")) return;
-    if (node !== el && checkVisibility && !isElementVisible(node)) return;
+    if (node !== el && checkVisibility && !isElementVisible(node, { skipLayoutReads })) return;
     if (node !== el && matchesAnySelector(node, excludeSelectors)) return;
     if (node !== el && matchesAnySelector(node, stayOriginalSelectors)) return;
     for (const child of node.childNodes) dfs(child);
@@ -1902,13 +1963,6 @@ export function collectElementTextNodes(
 
 const MAX_INLINE_TAGS = 24;
 
-function escapeHtmlText(str) {
-  return String(str || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-}
-
 export function serializeInlineHtml(
   el,
   {
@@ -1918,49 +1972,54 @@ export function serializeInlineHtml(
     extraBlockSelectors = [],
     ignoreRichSelectors = [],
     stayOriginalTags = [],
+    removeStayOriginalTags = [],
     allowNotranslate = false,
     preserveNewlines = false,
+    skipLayoutReads = false,
   } = {},
 ) {
   const tagMap = [];
-  const stayTagSet = stayOriginalTags?.length
-    ? new Set(stayOriginalTags.map((t) => String(t || "").toUpperCase()))
-    : new Set(["CODE"]);
+  const stayTagSet = resolveRuleStayOriginalTagSet({
+    stayOriginalTags: stayOriginalTags?.length ? stayOriginalTags : undefined,
+    removeStayOriginalTags,
+  });
 
   function walk(node) {
     if (node.nodeType === 3) return escapeHtmlText(node.nodeValue || "");
     if (node.nodeType !== 1) return "";
     if (node.classList?.contains(WRAPPER_CLASS)) return "";
-    if (node.tagName === "BR") {
+    const tag = upperTagOf(node);
+    if (isForeignNamespaceNode(node)) return "";
+    if (tag === "BR") {
       return isVisibleLineBreak(node) ? (preserveNewlines ? "\n" : "\uE000") : "";
     }
-    if (!isElementVisible(node)) return "";
+    if (!isElementVisible(node, { skipLayoutReads })) return "";
     if (
-      CONTAINER_BLOCK_TAGS.has(node.tagName) &&
+      CONTAINER_BLOCK_TAGS.has(tag) &&
       !isInlineLayoutDiv(node, node.parentElement, { extraInlineSelectors, extraBlockSelectors, forSerialization: true })
     ) {
       return "";
     }
 
     const isStayOriginal =
-      stayTagSet.has(node.tagName) ||
+      stayTagSet.has(tag) ||
       (!allowNotranslate && (node.getAttribute?.("translate") === "no" || node.classList?.contains("notranslate"))) ||
       matchesAnySelector(node, stayOriginalSelectors);
 
     if (isStayOriginal) {
-      if (tagMap.length < MAX_INLINE_TAGS && (node.textContent || "").trim().length > 0) {
+      const rawText = node.textContent || "";
+      if (tagMap.length < MAX_INLINE_TAGS && rawText.trim().length > 0) {
         const idx = tagMap.length;
         tagMap.push({ stayOriginal: true, originalEl: node });
         return `<span id="${idx}" translate="no"></span>`;
       }
-      return "";
+      // Preserve escaped text instead of silently dropping content when inline tag cap is exceeded
+      return escapeHtmlText(rawText);
     }
 
     if (matchesAnySelector(node, excludeSelectors)) return "";
 
-    if (EXCLUDE_TAGS.has(node.tagName)) return "";
-
-    const tag = node.tagName;
+    if (EXCLUDE_TAGS.has(tag)) return "";
 
     if (ignoreRichSelectors?.length && matchesAnySelector(node, ignoreRichSelectors)) {
       return Array.from(node.childNodes).map(walk).join("");
@@ -1978,7 +2037,7 @@ export function serializeInlineHtml(
       const attrs = {};
       if (tag === "A") {
         const href = node.getAttribute("href");
-        if (href && !/^javascript:/i.test(href.trim())) {
+        if (href && !/^(?:javascript|vbscript|data):/i.test(href.replace(/[\u0000-\u001F\s]+/g, ""))) {
           attrs.href = href;
           if (node.getAttribute("target")) attrs.target = node.getAttribute("target");
           attrs.rel = "noopener noreferrer";
@@ -2020,57 +2079,263 @@ export function serializeInlineHtml(
   return { serializedText: finalSerialized, tagMap };
 }
 
-export function renderTranslatedIntoFragment(
-  translatedText,
-  tagMap,
-  doc = globalThis.document,
-  { skipStayOriginal = false, onElementCreated = null } = {},
-) {
-  const frag = doc.createDocumentFragment();
-  const text = String(translatedText || "");
-  const tokenRegex = /<span\b[^>]*\bid\s*=\s*["']?(\d+)["']?[^>]*>|<\/span\s*>/gi;
+function escapeCssToken(str) {
+  const s = String(str || "");
+  if (typeof globalThis.CSS?.escape === "function") {
+    try {
+      return globalThis.CSS.escape(s);
+    } catch {}
+  }
+  return s.replace(/([^\w-])/g, "\\$1");
+}
 
-  const stack = [{ node: frag, skipText: false }];
-  let lastIndex = 0;
-  let match;
+function isVolatileCssToken(token) {
+  if (!token || token.length > 48) return true;
+  if (/^(?:bf-|css-[a-z0-9]{4,}|sc-[a-z0-9]{4,}|jsx-\d+|ember\d+|:r\d+:|\d)/i.test(token)) return true;
+  if (/[[\]:/()!@#%^&*+=]/.test(token)) return true;
+  if (/[0-9a-f]{6,}/i.test(token) && !/^[a-z]+(?:-[a-z]+)*$/i.test(token)) return true;
+  return false;
+}
 
-  while ((match = tokenRegex.exec(text)) !== null) {
-    const top = stack[stack.length - 1];
-    if (match.index > lastIndex && !top.skipText && top.node) {
-      const chunk = stripPlaceholderTags(text.slice(lastIndex, match.index));
-      if (chunk) top.node.appendChild(doc.createTextNode(chunk));
+function countSelectorMatches(doc, sel) {
+  if (!doc || !sel) return 0;
+  try {
+    return doc.querySelectorAll(sel).length;
+  } catch {
+    return 0;
+  }
+}
+
+function describeSingleElementSegment(el) {
+  const tag = upperTagOf(el).toLowerCase() || "div";
+  for (const attr of ["data-testid", "data-test", "data-slot", "data-component", "data-qa"]) {
+    const val = el.getAttribute?.(attr);
+    if (val && val.length <= 64 && !/["\\\n\r]/.test(val)) {
+      return `[${attr}="${val}"]`;
     }
-    const rawTag = match[0];
-    if (/^<\/span/i.test(rawTag)) {
-      if (stack.length > 1) stack.pop();
-    } else {
-      const idx = Number(match[1]);
-      const spec = tagMap?.[idx];
-      if (spec?.stayOriginal) {
-        if (!skipStayOriginal && !top.skipText && top.node && spec.originalEl?.cloneNode) {
-          top.node.appendChild(spec.originalEl.cloneNode(true));
+  }
+  const id = el.getAttribute?.("id");
+  if (id && !isVolatileCssToken(id)) {
+    return `#${escapeCssToken(id)}`;
+  }
+  const rawClasses = typeof el.className === "string" ? el.className.trim().split(/\s+/).filter(Boolean) : [];
+  const stableClasses = rawClasses.filter((c) => !isVolatileCssToken(c)).slice(0, 2);
+  if (stableClasses.length > 0) {
+    return `${tag}.${stableClasses.map(escapeCssToken).join(".")}`;
+  }
+  const role = el.getAttribute?.("role");
+  if (role && /^[a-z-]+$/i.test(role)) {
+    return `${tag}[role="${role}"]`;
+  }
+  return tag;
+}
+
+/**
+ * Generates a concise, durable CSS selector for a DOM element suitable for SiteRule configuration.
+ */
+export function generateRuleSelector(el) {
+  if (!el || el.nodeType !== 1) return "";
+  const doc = el.ownerDocument || (typeof document !== "undefined" ? document : null);
+  const direct = describeSingleElementSegment(el);
+  if (direct.startsWith("[data-") || direct.startsWith("#")) {
+    return direct;
+  }
+  if (direct.includes(".") || direct.includes("[role=")) {
+    if (!doc || countSelectorMatches(doc, direct) <= 80) {
+      return direct;
+    }
+  }
+  const parts = [direct];
+  let cur = el.parentElement;
+  for (let depth = 0; depth < 3 && cur && cur.nodeType === 1; depth++) {
+    const pTag = upperTagOf(cur);
+    if (pTag === "BODY" || pTag === "HTML") break;
+    const seg = describeSingleElementSegment(cur);
+    parts.unshift(seg);
+    if (seg.startsWith("#") || seg.startsWith("[data-") || seg.includes(".") || ["MAIN", "ARTICLE", "ASIDE", "NAV", "HEADER", "FOOTER"].includes(pTag)) {
+      break;
+    }
+    cur = cur.parentElement;
+  }
+  const candidate = parts.join(" > ");
+  if (doc && countSelectorMatches(doc, candidate) > 0) return candidate;
+  return direct;
+}
+
+function findMatchingSelectorDetail(el, selectors = []) {
+  if (!el || !Array.isArray(selectors) || !selectors.length) return null;
+  for (const sel of selectors) {
+    try {
+      if (el.matches?.(sel)) return { selector: sel, direct: true, hit: el };
+      const hit = el.closest?.(sel);
+      if (hit) return { selector: sel, direct: hit === el, hit };
+    } catch {}
+  }
+  return null;
+}
+
+/**
+ * Explains exactly why an element will or will not be translated under the active SiteRule & config.
+ * Powers the zero-code visual Rule Inspector & Picker.
+ */
+export function diagnoseElement(
+  el,
+  siteRule = null,
+  config = {},
+  { translationArea = "all", root = null } = {},
+) {
+  const siteRuleId = siteRule?.id || "general";
+  if (!el || el.nodeType !== 1) {
+    return {
+      eligible: false,
+      alreadyTranslated: false,
+      status: "invalid",
+      reason: "非有效 DOM 元素",
+      matchedSelector: null,
+      siteRuleId,
+      effectiveArea: translationArea,
+      suggestedSelector: "",
+      matchCount: 0,
+      tagName: "",
+      sampleText: "",
+    };
+  }
+
+  const doc = root || el.ownerDocument || (typeof document !== "undefined" ? document : null);
+  const tagUpper = upperTagOf(el);
+  const tagName = tagUpper.toLowerCase();
+  const suggestedSelector = generateRuleSelector(el);
+  const matchCount = countSelectorMatches(doc, suggestedSelector);
+  const rawText = (el.innerText ?? el.textContent ?? "").trim();
+  const sampleText = rawText.replace(/\s+/g, " ").slice(0, 120);
+  const alreadyTranslated = Boolean(
+    el.hasAttribute?.(TRANSLATED_ATTR) ||
+      el.hasAttribute?.(WALKED_ATTR) ||
+      el.classList?.contains(WRAPPER_CLASS),
+  );
+
+  const makeResult = (eligible, status, reason, matchedSelector = null) => ({
+    eligible,
+    alreadyTranslated,
+    status,
+    reason,
+    matchedSelector,
+    siteRuleId,
+    effectiveArea: translationArea,
+    suggestedSelector,
+    matchCount,
+    tagName,
+    sampleText,
+  });
+
+  if (isOwnExtensionShadowHost(el) || el.classList?.contains(WRAPPER_CLASS) || el.closest?.(`.${WRAPPER_CLASS}`)) {
+    return makeResult(false, "extension_ui", "扩展自身界面或译文容器");
+  }
+
+  const targetLanguage = config?.targetLanguage || "zh-CN";
+  const ctx = createRuleWalkerContext(siteRule, targetLanguage, {
+    translationArea,
+    configuredPairs: config?.translationLanguagePairs || [],
+    enablePreLineTranslation: config?.enablePreLineTranslation !== false,
+    lineBreakMaxTextCount: config?.lineBreakMaxTextCount || 0,
+  });
+  const isPreLike = ctx.preLineActive && isPreLikeElement(el, siteRule);
+
+  if (isForeignNamespaceNode(el)) {
+    return makeResult(false, "excluded_tag", `非 HTML 命名空间节点 (<${tagName}>)`);
+  }
+  if (!(isPreLike && tagUpper === "PRE") && ctx.excludeTagSet.has(tagUpper)) {
+    return makeResult(false, "excluded_tag", `标签 <${tagName}> 默认排除翻译`, tagName);
+  }
+  if (el.isContentEditable || el.closest?.("[contenteditable='true']")) {
+    return makeResult(false, "excluded_editable", "处于可编辑输入区域 (contenteditable)", "[contenteditable='true']");
+  }
+
+  const rescuedBySkipIgnore = Boolean(ctx.skipIgnoreSelectors?.length && matchesSelectorDirect(el, ctx.skipIgnoreSelectors));
+  if (!ctx.allowNotranslate && !rescuedBySkipIgnore) {
+    if (el.getAttribute?.("translate") === "no" || el.classList?.contains("notranslate")) {
+      return makeResult(false, "excluded_notranslate", "元素标记了 notranslate 或 translate=\"no\"", ".notranslate, [translate='no']");
+    }
+    const ntAncestor = el.closest?.("[translate='no'], .notranslate");
+    if (ntAncestor) {
+      return makeResult(false, "excluded_notranslate", "祖先节点标记了 notranslate 或 translate=\"no\"", ".notranslate, [translate='no']");
+    }
+  }
+
+  if (!isPreLike) {
+    const codeAncestorTags = [];
+    if (ctx.excludeTagSet.has("PRE")) codeAncestorTags.push("pre");
+    if (ctx.excludeTagSet.has("CODE")) codeAncestorTags.push("code");
+    if (codeAncestorTags.length && el.closest?.(codeAncestorTags.join(", "))) {
+      return makeResult(false, "excluded_tag", "位于代码块 (<pre>/<code>) 内", codeAncestorTags.join(", "));
+    }
+  }
+
+  if (!rescuedBySkipIgnore) {
+    const stayHit = findMatchingSelectorDetail(el, ctx.stayOriginalSelectors);
+    if (stayHit) {
+      return makeResult(false, "stay_original", `命中保持原文选择器: ${stayHit.selector}`, stayHit.selector);
+    }
+    if (ctx.excludeSelectorsRegexes?.length && matchesSelectorRegexes(el, ctx.excludeSelectorsRegexes)) {
+      return makeResult(false, "excluded_by_rule", "命中站点排除正则 (excludeSelectorsRegexes)", ctx.excludeSelectorsRegexes[0] || null);
+    }
+  }
+
+  if (ctx.excludeSelectors?.length) {
+    for (const sel of ctx.excludeSelectors) {
+      let direct = false;
+      let hit = null;
+      try {
+        if (el.matches?.(sel)) direct = true;
+        else hit = el.closest?.(sel) || null;
+      } catch {}
+      if (hit && hit !== el) {
+        const ancestorRescued =
+          (ctx.skipIgnoreSelectors?.length && matchesSelectorDirect(hit, ctx.skipIgnoreSelectors)) ||
+          (ctx.includeSelectors?.length && matchesSelectorDirect(hit, ctx.includeSelectors));
+        if (!ancestorRescued && !rescuedBySkipIgnore) {
+          return makeResult(false, "excluded_by_rule", `祖先节点命中排除规则: ${sel}`, sel);
         }
-        stack.push({ node: null, skipText: true });
-      } else if (spec && !top.skipText && top.node) {
-        const el = doc.createElement(spec.tag);
-        for (const [k, v] of Object.entries(spec.attrs || {})) {
-          el.setAttribute(k, v);
+      } else if (direct) {
+        const selfRescued = rescuedBySkipIgnore || (ctx.includeSelectors?.length && matchesSelectorDirect(el, ctx.includeSelectors));
+        if (!selfRescued) {
+          return makeResult(false, "excluded_by_rule", `命中排除规则选择器: ${sel}`, sel);
         }
-        onElementCreated?.(el, spec);
-        top.node.appendChild(el);
-        stack.push({ node: el, skipText: false });
-      } else {
-        stack.push({ node: top.node, skipText: top.skipText });
       }
     }
-    lastIndex = tokenRegex.lastIndex;
   }
 
-  const tailTop = stack[stack.length - 1];
-  if (lastIndex < text.length && !tailTop.skipText && tailTop.node) {
-    const tail = stripPlaceholderTags(text.slice(lastIndex));
-    if (tail) tailTop.node.appendChild(doc.createTextNode(tail));
+  if (!isElementVisible(el, { checkAncestors: true })) {
+    return makeResult(false, "invisible", "元素当前不可见（display:none / hidden / 零尺寸）");
   }
 
-  return frag;
+  if (translationArea === "main" && el.matches?.(MAIN_AREA_CHROME_SELECTOR)) {
+    return makeResult(false, "outside_main_area", "仅正文区模式下跳过了导航/侧栏/页眉页脚", MAIN_AREA_CHROME_SELECTOR);
+  }
+
+  if (!isPreLike && shouldDescendIntoChildren(el, ctx.atomicBlockSelectors, ctx)) {
+    return makeResult(false, "container", "复合容器元素：引擎会继续拆解并翻译其内部子段落");
+  }
+
+  if (!rawText) {
+    return makeResult(false, "empty", "元素没有可翻译文本内容");
+  }
+
+  if (shouldSkipRepetitiveWidget(el)) {
+    return makeResult(false, "repetitive_widget", "重复短标签/微件列表（自动防误译跳过）");
+  }
+
+  if (!isTranslatableText(rawText, ctx.minTextCount, ctx.noTranslateRegexes, ctx.minWordCount)) {
+    return makeResult(false, "non_translatable_text", "文本过短、纯数字/符号或命中忽略正则");
+  }
+
+  if (!ctx.skipTargetLangCheck && isAlreadyTargetLanguage(rawText, targetLanguage, ctx.configuredPairs)) {
+    return makeResult(false, "already_target_lang", `文本已被识别为目标语言 (${targetLanguage})`);
+  }
+
+  return makeResult(
+    true,
+    "eligible",
+    alreadyTranslated ? "已翻译（符合当前规则，可按需排除或调整）" : "可翻译（将被引擎纳入翻译队列）",
+  );
 }

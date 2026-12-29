@@ -4,13 +4,7 @@
 
 import { DEFAULT_SYSTEM_PROMPT } from "../shared/constants.js";
 import { rpc } from "../shared/rpc.js";
-
-function linesToArray(text) {
-  return String(text || "")
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
+import { linesToArray } from "../shared/ui-utils.js";
 
 function isFieldVisibleForType(inputId, type) {
   const el = document.getElementById(inputId);
@@ -34,27 +28,43 @@ export function createProvidersController({ getConfig, setConfig, flashStatus, s
   }
 
   async function refreshOauthStatus() {
-    const st = await rpc("chatgptOauthStatus").catch(() => null);
     const textEl = document.getElementById("oauthStateText");
     const codeRow = document.getElementById("oauthCodeRow");
     const userCodeEl = document.getElementById("oauthUserCode");
     const startBtn = document.getElementById("oauthStartBtn");
     const cancelBtn = document.getElementById("oauthCancelBtn");
     const logoutBtn = document.getElementById("oauthLogoutBtn");
-    if (!textEl || !st) return;
+    if (!textEl) return;
+
+    const st = await rpc("chatgptOauthStatus").catch((err) => ({ _rpcErr: err?.message || "查询状态失败" }));
+    // Stop polling if user switched away from chatgpt-oauth while RPC was in flight
+    if (currentEditProviderId !== "chatgpt-oauth") {
+      clearTimeout(oauthPollTimer);
+      oauthPollTimer = null;
+      return;
+    }
 
     clearTimeout(oauthPollTimer);
+    if (st?._rpcErr) {
+      textEl.textContent = `状态检查失败：${st._rpcErr}`;
+      return;
+    }
     if (st.status === "pending") {
       textEl.textContent = "正在等待 ChatGPT 授权确认…";
       codeRow.classList.remove("hidden");
       userCodeEl.textContent = st.userCode || "";
+      const openLink = document.getElementById("oauthOpenLink");
+      if (openLink && typeof st.verificationUri === "string" && st.verificationUri.startsWith("https://auth.openai.com/")) {
+        openLink.href = st.verificationUri;
+      }
       startBtn.classList.add("hidden");
       cancelBtn.classList.remove("hidden");
       logoutBtn.classList.add("hidden");
       oauthPollTimer = setTimeout(refreshOauthStatus, 3000);
     } else if (st.loggedIn) {
       const exp = st.account?.expiresAt ? new Date(st.account.expiresAt).toLocaleString() : "";
-      textEl.textContent = `已登录：${st.account?.email || "ChatGPT 账号"} · ${st.account?.planType || "Plus/Pro"}${exp ? ` · 有效期至 ${exp}` : ""}`;
+      const errSuffix = st.error ? `（上次操作异常：${st.error}）` : "";
+      textEl.textContent = `已登录：${st.account?.email || "ChatGPT 账号"} · ${st.account?.planType || "Plus/Pro"}${exp ? ` · 有效期至 ${exp}` : ""}${errSuffix}`;
       codeRow.classList.add("hidden");
       startBtn.classList.remove("hidden");
       startBtn.textContent = "重新登录";
@@ -76,6 +86,8 @@ export function createProvidersController({ getConfig, setConfig, flashStatus, s
     const p = config.providers?.[providerId] || {};
     const type = p.type || providerId;
     updateDynamicProviderFields(type);
+    const oneTestOut = document.getElementById("oneTestResult");
+    if (oneTestOut) oneTestOut.textContent = "";
 
     document.getElementById("pFallbackSel").value = p.fallbackService || "";
     document.getElementById("pLimit").value = p.limit || 5;
@@ -95,6 +107,8 @@ export function createProvidersController({ getConfig, setConfig, flashStatus, s
     document.getElementById("pClientSecret").value = p.clientSecret || "";
     document.getElementById("pToken").value = p.token || "";
     document.getElementById("pRegion").value = p.region || "";
+    const pProjectId = document.getElementById("pProjectId");
+    if (pProjectId) pProjectId.value = p.projectId ?? 0;
     document.getElementById("pModel").value = p.model || "";
     document.getElementById("pReasoningEffort").value = p.reasoningEffort || "low";
     document.getElementById("pTemperature").value = p.temperature ?? 0;
@@ -149,6 +163,10 @@ export function createProvidersController({ getConfig, setConfig, flashStatus, s
     setIfVisible("pClientSecret", "clientSecret");
     setIfVisible("pToken", "token");
     setIfVisible("pRegion", "region");
+    if (isFieldVisibleForType("pProjectId", type)) {
+      const pidVal = Number(document.getElementById("pProjectId")?.value);
+      p.projectId = Number.isFinite(pidVal) && pidVal >= 0 ? Math.round(pidVal) : 0;
+    }
     setIfVisible("pModel", "model");
 
     if (isFieldVisibleForType("pReasoningEffort", type)) {
@@ -190,14 +208,23 @@ export function createProvidersController({ getConfig, setConfig, flashStatus, s
       const sysVal = document.getElementById("pSystemPrompt").value.trim();
       p.systemPrompt = sysVal || DEFAULT_SYSTEM_PROMPT;
     }
-    p.ignoreResRegexs = linesToArray(document.getElementById("pIgnoreResRegexs").value);
+    if (isFieldVisibleForType("pIgnoreResRegexs", type)) {
+      p.ignoreResRegexs = linesToArray(document.getElementById("pIgnoreResRegexs").value);
+    }
   }
 
   function bindEvents() {
-    document.getElementById("providerEditSel").addEventListener("change", async (ev) => {
+    window.addEventListener("pagehide", () => {
+      clearTimeout(oauthPollTimer);
+      oauthPollTimer = null;
+    });
+
+    document.getElementById("providerEditSel").addEventListener("change", (ev) => {
+      const nextId = ev.target.value;
+      // Capture previous provider synchronously into memory and switch UI immediately to avoid rapid-switch races
       captureProviderForm(currentEditProviderId);
-      await saveAll();
-      loadProviderForm(ev.target.value);
+      loadProviderForm(nextId);
+      saveAll();
     });
 
     document.getElementById("oauthStartBtn").addEventListener("click", async () => {
@@ -247,6 +274,7 @@ export function createProvidersController({ getConfig, setConfig, flashStatus, s
     });
     document.getElementById("refreshChatgptModelsBtn").addEventListener("click", async () => {
       const models = await rpc("chatgptOauthModels", { force: true }).catch(() => []);
+      if (currentEditProviderId !== "chatgpt-oauth") return;
       if (models.length) {
         document.getElementById("pModel").value = models[0];
         scheduleAutoSave(true);

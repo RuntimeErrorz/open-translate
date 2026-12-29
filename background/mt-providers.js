@@ -40,7 +40,7 @@ export const LANGUAGE_MAPS = Object.freeze({
     auto: "auto", en: "en", "zh-CN": "zh-CHS", "zh-TW": "zh-CHT", ja: "ja", ko: "ko",
     fr: "fr", de: "de", es: "es", ru: "ru", pt: "pt", it: "it", ar: "ar", vi: "vi", th: "th",
   },
-  caiyun: { auto: "auto", en: "en", "zh-CN": "zh", "zh-TW": "zh-Hant", ja: "ja" },
+  caiyun: { auto: "auto", en: "en", "zh-CN": "zh", "zh-TW": "zh", ja: "ja" },
   aliyun: {
     auto: "auto", en: "en", "zh-CN": "zh", "zh-TW": "zh-tw", ja: "ja", ko: "ko",
     fr: "fr", de: "de", es: "es", ru: "ru", pt: "pt", it: "it", ar: "ar", vi: "vi", th: "th",
@@ -64,14 +64,20 @@ export const LANGUAGE_MAPS = Object.freeze({
   },
 });
 
+const LANGUAGE_MAP_ALIASES = Object.freeze({
+  "bing-free": "bing",
+  "azure-translator": "azure",
+});
+
 export function supportsLanguagePair(typeOrId, from, to) {
-  const map = LANGUAGE_MAPS[typeOrId];
+  const canonical = LANGUAGE_MAP_ALIASES[typeOrId] || typeOrId;
+  const map = LANGUAGE_MAPS[canonical];
   if (!map) return true;
   const f = from && from !== "auto" ? map[from] : "auto";
   const t = map[to];
   if (to && t === undefined) return false;
   if (from && from !== "auto" && f === undefined) return false;
-  if (typeOrId === "caiyun") {
+  if (canonical === "caiyun") {
     const allowedFrom = ["auto", "en", "zh-CN", "zh-TW", "ja"];
     const allowedTo = ["en", "zh-CN", "zh-TW", "ja"];
     if (!allowedFrom.includes(from || "auto") || !allowedTo.includes(to)) return false;
@@ -178,9 +184,20 @@ export function md5(value) {
 }
 
 export function renderBodyTemplate(template, values) {
-  return String(template || '{"text":"{{text}}","from":"{{from}}","to":"{{to}}"}').replace(
+  const src = String(template || '{"text":"{{text}}","from":"{{from}}","to":"{{to}}"}');
+  return src.replace(
     /(["']){{(text|from|to)}}\1|{{(text|from|to)}}/g,
-    (_m, _q, qk, bk) => JSON.stringify(values[qk ?? bk] ?? ""),
+    (match, quote, qk, bk, offset) => {
+      const encoded = JSON.stringify(values[qk ?? bk] ?? "");
+      if (quote) return encoded;
+      // If {{var}} sits inside an enclosing JSON string literal (odd unescaped quotes before offset),
+      // emit the JSON-escaped inner string without adding outer double quotes.
+      let quoteCount = 0;
+      for (let i = 0; i < offset; i++) {
+        if (src[i] === '"' && (i === 0 || src[i - 1] !== "\\")) quoteCount += 1;
+      }
+      return quoteCount % 2 === 1 ? encoded.slice(1, -1) : encoded;
+    },
   );
 }
 
@@ -198,6 +215,12 @@ export function readJsonPath(value, path) {
 
 export function buildAzureOpenAiUrl(endpoint = "", deployment = "gpt-4o-mini", apiVersion = "2024-10-21") {
   const base = String(endpoint || "").trim().replace(/\/+$/, "");
+  if (!base) return "";
+  if (/\/chat\/completions(?:\?|$)/i.test(base)) {
+    return base.includes("api-version=")
+      ? base
+      : `${base}${base.includes("?") ? "&" : "?"}api-version=${encodeURIComponent(apiVersion || "2024-10-21")}`;
+  }
   const depBase = /\/openai\/deployments\/[^/]+$/i.test(base)
     ? base
     : `${base}/openai/deployments/${encodeURIComponent(deployment || "gpt-4o-mini")}`;
@@ -213,16 +236,76 @@ export function parseRetryAfterMs(headerVal) {
   return 0;
 }
 
+function abortableSleep(ms, signal) {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) return Promise.reject(signal.reason || Object.assign(new Error("Aborted"), { name: "AbortError" }));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason || Object.assign(new Error("Aborted"), { name: "AbortError" }));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  });
+}
+
+function assertHttpUrl(url, label = "API") {
+  let parsed;
+  try {
+    parsed = new URL(String(url || ""));
+  } catch {
+    throw new Error(`${label} URL is invalid.`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`${label} URL must use http or https.`);
+  }
+  return parsed.href;
+}
+
+async function parseMtJson(res, label) {
+  const text = await res.text().catch(() => "");
+  let json = null;
+  if (text) {
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = null;
+    }
+  }
+  if (!res.ok) {
+    const detail =
+      json?.ResponseMetadata?.Error?.Message ||
+      json?.Response?.Error?.Message ||
+      json?.error_msg ||
+      json?.message ||
+      json?.Message ||
+      text.slice(0, 200);
+    const err = new Error(detail ? `${label} HTTP ${res.status}: ${detail}` : `${label} HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  if (json === null) {
+    throw new Error(`${label} returned invalid JSON (HTTP ${res.status}).`);
+  }
+  return json;
+}
+
 export async function fetchMtWithRetry(url, init = {}, { retries = 2, timeoutMs = 25000, signal } = {}) {
+  const safeUrl = assertHttpUrl(url, "MT provider");
   let lastErr;
   for (let attempt = 0; attempt <= retries; attempt++) {
+    if (signal?.aborted) {
+      throw signal.reason || Object.assign(new Error("Aborted"), { name: "AbortError" });
+    }
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(new Error("MT request timeout")), timeoutMs);
     const onAbort = () => ctrl.abort(signal?.reason);
-    if (signal?.aborted) ctrl.abort(signal.reason);
-    else signal?.addEventListener("abort", onAbort, { once: true });
+    signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      const res = await fetch(url, { ...init, signal: ctrl.signal });
+      const res = await fetch(safeUrl, { ...init, signal: ctrl.signal });
       if (res.status === 429 || res.status >= 500) {
         const retryAfterMs = parseRetryAfterMs(res.headers?.get?.("retry-after"));
         const body = await res.text().catch(() => "");
@@ -236,7 +319,7 @@ export async function fetchMtWithRetry(url, init = {}, { retries = 2, timeoutMs 
       lastErr = err;
       if (signal?.aborted || attempt === retries) throw err;
       const delay = Math.min(8000, err?.retryAfterMs || 350 * Math.pow(2, attempt));
-      await new Promise((r) => setTimeout(r, delay));
+      await abortableSleep(delay, signal);
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
@@ -247,25 +330,40 @@ export async function fetchMtWithRetry(url, init = {}, { retries = 2, timeoutMs 
 
 let bingEdgeToken = null;
 let bingEdgeTokenPromise = null;
-async function getBingEdgeToken(signal, forceRefresh = false) {
+async function getBingEdgeToken(signal, forceRefresh = false, failedToken = null) {
+  if (signal?.aborted) {
+    throw signal.reason || Object.assign(new Error("Aborted"), { name: "AbortError" });
+  }
   if (!forceRefresh && bingEdgeToken && bingEdgeToken.expiresAt > Date.now()) {
     return bingEdgeToken.value;
   }
-  if (!forceRefresh && bingEdgeTokenPromise) {
-    return bingEdgeTokenPromise;
+  // If another concurrent batch already refreshed past failedToken, reuse the fresh token
+  if (forceRefresh && failedToken && bingEdgeToken && bingEdgeToken.value !== failedToken && bingEdgeToken.expiresAt > Date.now()) {
+    return bingEdgeToken.value;
   }
-  const fetchToken = (async () => {
-    const res = await fetchMtWithRetry("https://edge.microsoft.com/translate/auth", { method: "GET" }, { signal, timeoutMs: 12000 });
-    if (!res.ok) throw new Error(`Bing Edge auth error ${res.status}`);
-    const token = (await res.text()).trim();
-    if (!token) throw new Error("Bing Edge auth returned empty token.");
-    bingEdgeToken = { value: token, expiresAt: Date.now() + 8 * 60 * 1000 };
-    return token;
-  })();
-  bingEdgeTokenPromise = fetchToken.finally(() => {
-    if (bingEdgeTokenPromise === fetchToken) bingEdgeTokenPromise = null;
-  });
-  return bingEdgeTokenPromise;
+  if (!bingEdgeTokenPromise) {
+    // Do NOT bind shared token fetch to a single caller's AbortSignal (prevents abort-poisoning sibling tabs)
+    const fetchToken = (async () => {
+      const res = await fetchMtWithRetry("https://edge.microsoft.com/translate/auth", { method: "GET" }, { timeoutMs: 12000 });
+      if (!res.ok) throw new Error(`Bing Edge auth error ${res.status}`);
+      const token = (await res.text()).trim();
+      if (!token) throw new Error("Bing Edge auth returned empty token.");
+      bingEdgeToken = { value: token, expiresAt: Date.now() + 8 * 60 * 1000 };
+      return token;
+    })();
+    bingEdgeTokenPromise = fetchToken.finally(() => {
+      if (bingEdgeTokenPromise === fetchToken) bingEdgeTokenPromise = null;
+    });
+  }
+  if (!signal) return bingEdgeTokenPromise;
+  return Promise.race([
+    bingEdgeTokenPromise,
+    new Promise((_, reject) => {
+      const onAbort = () => reject(signal.reason || Object.assign(new Error("Aborted"), { name: "AbortError" }));
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    }),
+  ]);
 }
 
 export function encodeHtmlNewlines(text) {
@@ -298,7 +396,7 @@ async function translateBingFreeV3(texts, from, to, signal) {
     { signal, timeoutMs: 15000 },
   );
   if (res.status === 401 || res.status === 403) {
-    token = await getBingEdgeToken(signal, true);
+    token = await getBingEdgeToken(signal, true, token);
     res = await fetchMtWithRetry(
       url,
       {
@@ -401,13 +499,16 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
             ...(cfg.region ? { "Ocp-Apim-Subscription-Region": cfg.region } : {}),
             "X-ClientTraceId": crypto.randomUUID(),
           },
-          body: JSON.stringify(texts.map((Text) => ({ Text }))),
+          body: JSON.stringify(texts.map((Text) => ({ Text: encodeHtmlNewlines(Text) }))),
         },
         { signal, timeoutMs: Number(cfg.timeoutMs) || 25000 },
       );
-      if (!res.ok) throw new Error(`Azure Translator HTTP ${res.status}`);
-      const data = await res.json();
-      return data.map((item, idx) => item?.translations?.[0]?.text ?? texts[idx]);
+      const data = await parseMtJson(res, "Azure Translator");
+      if (!Array.isArray(data)) throw new Error("Azure Translator returned invalid response");
+      return data.map((item, idx) => {
+        const raw = item?.translations?.[0]?.text;
+        return typeof raw === "string" ? decodeHtmlNewlines(raw) : texts[idx];
+      });
     }
 
     case "volcengine": {
@@ -449,10 +550,10 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
         },
         { signal, timeoutMs: Number(cfg.timeoutMs) || 25000 },
       );
-      const json = await res.json();
+      const json = await parseMtJson(res, "Volcengine");
       const list = json?.Result?.TranslationList;
-      if (!res.ok || !Array.isArray(list)) {
-        throw new Error(json?.ResponseMetadata?.Error?.Message || `Volcengine HTTP ${res.status}`);
+      if (!Array.isArray(list) || list.length !== texts.length) {
+        throw new Error(json?.ResponseMetadata?.Error?.Message || `Volcengine invalid response (${res.status})`);
       }
       return list.map((item, idx) => item?.Translation ?? texts[idx]);
     }
@@ -497,7 +598,7 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
           },
           { signal, timeoutMs: Number(cfg.timeoutMs) || 25000 },
         );
-        const json = await res.json();
+        const json = await parseMtJson(res, "Tencent TMT");
         if (json?.Response?.Error) throw new Error(json.Response.Error.Message || "Tencent TMT error");
         results.push(json?.Response?.TargetText ?? text);
       }
@@ -527,7 +628,7 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
           },
           { signal, timeoutMs: Number(cfg.timeoutMs) || 20000 },
         );
-        const json = await res.json();
+        const json = await parseMtJson(res, "Baidu Fanyi");
         if (json?.error_msg) throw new Error(json.error_msg);
         results.push((json?.trans_result || []).map((r) => r.dst).join("\n") || text);
       }
@@ -561,7 +662,7 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
           },
           { signal, timeoutMs: Number(cfg.timeoutMs) || 20000 },
         );
-        const json = await res.json();
+        const json = await parseMtJson(res, "Youdao");
         if (json?.errorCode && json.errorCode !== "0") throw new Error(`Youdao error ${json.errorCode}`);
         results.push(json?.translation?.[0] ?? text);
       }
@@ -586,8 +687,10 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
         },
         { signal, timeoutMs: Number(cfg.timeoutMs) || 20000 },
       );
-      const json = await res.json();
-      if (!res.ok || !Array.isArray(json?.target)) throw new Error(json?.message || `Caiyun HTTP ${res.status}`);
+      const json = await parseMtJson(res, "Caiyun");
+      if (!Array.isArray(json?.target) || json.target.length !== texts.length) {
+        throw new Error(json?.message || `Caiyun invalid response (${res.status})`);
+      }
       return json.target;
     }
 
@@ -625,7 +728,7 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
           },
           { signal, timeoutMs: Number(cfg.timeoutMs) || 20000 },
         );
-        const json = await res.json();
+        const json = await parseMtJson(res, "Aliyun");
         if (json?.Message && json?.Data?.Translated === undefined) throw new Error(json.Message);
         results.push(json?.Data?.Translated ?? text);
       }
@@ -653,9 +756,9 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
           },
           { signal, timeoutMs: Number(cfg.timeoutMs) || 20000 },
         );
-        const json = await res.json();
+        const json = await parseMtJson(res, "Papago");
         const out = json?.translatedText ?? json?.message?.result?.translatedText;
-        if (!res.ok || typeof out !== "string") throw new Error(`Papago HTTP ${res.status}`);
+        if (typeof out !== "string") throw new Error(`Papago invalid response (${res.status})`);
         results.push(out);
       }
       return results;
@@ -675,8 +778,10 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
         },
         { signal, timeoutMs: Number(cfg.timeoutMs) || 20000 },
       );
-      const json = await res.json();
-      if (!res.ok || !Array.isArray(json?.text)) throw new Error(json?.message || `Yandex HTTP ${res.status}`);
+      const json = await parseMtJson(res, "Yandex");
+      if (!Array.isArray(json?.text) || json.text.length !== texts.length) {
+        throw new Error(json?.message || `Yandex invalid response (${res.status})`);
+      }
       return json.text;
     }
 
@@ -696,9 +801,11 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
         },
         { signal, timeoutMs: Number(cfg.timeoutMs) || 20000 },
       );
-      const json = await res.json();
+      const json = await parseMtJson(res, "TranSmart");
       const vals = json?.target?.text_list ?? json?.auto_translation;
-      if (!res.ok || !Array.isArray(vals)) throw new Error(json?.message || `TranSmart HTTP ${res.status}`);
+      if (!Array.isArray(vals) || vals.length !== texts.length) {
+        throw new Error(json?.message || `TranSmart invalid response (${res.status})`);
+      }
       return vals.map((v, idx) => (typeof v === "string" ? v : v?.translation ?? v?.text ?? texts[idx]));
     }
 
@@ -719,7 +826,7 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
           },
           { signal, timeoutMs: Number(cfg.timeoutMs) || 20000 },
         );
-        const json = await res.json();
+        const json = await parseMtJson(res, "NiuTrans");
         if (json?.error_msg) throw new Error(json.error_msg);
         results.push(json?.tgt_text ?? text);
       }
@@ -745,9 +852,9 @@ export async function translateWithMtProvider(providerId, cfg, texts, { from = "
           },
           { signal, timeoutMs: Number(cfg.timeoutMs) || 20000 },
         );
-        const json = await res.json();
+        const json = await parseMtJson(res, "OpenL");
         const out = json?.translatedText ?? json?.translation;
-        if (!res.ok || typeof out !== "string") throw new Error(`OpenL HTTP ${res.status}`);
+        if (typeof out !== "string") throw new Error(`OpenL invalid response (${res.status})`);
         results.push(out);
       }
       return results;

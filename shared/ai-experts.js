@@ -149,27 +149,44 @@ export function resolveActiveExpert(config, pageUrl, matchUrlFn) {
   return all.find((e) => e.id === selectedId) || BUILTIN_AI_EXPERTS[0];
 }
 
-export function collectActiveGlossaryEntries(config, pageUrl, matchUrlFn) {
+export function collectActiveGlossaryEntries(config, pageUrl, matchUrlFn, siteRuleGlossaries = []) {
   const entries = [];
   const seen = new Set();
 
   const addList = (list) => {
     for (const item of list || []) {
-      if (!item?.source || !item?.target) continue;
-      const key = item.source.toLowerCase();
+      let src = "";
+      let tgt = "";
+      if (typeof item === "string") {
+        const eq = item.indexOf("=");
+        if (eq > 0) {
+          src = item.slice(0, eq).trim();
+          tgt = item.slice(eq + 1).trim();
+        }
+      } else {
+        src = typeof item?.source === "string" ? item.source.trim() : "";
+        tgt = typeof item?.target === "string" ? item.target.trim() : "";
+      }
+      if (!src || !tgt) continue;
+      const key = src.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
-      entries.push({ source: item.source.trim(), target: item.target.trim() });
+      entries.push({ source: src, target: tgt });
     }
   };
 
+  // Site-rule scoped domain glossaries (highest precedence for site accuracy)
+  if (Array.isArray(siteRuleGlossaries) && siteRuleGlossaries.length) {
+    addList(siteRuleGlossaries);
+  }
+
   // Legacy flat glossary entries
-  addList(config.glossary);
+  addList(config?.glossary);
 
   // Built-in & custom multi-glossaries
-  const enabledBuiltinMap = config.builtinGlossaryEnabled || {};
+  const enabledBuiltinMap = config?.builtinGlossaryEnabled || {};
   const allGlossaries = [
-    ...(Array.isArray(config.glossaries) ? config.glossaries : []),
+    ...(Array.isArray(config?.glossaries) ? config.glossaries : []),
     ...BUILTIN_GLOSSARIES.map((g) => ({
       ...g,
       enabled: Object.prototype.hasOwnProperty.call(enabledBuiltinMap, g.id)
@@ -180,7 +197,8 @@ export function collectActiveGlossaryEntries(config, pageUrl, matchUrlFn) {
 
   for (const g of allGlossaries) {
     if (!g.enabled) continue;
-    if (g.matches?.length && pageUrl && typeof matchUrlFn === "function") {
+    if (g.matches?.length) {
+      if (!pageUrl || typeof matchUrlFn !== "function") continue;
       if (!matchUrlFn(pageUrl, g.matches)) continue;
     }
     addList(g.entries);
@@ -189,56 +207,100 @@ export function collectActiveGlossaryEntries(config, pageUrl, matchUrlFn) {
   return entries;
 }
 
-function parseCsvTwoColumns(line) {
-  if (line.startsWith('"')) {
-    let i = 1;
-    let first = "";
-    while (i < line.length) {
-      if (line[i] === '"') {
-        if (line[i + 1] === '"') {
-          first += '"';
+function parseCsvRows(text) {
+  const input = String(text || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const rows = [];
+  let row = [];
+  let field = "";
+  let inQuotes = false;
+  let fieldStarted = false;
+  let i = 0;
+
+  while (i < input.length) {
+    const ch = input[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (input[i + 1] === '"') {
+          field += '"';
           i += 2;
           continue;
         }
+        inQuotes = false;
         i += 1;
-        break;
+        continue;
       }
-      first += line[i++];
+      field += ch;
+      i += 1;
+      continue;
     }
-    const rest = line.slice(i).trimStart();
-    if (!rest || (rest[0] !== "," && rest[0] !== "\t")) return null;
-    const rawSecond = rest.slice(1).trim();
-    const second =
-      rawSecond.startsWith('"') && rawSecond.endsWith('"') && rawSecond.length >= 2
-        ? rawSecond.slice(1, -1).replace(/""/g, '"')
-        : rawSecond;
-    return [first.trim(), second.trim()];
+
+    if (!fieldStarted && (ch === " " || ch === "\t")) {
+      // Allow tab as delimiter when row already has non-empty field; otherwise skip leading space before quote
+      if (ch === "\t" && field.length > 0) {
+        row.push(field.trim());
+        field = "";
+        fieldStarted = false;
+        i += 1;
+        continue;
+      }
+      if (ch === " " && input[i + 1] === '"') {
+        i += 1;
+        continue;
+      }
+    }
+
+    if (!fieldStarted && ch === '"') {
+      inQuotes = true;
+      fieldStarted = true;
+      i += 1;
+      continue;
+    }
+
+    if (ch === "," || ch === "\t") {
+      row.push(field.trim());
+      field = "";
+      fieldStarted = false;
+      i += 1;
+      continue;
+    }
+
+    if (ch === "\n") {
+      row.push(field.trim());
+      if (row.some((c) => c.length > 0)) rows.push(row);
+      row = [];
+      field = "";
+      fieldStarted = false;
+      i += 1;
+      continue;
+    }
+
+    field += ch;
+    fieldStarted = true;
+    i += 1;
   }
-  const sepIdx = line.search(/[,\t]/);
-  if (sepIdx <= 0) return null;
-  const first = line.slice(0, sepIdx).trim();
-  const rawSecond = line.slice(sepIdx + 1).trim();
-  const second =
-    rawSecond.startsWith('"') && rawSecond.endsWith('"') && rawSecond.length >= 2
-      ? rawSecond.slice(1, -1).replace(/""/g, '"')
-      : rawSecond;
-  return [first, second.trim()];
+
+  if (field.length > 0 || row.length > 0) {
+    row.push(field.trim());
+    if (row.some((c) => c.length > 0)) rows.push(row);
+  }
+  return rows;
 }
 
 export function parseGlossaryCsv(csvText) {
-  const lines = String(csvText || "")
-    .replace(/^\uFEFF/, "")
-    .replace(/\r\n/g, "\n")
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean);
-
+  const rows = parseCsvRows(csvText);
   const entries = [];
-  for (let i = 0; i < lines.length; i++) {
-    const parsed = parseCsvTwoColumns(lines[i]);
-    if (!parsed) continue;
-    const [source, target] = parsed;
-    if (i === 0 && /^(source|original|原文|术语)$/i.test(source)) continue;
+  for (let i = 0; i < rows.length; i++) {
+    const cols = rows[i];
+    if (!cols || cols.length < 2) continue;
+    const source = (cols[0] || "").trim();
+    const target = (cols[1] || "").trim();
+    if (
+      i === 0 &&
+      /^(source|original|src|term|原文|术语)$/i.test(source) &&
+      /^(target|translation|dst|translated|译文|翻译)$/i.test(target)
+    ) {
+      continue;
+    }
     if (source && target) entries.push({ source, target });
   }
   return entries;
@@ -263,7 +325,7 @@ export function buildUnifiedGlossaries(config) {
       quick = { id: QUICK_GLOSSARY_ID, name: QUICK_GLOSSARY_NAME, enabled: true, matches: [], entries: [] };
       existing.unshift(quick);
     }
-    const seen = new Set(quick.entries.map((e) => e.source.toLowerCase()));
+    const seen = new Set(quick.entries.map((e) => String(e?.source || "").trim().toLowerCase()));
     for (const item of legacy) {
       const k = item.source.trim().toLowerCase();
       if (!seen.has(k)) {
@@ -276,7 +338,12 @@ export function buildUnifiedGlossaries(config) {
 }
 
 export function serializeGlossaryCsv(entries) {
-  const esc = (s) => `"${String(s || "").replace(/"/g, '""')}"`;
+  const esc = (s) => {
+    let val = String(s || "");
+    // Prevent spreadsheet CSV formula injection (=, +, -, @, tab, CR)
+    if (/^[=+\-@\t\r]/.test(val)) val = `'${val}`;
+    return `"${val.replace(/"/g, '""')}"`;
+  };
   const rows = ["source,target", ...(entries || []).map((e) => `${esc(e.source)},${esc(e.target)}`)];
   return rows.join("\n");
 }

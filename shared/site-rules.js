@@ -9,6 +9,7 @@ import {
   CURATED_HAND_TUNED_RULES,
   GENERAL_RULE as CORE_GENERAL_RULE,
   globToRegExp,
+  isSafeRuleAttribute,
   matchUrlPattern,
   matchesRuleEntry,
   mergeSiteRules,
@@ -20,6 +21,7 @@ import {
 export {
   CURATED_HAND_TUNED_RULES,
   globToRegExp,
+  isSafeRuleAttribute,
   matchUrlPattern,
   matchesRuleEntry,
   mergeSiteRules,
@@ -28,7 +30,19 @@ export {
   validateSiteRules,
 };
 
-export const GENERAL_RULE = mergeSiteRules(CORE_GENERAL_RULE, EXTRACTED_GENERAL_DEFAULTS);
+// Preserve CORE_GENERAL_RULE's own mutationExcludeSelectors by appending extracted defaults
+const SAFE_EXTRACTED_DEFAULTS = EXTRACTED_GENERAL_DEFAULTS?.mutationExcludeSelectors
+  ? {
+      ...EXTRACTED_GENERAL_DEFAULTS,
+      additionalMutationExcludeSelectors: [
+        ...(EXTRACTED_GENERAL_DEFAULTS.additionalMutationExcludeSelectors || []),
+        ...EXTRACTED_GENERAL_DEFAULTS.mutationExcludeSelectors,
+      ],
+      mutationExcludeSelectors: undefined,
+    }
+  : EXTRACTED_GENERAL_DEFAULTS;
+
+export const GENERAL_RULE = mergeSiteRules(CORE_GENERAL_RULE, SAFE_EXTRACTED_DEFAULTS);
 
 export const BUILTIN_SITE_RULES = [
   ...CURATED_HAND_TUNED_RULES,

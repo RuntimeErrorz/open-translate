@@ -1,0 +1,128 @@
+/**
+ * Extension-scoped Double-Click Edit Override Store.
+ * Replaces host-page `localStorage[pathname]` (which leaked host quota, collided across query params,
+ * and was readable/writable by host JS) with a bounded LRU map in `chrome.storage.local`
+ * keyed by `origin + pathname + search + lang + hash` (with in-memory fallback for Node tests).
+ */
+
+export const EDIT_OVERRIDES_STORAGE_KEY = "bilingualFlowEditOverrides";
+const MAX_STORED_OVERRIDES = 400;
+const OVERRIDE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+
+let memCache = null; // Map<string, { value: string, at: number }>
+let loadPromise = null;
+
+function hashText(text) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x811c9dc5;
+  const s = String(text || "");
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193);
+    h2 = Math.imul(h2 ^ (ch + i), 0x01000193);
+  }
+  return `${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}`;
+}
+
+export function buildEditOverrideKey(sourceText, targetLang, href = typeof location !== "undefined" ? location.href : "") {
+  let routePart = "/";
+  try {
+    const u = new URL(href || "http://localhost/");
+    routePart = `${u.origin}${u.pathname}${u.search}`;
+  } catch {
+    routePart = String(href || "/").split("#")[0];
+  }
+  return `${routePart}|${targetLang || "zh-CN"}|${hashText(sourceText)}`;
+}
+
+async function ensureLoaded() {
+  if (memCache) return memCache;
+  if (loadPromise) return loadPromise;
+  loadPromise = (async () => {
+    const map = new Map();
+    const now = Date.now();
+    try {
+      const storage = globalThis.chrome?.storage?.local;
+      if (storage?.get) {
+        const data = await storage.get(EDIT_OVERRIDES_STORAGE_KEY);
+        const raw = data?.[EDIT_OVERRIDES_STORAGE_KEY];
+        if (raw && typeof raw === "object") {
+          for (const [k, entry] of Object.entries(raw)) {
+            if (entry && typeof entry.value === "string" && now - (entry.at || 0) <= OVERRIDE_TTL_MS) {
+              map.set(k, { value: entry.value, at: entry.at || now });
+            }
+          }
+        }
+      }
+    } catch {}
+    memCache = map;
+    return map;
+  })();
+  try {
+    return await loadPromise;
+  } finally {
+    loadPromise = null;
+  }
+}
+
+function persistMap(map) {
+  const now = Date.now();
+  for (const [k, v] of map.entries()) {
+    if (now - (v?.at || 0) > OVERRIDE_TTL_MS) map.delete(k);
+  }
+  while (map.size > MAX_STORED_OVERRIDES) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  try {
+    const storage = globalThis.chrome?.storage?.local;
+    if (storage?.set) {
+      storage.set({ [EDIT_OVERRIDES_STORAGE_KEY]: Object.fromEntries(map.entries()) }).catch?.(() => {});
+    }
+  } catch {}
+}
+
+export function preloadEditOverrides() {
+  return ensureLoaded();
+}
+
+export function loadEditOverrideSync(sourceText, targetLang, href) {
+  if (!memCache) return null;
+  const key = buildEditOverrideKey(sourceText, targetLang, href);
+  const entry = memCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - (entry.at || 0) > OVERRIDE_TTL_MS) {
+    memCache.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+export async function loadEditOverride(sourceText, targetLang, href) {
+  const map = await ensureLoaded();
+  const key = buildEditOverrideKey(sourceText, targetLang, href);
+  const entry = map.get(key);
+  if (!entry) return null;
+  if (Date.now() - (entry.at || 0) > OVERRIDE_TTL_MS) {
+    map.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+export async function saveEditOverride(sourceText, targetLang, editedText, href) {
+  const map = await ensureLoaded();
+  const key = buildEditOverrideKey(sourceText, targetLang, href);
+  if (map.has(key)) map.delete(key);
+  map.set(key, { value: String(editedText || ""), at: Date.now() });
+  persistMap(map);
+}
+
+export async function clearAllEditOverrides() {
+  memCache = new Map();
+  try {
+    const storage = globalThis.chrome?.storage?.local;
+    if (storage?.remove) await storage.remove(EDIT_OVERRIDES_STORAGE_KEY);
+  } catch {}
+}

@@ -4,15 +4,18 @@
  */
 
 const translatorPool = new Map();
+const translatorCreating = new Map();
+const MAX_POOL_SIZE = 12;
 let cachedDetector = null;
+let detectorCreating = null;
 let detectorUnavailable = false;
 
 function normalizeChromeLang(lang) {
   if (!lang || lang === "auto") return null;
-  const lower = lang.toLowerCase();
+  const lower = String(lang).trim().replaceAll("_", "-").toLowerCase();
   if (lower === "zh-cn" || lower === "zh-hans" || lower === "zh") return "zh";
-  if (lower === "zh-tw" || lower === "zh-hk" || lower === "zh-hant") return "zh-Hant";
-  return lang.split("-")[0];
+  if (lower === "zh-tw" || lower === "zh-hk" || lower === "zh-mo" || lower === "zh-hant") return "zh-Hant";
+  return lower.split("-")[0];
 }
 
 export async function detectLanguageOnDevice(text) {
@@ -20,19 +23,40 @@ export async function detectLanguageOnDevice(text) {
   if (!sample) return "en";
 
   if (!detectorUnavailable && typeof globalThis.LanguageDetector !== "undefined") {
+    let timer = null;
     try {
       if (!cachedDetector) {
-        cachedDetector = await Promise.race([
-          globalThis.LanguageDetector.create(),
-          new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 800)),
+        if (!detectorCreating) {
+          detectorCreating = globalThis.LanguageDetector.create().then(
+            (det) => {
+              cachedDetector = det;
+              detectorCreating = null;
+              return det;
+            },
+            (err) => {
+              detectorCreating = null;
+              throw err;
+            },
+          );
+        }
+        await Promise.race([
+          detectorCreating,
+          new Promise((_, rej) => {
+            timer = setTimeout(() => rej(Object.assign(new Error("timeout"), { isTimeout: true })), 800);
+          }),
         ]);
       }
-      const results = await cachedDetector.detect(sample);
-      if (results?.length && results[0].confidence >= 0.35 && results[0].detectedLanguage !== "und") {
-        return results[0].detectedLanguage;
+      if (cachedDetector) {
+        const results = await cachedDetector.detect(sample);
+        if (results?.length && results[0].confidence >= 0.35 && results[0].detectedLanguage !== "und") {
+          return results[0].detectedLanguage;
+        }
       }
-    } catch {
-      detectorUnavailable = true;
+    } catch (err) {
+      // Only mark permanently unavailable on non-timeout errors (downloads may take >800ms initially)
+      if (!err?.isTimeout) detectorUnavailable = true;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
@@ -55,38 +79,73 @@ export async function detectLanguageOnDevice(text) {
   return "en";
 }
 
-export async function translateWithChromeAI(texts, { from = "auto", to = "zh-CN" }) {
-  if (typeof globalThis.Translator === "undefined") {
-    throw new Error("当前浏览器未启用 Chrome 内置 Translator API，请改用其他翻译引擎或在 chrome://flags 启用。");
-  }
-
-  const targetLanguage = normalizeChromeLang(to) || "zh";
-  const detectedFrom =
-    from && from !== "auto"
-      ? normalizeChromeLang(from)
-      : normalizeChromeLang(await detectLanguageOnDevice(texts[0] || ""));
-  const sourceLanguage = detectedFrom || "en";
-
-  if (sourceLanguage === targetLanguage) {
-    return texts.slice();
-  }
-
+async function getOrCreateTranslator(sourceLanguage, targetLanguage) {
   const key = `${sourceLanguage}->${targetLanguage}`;
-  let instance = translatorPool.get(key);
-  if (!instance) {
+  const existing = translatorPool.get(key);
+  if (existing) {
+    // Refresh LRU order
+    translatorPool.delete(key);
+    translatorPool.set(key, existing);
+    return existing;
+  }
+  if (translatorCreating.has(key)) {
+    return translatorCreating.get(key);
+  }
+  const createPromise = (async () => {
     if (typeof globalThis.Translator.availability === "function") {
       const status = await globalThis.Translator.availability({ sourceLanguage, targetLanguage });
       if (status === "unavailable") {
         throw new Error(`Chrome 内置 AI 不支持语种对 ${sourceLanguage} -> ${targetLanguage}`);
       }
     }
-    instance = await globalThis.Translator.create({ sourceLanguage, targetLanguage });
-    translatorPool.set(key, instance);
+    const inst = await globalThis.Translator.create({ sourceLanguage, targetLanguage });
+    if (translatorPool.size >= MAX_POOL_SIZE) {
+      const oldestKey = translatorPool.keys().next().value;
+      const oldest = translatorPool.get(oldestKey);
+      translatorPool.delete(oldestKey);
+      try { oldest?.destroy?.(); } catch {}
+    }
+    translatorPool.set(key, inst);
+    return inst;
+  })();
+  translatorCreating.set(key, createPromise);
+  try {
+    return await createPromise;
+  } finally {
+    translatorCreating.delete(key);
   }
+}
+
+export async function translateWithChromeAI(texts, { from = "auto", to = "zh-CN", signal = null }) {
+  if (typeof globalThis.Translator === "undefined") {
+    throw new Error("当前浏览器未启用 Chrome 内置 Translator API，请改用其他翻译引擎或在 chrome://flags 启用。");
+  }
+
+  const targetLanguage = normalizeChromeLang(to) || "zh";
+  const explicitFrom = from && from !== "auto" ? normalizeChromeLang(from) : null;
 
   const results = [];
   for (const text of texts) {
-    results.push(await instance.translate(text));
+    if (signal?.aborted) {
+      const err = new Error("Translation cancelled");
+      err.name = "AbortError";
+      throw err;
+    }
+    const sourceLanguage =
+      explicitFrom || normalizeChromeLang(await detectLanguageOnDevice(text || "")) || "en";
+    if (sourceLanguage === targetLanguage) {
+      results.push(text);
+      continue;
+    }
+    const key = `${sourceLanguage}->${targetLanguage}`;
+    const instance = await getOrCreateTranslator(sourceLanguage, targetLanguage);
+    try {
+      results.push(await instance.translate(text));
+    } catch (err) {
+      translatorPool.delete(key);
+      try { instance?.destroy?.(); } catch {}
+      throw err;
+    }
   }
   return results;
 }

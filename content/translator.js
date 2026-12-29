@@ -17,6 +17,7 @@ import {
   resolveMergedSiteRule,
   resolveSceneProviderId,
 } from "../shared/constants.js";
+import { debugLog } from "../shared/debug.js";
 import { detectPageLanguage } from "../shared/lang.js";
 import { maskPiiText } from "../shared/pii-guard.js";
 import {
@@ -27,10 +28,10 @@ import {
   WRAPPER_CLASS,
   collectElementTextNodes,
   collectTranslatableElementsAsync,
-  countEffectiveWords,
   hasTranslationBoundaryAncestor,
   hasTranslationBoundaryDescendant,
   isAlreadyTargetLanguage,
+  isElementVisible,
   isExcludedElement,
   isInlineDisplayStyle,
   isPreLikeElement,
@@ -47,7 +48,14 @@ import {
   withStyleCache,
   yieldToHostScheduler,
 } from "./dom-walker.js";
+import {
+  loadEditOverrideSync,
+  preloadEditOverrides,
+  saveEditOverride as persistEditOverride,
+} from "./edit-store.js";
 import { applyInPlaceTextReplacement, collectCleanTextNodes, revertInPlaceTextReplacement } from "./inplace-mapper.js";
+import { clearClampTargets, collectUnlockActions, measureAncestorsBefore } from "./layout-unlocker.js";
+import { StyleManager } from "./style-manager.js";
 
 const HIDDEN_INLINE_STYLE_RE =
   /display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\.0+)?(?:\s*;|\s*$)|content-visibility\s*:\s*hidden/i;
@@ -65,31 +73,22 @@ function normalizeCompare(str) {
   return stripTags(str).replace(/\s+/g, " ").trim().toLowerCase();
 }
 
-function simpleHash(str) {
-  let h = 2166136261;
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return (h >>> 0).toString(36);
+function normalizePlainLookup(str) {
+  return String(str || "").replace(/\s+/g, " ").trim();
 }
 
-function overrideStorageKey(sourceText, targetLang) {
-  return `bf_edit:${location.pathname}:${targetLang}:${simpleHash(sourceText)}`;
-}
+const SYNC_HYDRATE_SKIP_TAGS = new Set([
+  "SCRIPT", "STYLE", "NOSCRIPT", "SVG", "G", "PATH", "MATH", "CANVAS",
+  "IFRAME", "VIDEO", "AUDIO", "IMG", "PICTURE", "INPUT", "TEXTAREA",
+  "SELECT", "OPTION", "OBJECT", "EMBED", "HEAD", "META", "LINK", "TEMPLATE",
+]);
 
 export function saveEditOverride(sourceText, targetLang, editedText) {
-  try {
-    localStorage.setItem(overrideStorageKey(sourceText, targetLang), String(editedText));
-  } catch {}
+  persistEditOverride(sourceText, targetLang, editedText);
 }
 
 export function loadEditOverride(sourceText, targetLang) {
-  try {
-    return localStorage.getItem(overrideStorageKey(sourceText, targetLang));
-  } catch {
-    return null;
-  }
+  return loadEditOverrideSync(sourceText, targetLang);
 }
 
 /**
@@ -116,14 +115,18 @@ export function applyTermHighlightsToElement(container, terms = {}) {
   const highlightedOnce = new Set();
   let count = 0;
 
+  const escapeTermRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const SKIP_HIGHLIGHT_TAGS = new Set(["CODE", "PRE", "KBD", "VAR", "SCRIPT", "STYLE", "BUTTON"]);
+
   const walk = (node) => {
     if (!node) return;
     if (node.nodeType === 1) {
+      const tag = String(node.tagName || "").toUpperCase();
       if (
         node.classList?.contains("bf-term-highlight") ||
-        node.tagName === "CODE" ||
-        node.tagName === "SCRIPT" ||
-        node.tagName === "STYLE"
+        node.classList?.contains("notranslate") ||
+        node.getAttribute?.("translate") === "no" ||
+        SKIP_HIGHLIGHT_TAGS.has(tag)
       ) {
         return;
       }
@@ -142,11 +145,18 @@ export function applyTermHighlightsToElement(container, terms = {}) {
       if (idx >= 0) {
         matched = targetStr;
       } else {
-        const lower = text.toLowerCase();
-        const srcLower = String(src).trim().toLowerCase();
-        if (srcLower.length >= 3) {
-          idx = lower.indexOf(srcLower);
-          if (idx >= 0) matched = text.slice(idx, idx + src.trim().length);
+        const srcTrim = String(src).trim();
+        if (srcTrim.length >= 3) {
+          const isAsciiWord = /^[A-Za-z0-9]/.test(srcTrim) && /[A-Za-z0-9]$/.test(srcTrim);
+          const re = new RegExp(
+            isAsciiWord ? `(?<![A-Za-z0-9_])${escapeTermRe(srcTrim)}(?![A-Za-z0-9_])` : escapeTermRe(srcTrim),
+            "i",
+          );
+          const m = re.exec(text);
+          if (m) {
+            idx = m.index;
+            matched = m[0];
+          }
         }
       }
       if (idx < 0 || !matched || !node.parentNode) continue;
@@ -155,14 +165,22 @@ export function applyTermHighlightsToElement(container, terms = {}) {
       const before = text.slice(0, idx);
       const after = text.slice(idx + matched.length);
       const inserted = [];
-      if (before) inserted.push(doc.createTextNode(before));
+      let beforeNode = null;
+      let afterNode = null;
+      if (before) {
+        beforeNode = doc.createTextNode(before);
+        inserted.push(beforeNode);
+      }
       const span = doc.createElement("span");
       span.className = "bf-term-highlight";
       span.setAttribute("data-term", String(src));
       span.title = `术语对照：${src} → ${tgt}`;
       span.textContent = matched;
       inserted.push(span);
-      if (after) inserted.push(doc.createTextNode(after));
+      if (after) {
+        afterNode = doc.createTextNode(after);
+        inserted.push(afterNode);
+      }
 
       const frag = doc.createDocumentFragment();
       for (const n of inserted) frag.appendChild(n);
@@ -170,6 +188,8 @@ export function applyTermHighlightsToElement(container, terms = {}) {
       undoOps.push({ parent, origNode: node, inserted });
       highlightedOnce.add(targetStr);
       count += 1;
+      if (beforeNode) walk(beforeNode);
+      if (afterNode) walk(afterNode);
       break;
     }
   };
@@ -205,9 +225,9 @@ export class PageTranslator {
     this._pendingResizeRecs = new Set();
     this._resizeRafId = null;
     this._cvListener = null;
-    this._sharedStyleSheet = null;
-    this._sharedStyleSheetPromise = null;
-    this.styleInjectionMode = "pending";
+    this.styleManager = new StyleManager({
+      markPluginMutation: (el) => this._markPluginMutation(el),
+    });
     this.lastWalkMs = 0;
     this.lastWalkCount = 0;
     this.skippedByPattern = 0;
@@ -224,28 +244,35 @@ export class PageTranslator {
     this.recordByEl = new Map();
     this.shadowRoots = new Set();
     this.elementCache = new WeakMap();
+    this.textCache = new Map();
+    this.plainTextCache = new Map();
+    this._minCachedPlainLen = Infinity;
+    this._maxCachedPlainLen = 0;
+    this._cachedRuleSelectorRef = null;
+    this._cachedCombinedRuleSelector = "";
+    this._syncHydrating = false;
     this.pluginMutatedNodes = new WeakMap();
     this.retranslateCounts = new WeakMap();
-    this.stylesInjected = false;
-    this.siteCssEl = null;
-    this.customGlobalCssEl = null;
-    this.globalStyleBackups = [];
-    this.backedUpGlobalStyleEls = new WeakSet();
-    this.globalAttrBackups = [];
-    this.appliedGlobalStyleSelectors = new WeakMap();
-    this.appliedGlobalAttrKeys = new WeakMap();
     this._pendingUnlockQueue = [];
     this._unlockRafId = null;
+    this._unlockMicrotaskQueued = false;
+    this._lastPruneAt = 0;
     this.generation = 0;
     this.inFlightBatches = 0;
     this.originalTitle = null;
     this.translatedTitle = null;
     this.articleContext = null;
-    this.lastTranslatedCount = 0;
-    this.lastErrorCount = 0;
     this.activeProviderUsed = null;
     this.immediateMode = false;
     this.runtimeAreaOverride = null;
+  }
+
+  get styleInjectionMode() {
+    return this.styleManager.styleInjectionMode;
+  }
+
+  get stylesInjected() {
+    return this.styleManager.stylesInjected;
   }
 
   setRemoteRules(rules = []) {
@@ -261,7 +288,7 @@ export class PageTranslator {
    */
   getPageTextSnapshot(maxChars = 3000) {
     const area = this._effectiveArea(this.config, this.siteRule);
-    const roots = resolveTranslationRoots(document, this.siteRule, area === "main" ? "main" : "main");
+    const roots = resolveTranslationRoots(document, this.siteRule, area);
     const chunks = [];
     let total = 0;
     const cap = Math.max(400, Math.min(8000, Number(maxChars) || 3000));
@@ -336,147 +363,16 @@ export class PageTranslator {
     }
   }
 
-  _canAdoptStyleSheets(target) {
-    return Boolean(
-      target &&
-        Array.isArray(target.adoptedStyleSheets) &&
-        typeof CSSStyleSheet === "function" &&
-        typeof CSSStyleSheet.prototype?.replaceSync === "function",
-    );
-  }
-
-  _adoptSharedSheet(target, sheet) {
-    if (!target || !sheet || !Array.isArray(target.adoptedStyleSheets)) return false;
-    try {
-      if (!target.adoptedStyleSheets.includes(sheet)) {
-        target.adoptedStyleSheets = [...target.adoptedStyleSheets, sheet];
-      }
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  async _loadSharedStyleSheet() {
-    if (this._sharedStyleSheet) return this._sharedStyleSheet;
-    if (this._sharedStyleSheetPromise) return this._sharedStyleSheetPromise;
-    if (typeof fetch !== "function" || typeof CSSStyleSheet !== "function" || typeof CSSStyleSheet.prototype?.replaceSync !== "function") {
-      return null;
-    }
-    const cssUrl = chrome.runtime.getURL("content/styles.css");
-    this._sharedStyleSheetPromise = fetch(cssUrl)
-      .then((res) => (res.ok ? res.text() : Promise.reject(new Error(`HTTP ${res.status}`))))
-      .then((cssText) => {
-        const sheet = new CSSStyleSheet();
-        sheet.replaceSync(cssText);
-        this._sharedStyleSheet = sheet;
-        return sheet;
-      })
-      .catch(() => null);
-    return this._sharedStyleSheetPromise;
-  }
-
   ensureStyles(targetRoot = null) {
-    const adoptTarget = targetRoot || document;
-    if (this._sharedStyleSheet && this._adoptSharedSheet(adoptTarget, this._sharedStyleSheet)) {
-      this.styleInjectionMode = "adopted";
-      if (!targetRoot) this.stylesInjected = true;
-      return;
-    }
-
-    // Prefer adoptedStyleSheets asynchronously if supported; keep <link> fallback for environments
-    // where fetch/replaceSync is unavailable (or while a non-awaited caller needs styles immediately).
-    if (this._canAdoptStyleSheets(adoptTarget) && typeof fetch === "function") {
-      this._loadSharedStyleSheet().then((sheet) => {
-        if (sheet && this._adoptSharedSheet(adoptTarget, sheet)) {
-          this.styleInjectionMode = "adopted";
-          // Remove fallback <link> if it was attached earlier
-          const existingLink = targetRoot
-            ? targetRoot.querySelector?.("#bf-translate-styles")
-            : document.getElementById("bf-translate-styles");
-          existingLink?.remove?.();
-        } else {
-          this._injectStyleLinkFallback(targetRoot);
-        }
-      });
-      if (!targetRoot) this.stylesInjected = true;
-      return;
-    }
-
-    this._injectStyleLinkFallback(targetRoot);
+    this.styleManager.ensureStyles(targetRoot, () => this.active || this.records.size > 0);
   }
 
   async ensureStylesAsync(targetRoot = null) {
-    const adoptTarget = targetRoot || document;
-    if (this._canAdoptStyleSheets(adoptTarget)) {
-      const sheet = await this._loadSharedStyleSheet();
-      if (sheet && this._adoptSharedSheet(adoptTarget, sheet)) {
-        this.styleInjectionMode = "adopted";
-        if (!targetRoot) this.stylesInjected = true;
-        return "adopted";
-      }
-    }
-    this._injectStyleLinkFallback(targetRoot);
-    return "link";
-  }
-
-  _injectStyleLinkFallback(targetRoot = null) {
-    const cssUrl = chrome.runtime.getURL("content/styles.css");
-    if (targetRoot) {
-      if (!targetRoot.querySelector?.("#bf-translate-styles")) {
-        const link = document.createElement("link");
-        link.id = "bf-translate-styles";
-        link.rel = "stylesheet";
-        link.href = cssUrl;
-        targetRoot.appendChild(link);
-      }
-      this.styleInjectionMode = "link";
-      return;
-    }
-    if (!document.getElementById("bf-translate-styles")) {
-      const link = document.createElement("link");
-      link.id = "bf-translate-styles";
-      link.rel = "stylesheet";
-      link.href = cssUrl;
-      (document.head || document.documentElement).appendChild(link);
-    }
-    this.styleInjectionMode = "link";
-    this.stylesInjected = true;
+    return this.styleManager.ensureStylesAsync(targetRoot);
   }
 
   _injectSiteCss() {
-    if (this.siteCssEl) {
-      this.siteCssEl.remove();
-      this.siteCssEl = null;
-    }
-    const rules = this.siteRule?.injectedCss;
-    if (rules?.length) {
-      const style = document.createElement("style");
-      style.id = "bf-site-rule-css";
-      style.textContent = Array.isArray(rules) ? rules.join("\n") : String(rules);
-      (document.head || document.documentElement).appendChild(style);
-      this.siteCssEl = style;
-    }
-    if (this.customGlobalCssEl) {
-      this.customGlobalCssEl.remove();
-      this.customGlobalCssEl = null;
-    }
-    if (this.config?.customGlobalCss?.trim()) {
-      const style = document.createElement("style");
-      style.id = "bf-custom-global-css";
-      style.textContent = this.config.customGlobalCss;
-      (document.head || document.documentElement).appendChild(style);
-      this.customGlobalCssEl = style;
-    }
-  }
-
-  _detachSharedSheet(target) {
-    if (!target || !this._sharedStyleSheet || !Array.isArray(target.adoptedStyleSheets)) return;
-    try {
-      if (target.adoptedStyleSheets.includes(this._sharedStyleSheet)) {
-        target.adoptedStyleSheets = target.adoptedStyleSheets.filter((s) => s !== this._sharedStyleSheet);
-      }
-    } catch {}
+    this.styleManager.injectSiteAndCustomCss(this.siteRule, this.config, this.shadowRoots);
   }
 
   _syncRecordStyleAttrs(rec, theme, mask, position) {
@@ -562,6 +458,7 @@ export class PageTranslator {
   applyDocumentState(config) {
     const prev = this.config;
     const prevSiteRule = this.siteRule;
+    const prevMode = prev ? this._effectiveMode(prev, prevSiteRule) : null;
     const prevProvider = prev ? this._effectiveProviderId(prev, prevSiteRule) : null;
     const prevArea = prev ? this._effectiveArea(prev, prevSiteRule) : null;
 
@@ -585,6 +482,7 @@ export class PageTranslator {
     const rootEl = document.documentElement;
     rootEl.setAttribute("data-bf-theme", nextTheme);
     rootEl.setAttribute("data-bf-position", config.translationPosition || "after");
+    this.styleManager.applyDocumentPolarity(document);
 
     if (config.translationMask) rootEl.setAttribute("data-bf-mask", "1");
     else rootEl.removeAttribute("data-bf-mask");
@@ -643,7 +541,7 @@ export class PageTranslator {
       this._syncAllRecordStyleAttrs();
       if (
         prev &&
-        (prev.translationMode !== nextMode || prev.translationPosition !== config.translationPosition)
+        (prevMode !== nextMode || prev.translationPosition !== config.translationPosition)
       ) {
         this._syncAllRecordsToMode(nextMode);
       }
@@ -661,26 +559,88 @@ export class PageTranslator {
     if (this.urlUnsub || typeof window === "undefined") return;
     this._lastKnownHref = location.href;
     let timer = null;
+    let pendingHref = "";
 
     const handleHrefTransition = (reason = "navigation") => {
-      if (location.href === this._lastKnownHref) return;
-      this._lastKnownHref = location.href;
+      timer = null;
+      pendingHref = "";
+      const nextHref = location.href;
+      if (nextHref === this._lastKnownHref) return;
+      const prevHref = this._lastKnownHref;
+      this._lastKnownHref = nextHref;
       this.runtimeAreaOverride = null;
-      this.onUrlChange(location.href, reason);
-      if (this.active) {
-        const cfg = this.config;
+      this.onUrlChange(nextHref, reason);
+      if (!this.active) return;
+
+      // Hash-only navigation (#anchor): never tear down or restart active translations.
+      if (prevHref.split("#")[0] === nextHref.split("#")[0]) return;
+
+      const cfg = this.config;
+      if (!cfg) return;
+
+      // Navigated onto a user-blocked URL: cleanly restore and stay off.
+      if (matchUrlPattern(nextHref, cfg.userBlockUrls)) {
         this.restore();
-        if (cfg) {
-          this.start(cfg);
-          this._scheduleSpaRescan();
+        return;
+      }
+
+      const prevRule = this.siteRule;
+      const prevArea = this._effectiveArea(cfg, prevRule);
+      const prevMode = this._effectiveMode(cfg, prevRule);
+      const prevTheme = this._effectiveTheme(cfg, prevRule);
+
+      const nextRule = this._resolveRule(cfg);
+      const nextArea = this._effectiveArea(cfg, nextRule);
+      const nextMode = this._effectiveMode(cfg, nextRule);
+      const nextTheme = this._effectiveTheme(cfg, nextRule);
+
+      // Only do a full restore + restart when the matched site rule ID or translation area changed.
+      // Staying on the same rule/area uses an incremental zero-flash transition so already-translated
+      // nodes (and newly mounted nodes already translated by MutationObserver) NEVER flash back to original!
+      if (nextRule?.id !== prevRule?.id || nextArea !== prevArea) {
+        this.restore();
+        this.start(cfg);
+        this._scheduleSpaRescan();
+        return;
+      }
+
+      this.siteRule = nextRule;
+      this.articleContext = null;
+      this._pruneDisconnectedRecords(true);
+
+      if (nextMode !== prevMode) this.setMode(nextMode);
+      if (nextTheme !== prevTheme) this.setTheme(nextTheme);
+      this._injectSiteCss();
+      this._notifyStats();
+
+      if (this.siteRule?.isTranslateTitle !== false) {
+        const curTitle = document.title || "";
+        const isOurTitle =
+          this.translatedTitle &&
+          (curTitle === this.translatedTitle ||
+            curTitle === `${this.translatedTitle} | ${this.originalTitle}`);
+        if (!isOurTitle) {
+          this.originalTitle = null;
+          this.translatedTitle = null;
+          this._translatePageTitle(this.generation);
         }
       }
+
+      this._rescanActivePage(this.generation);
+      this._scheduleSpaRescan();
     };
 
     const notifyIfChanged = (ev) => {
+      const curHref = location.href;
+      if (curHref === this._lastKnownHref) return;
+      // Do NOT clear/starve an already-scheduled timer for the SAME pending URL;
+      // busy SPAs (e.g. X.com) stream DOM mutations for 500ms+ after pushState/popstate.
+      if (timer && pendingHref === curHref) return;
       const reason = ev?.detail?.method || ev?.type || "navigation";
       clearTimeout(timer);
-      timer = setTimeout(() => handleHrefTransition(reason), 200);
+      pendingHref = curHref;
+      const delay = reason === "popstate" || reason === "navigatesuccess" ? 40 : 80;
+      timer = setTimeout(() => handleHrefTransition(reason), delay);
     };
     this._notifyUrlChange = notifyIfChanged;
 
@@ -696,11 +656,22 @@ export class PageTranslator {
       }
     }
 
+    let pendingNavType = null;
+    const onNavigate = (ev) => {
+      pendingNavType = ev?.navigationType === "replace" ? "replaceState" : ev?.navigationType || null;
+    };
+    const onNavigateSuccess = () => {
+      const reason = pendingNavType || "navigatesuccess";
+      pendingNavType = null;
+      notifyIfChanged({ type: reason });
+    };
+
     window.addEventListener("bf:urlchange", notifyIfChanged);
     window.addEventListener("popstate", notifyIfChanged);
     window.addEventListener("hashchange", notifyIfChanged);
     const navApi = typeof window.navigation?.addEventListener === "function" ? window.navigation : null;
-    navApi?.addEventListener("navigatesuccess", notifyIfChanged);
+    navApi?.addEventListener("navigate", onNavigate);
+    navApi?.addEventListener("navigatesuccess", onNavigateSuccess);
     this.urlUnsub = () => {
       clearTimeout(timer);
       clearTimeout(this.spaRescanTimer);
@@ -708,7 +679,8 @@ export class PageTranslator {
       window.removeEventListener("bf:urlchange", notifyIfChanged);
       window.removeEventListener("popstate", notifyIfChanged);
       window.removeEventListener("hashchange", notifyIfChanged);
-      navApi?.removeEventListener("navigatesuccess", notifyIfChanged);
+      navApi?.removeEventListener("navigate", onNavigate);
+      navApi?.removeEventListener("navigatesuccess", onNavigateSuccess);
     };
   }
 
@@ -762,22 +734,23 @@ export class PageTranslator {
   }
 
   async start(config, { immediateToEnd = false, articleContext = null } = {}) {
+    if (this.active) this.restore();
+    this.generation += 1;
+    const gen = this.generation;
     this.config = config;
     this.siteRule = this._resolveRule(config);
     this.immediateMode = Boolean(immediateToEnd || config.translateToPageEndImmediately);
-    await this.ensureStylesAsync();
-    this._injectSiteCss();
+    debugLog(config, "translator", "start", { url: location.href, siteRule: this.siteRule?.id, immediateMode: this.immediateMode });
+    await Promise.all([this.ensureStylesAsync(), preloadEditOverrides()]);
+    if (gen !== this.generation) return;
     this._installSpaUrlListener();
 
-    this.generation += 1;
-    const gen = this.generation;
     this.articleContext = articleContext || null;
     this.activeProviderUsed = this._effectiveProviderId(config, this.siteRule);
     this.active = true;
     this.skippedByPattern = 0;
 
-    const effectiveMode = this._effectiveMode(config, this.siteRule);
-    this.applyDocumentState({ ...config, translationMode: effectiveMode });
+    this.applyDocumentState(config);
     this._notifyStats();
 
     if (this.siteRule?.isTranslateTitle !== false) {
@@ -824,7 +797,7 @@ export class PageTranslator {
         checkContentVisibilityAuto: !this.immediateMode,
       });
       if (gen !== this.generation || !this.active) return;
-      allCollected.push(...elements);
+      for (const item of elements) allCollected.push(item);
     }
     this.lastWalkMs = Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - walkStart);
     this.lastWalkCount = allCollected.length;
@@ -908,7 +881,7 @@ export class PageTranslator {
           lineBreakMaxTextCount: (config || this.config).lineBreakMaxTextCount || 0,
         },
       );
-      remaining.push(...elements);
+      for (const item of elements) remaining.push(item);
     }
     for (const el of this.trackedElements) {
       if (el.isConnected && !el.hasAttribute(WALKED_ATTR)) remaining.push(el);
@@ -941,6 +914,7 @@ export class PageTranslator {
       this._unlockRafId = null;
     }
     this._pendingUnlockQueue = [];
+    this._unlockMicrotaskQueued = false;
     this.pendingQueue = [];
     for (const port of this.activePorts) {
       try {
@@ -986,7 +960,7 @@ export class PageTranslator {
       if (!r?.querySelectorAll) return;
       r.querySelectorAll(`.${WRAPPER_CLASS}`).forEach((w) => w.remove());
       unwrapInlineRuns(r);
-      r.querySelectorAll(`[${WALKED_ATTR}], [${QUEUED_ATTR}], [${TRANSLATED_ATTR}], [data-bf-translation-only], [data-bf-editing], [data-bf-clamp-unlocked], [data-bf-height-unlocked], [data-bf-nowrap-unlocked]`).forEach((el) => {
+      r.querySelectorAll(`[${WALKED_ATTR}], [${QUEUED_ATTR}], [${TRANSLATED_ATTR}], [data-bf-translation-only], [data-bf-editing], [data-bf-clamp-unlocked], [data-bf-height-unlocked], [data-bf-nowrap-unlocked], [data-bf-theme], [data-bf-position], [data-bf-mask]`).forEach((el) => {
         el.removeAttribute(WALKED_ATTR);
         el.removeAttribute(QUEUED_ATTR);
         el.removeAttribute(TRANSLATED_ATTR);
@@ -995,45 +969,31 @@ export class PageTranslator {
         el.removeAttribute("data-bf-clamp-unlocked");
         el.removeAttribute("data-bf-height-unlocked");
         el.removeAttribute("data-bf-nowrap-unlocked");
+        el.removeAttribute("data-bf-theme");
+        el.removeAttribute("data-bf-position");
+        el.removeAttribute("data-bf-mask");
       });
     };
     cleanRoot(document);
     for (const sr of this.shadowRoots) cleanRoot(sr);
-    try {
-      document.querySelectorAll("*").forEach((node) => {
-        if (node.shadowRoot && node.id !== "bilingual-flow-shadow-host") {
-          cleanRoot(node.shadowRoot);
-        }
-      });
-    } catch {}
 
-    this._revertGlobalRuleAdjustments();
-
-    if (this.siteCssEl) {
-      this.siteCssEl.remove();
-      this.siteCssEl = null;
-    }
-    if (this.customGlobalCssEl) {
-      this.customGlobalCssEl.remove();
-      this.customGlobalCssEl = null;
-    }
-    // Detach shared adoptedStyleSheets cleanly on restore() (zero lingering extension sheets)
-    this._detachSharedSheet(document);
-    for (const sr of this.shadowRoots) this._detachSharedSheet(sr);
-    this.stylesInjected = false;
-    document.getElementById("bf-translate-styles")?.remove();
-    for (const sr of this.shadowRoots) sr.querySelector?.("#bf-translate-styles")?.remove();
+    this.styleManager.restoreAll(this.shadowRoots);
     this.shadowRoots.clear();
 
     if (this.originalTitle !== null && this.translatedTitle !== null) {
-      document.title = this.originalTitle;
+      const curTitle = document.title;
+      if (
+        curTitle === this.translatedTitle ||
+        curTitle === `${this.translatedTitle} | ${this.originalTitle}` ||
+        curTitle === `${this.originalTitle} | ${this.translatedTitle}`
+      ) {
+        document.title = this.originalTitle;
+      }
     }
     this.originalTitle = null;
     this.translatedTitle = null;
     this.trackedElements.clear();
     this.retranslateCounts = new WeakMap();
-    document.documentElement.removeAttribute("data-bf-state");
-    document.documentElement.removeAttribute("data-bf-mask");
     this._notifyStats();
   }
 
@@ -1083,7 +1043,13 @@ export class PageTranslator {
     this.siteRule = this._resolveRule(config);
     const filterOpts = this._ruleFilterOpts();
     if (!el || isExcludedElement(el, filterOpts.excludeSelectors, filterOpts.stayOriginalSelectors, filterOpts)) return;
+    await preloadEditOverrides();
     this.ensureStyles();
+    const rn = el.getRootNode?.();
+    if (rn && rn.host && rn !== document) {
+      this._registerShadowRoot(rn);
+    }
+    this.styleManager.applyDocumentPolarity(document);
     document.documentElement.setAttribute("data-bf-theme", this._effectiveTheme(config, this.siteRule));
 
     const existing = this.recordByEl.get(el);
@@ -1121,156 +1087,33 @@ export class PageTranslator {
   }
 
   _clearClampTargets(rec) {
-    if (rec?.clampTargets?.length) {
-      for (const item of rec.clampTargets) {
-        if (item?.el?.isConnected) {
-          item.el.removeAttribute(item.attr);
-        } else if (item?.isConnected) {
-          item.removeAttribute("data-bf-clamp-unlocked");
-          item.removeAttribute("data-bf-height-unlocked");
-          item.removeAttribute("data-bf-nowrap-unlocked");
-        }
-      }
-      rec.clampTargets = null;
-    }
-    if (rec?.el?.isConnected) {
-      rec.el.removeAttribute("data-bf-clamp-unlocked");
-      rec.el.removeAttribute("data-bf-height-unlocked");
-      rec.el.removeAttribute("data-bf-nowrap-unlocked");
-    }
+    clearClampTargets(rec);
   }
 
   _measureAncestorsBefore(el, styleCache = null) {
-    const metrics = new Map();
-    if (!el || typeof getComputedStyle !== "function") return metrics;
-    if (this.siteRule?.mixedMode?.enable === false) return metrics;
-    const stopTags = new Set(["BODY", "HTML", "MAIN", "NAV", "ASIDE", "HEADER", "FOOTER"]);
-    let cur = el;
-    for (let depth = 0; depth < 5 && cur && cur.nodeType === 1 && !stopTags.has(cur.tagName); depth++) {
-      try {
-        let cs = styleCache ? styleCache.get(cur) : null;
-        if (!cs) {
-          cs = getComputedStyle(cur);
-          if (styleCache && cs) styleCache.set(cur, cs);
-        }
-        const clampRaw = cs.webkitLineClamp || cs.lineClamp || "";
-        const clamped = Boolean(
-          clampRaw && clampRaw !== "none" && clampRaw !== "unset" && clampRaw !== "normal" && clampRaw !== "initial",
-        );
-        const overflowClippedCss =
-          cs.overflowY === "hidden" || cs.overflowY === "clip" || cs.overflow === "hidden" || cs.overflow === "clip";
-        const nowrapClippedCss =
-          cs.whiteSpace === "nowrap" &&
-          (cs.textOverflow === "ellipsis" ||
-            cs.textOverflow === "clip" ||
-            cs.overflowX === "hidden" ||
-            cs.overflowX === "clip" ||
-            overflowClippedCss);
-        // Only force layout reads when CSS clipping/clamping properties actually exist
-        if (clamped || overflowClippedCss || nowrapClippedCss) {
-          const beforeClientHeight = cur.clientHeight;
-          const beforeScrollHeight = cur.scrollHeight;
-          const beforeClientWidth = cur.clientWidth;
-          const beforeScrollWidth = cur.scrollWidth;
-          const hadOverflow =
-            (clamped || overflowClippedCss) && beforeClientHeight > 0 && beforeScrollHeight > beforeClientHeight + 2;
-          const hadHorizOverflow =
-            nowrapClippedCss && beforeClientWidth > 0 && beforeScrollWidth > beforeClientWidth + 2;
-          metrics.set(cur, {
-            clamped,
-            overflowClippedCss,
-            nowrapClippedCss,
-            hadOverflow,
-            hadHorizOverflow,
-            beforeClientHeight,
-            beforeScrollHeight,
-            beforeClientWidth,
-            beforeScrollWidth,
-            position: cs.position || "",
-          });
-        }
-      } catch {}
-      const next = cur.parentElement;
-      if (next) {
-        cur = next;
-      } else {
-        const rn = cur.getRootNode?.();
-        cur = rn?.host && rn.host.nodeType === 1 ? rn.host : null;
-      }
-    }
-    return metrics;
+    return measureAncestorsBefore(el, this.siteRule, styleCache);
   }
 
   _collectUnlockActions(mode, beforeMetrics, rec = null) {
-    const actions = [];
-    if (!beforeMetrics?.size || typeof getComputedStyle !== "function") return actions;
-    if (this.siteRule?.mixedMode?.enable === false) return actions;
-    const wrapperRect =
-      mode === "dual" && rec?.wrapper?.isConnected && typeof rec.wrapper.getBoundingClientRect === "function"
-        ? rec.wrapper.getBoundingClientRect()
-        : null;
-    for (const [cur, info] of beforeMetrics.entries()) {
-      if (!cur?.isConnected) continue;
-      if (info.clamped) {
-        const shouldUnlockClamp =
-          mode === "dual" ||
-          (!info.hadOverflow && cur.clientHeight > 0 && cur.scrollHeight > cur.clientHeight + 2);
-        if (shouldUnlockClamp) {
-          actions.push({ el: cur, attr: "data-bf-clamp-unlocked" });
-        }
-      }
-      if (
-        info.nowrapClippedCss &&
-        (mode === "dual" || !info.hadHorizOverflow) &&
-        cur.clientWidth >= 24 &&
-        cur.clientWidth <= 900 &&
-        cur.scrollWidth > cur.clientWidth + 2 &&
-        !cur.closest?.("pre, code")
-      ) {
-        actions.push({ el: cur, attr: "data-bf-nowrap-unlocked" });
-      }
-      if (
-        info.overflowClippedCss &&
-        cur.clientHeight > 0 &&
-        cur.clientHeight <= 260 &&
-        !(info.position === "absolute" && cur.clientWidth < 40) &&
-        !cur.querySelector?.("video, canvas, iframe")
-      ) {
-        const newlyOverflowed = !info.hadOverflow && cur.scrollHeight > cur.clientHeight + 2;
-        const grewFurtherInDual =
-          mode === "dual" &&
-          cur.scrollHeight > Math.max(cur.clientHeight, info.beforeScrollHeight || 0) + 4;
-        const wrapperClippedBelow = Boolean(
-          wrapperRect &&
-            wrapperRect.height > 0 &&
-            cur.scrollHeight > cur.clientHeight + 2 &&
-            typeof cur.getBoundingClientRect === "function" &&
-            wrapperRect.bottom > cur.getBoundingClientRect().bottom + 2,
-        );
-        if (newlyOverflowed || grewFurtherInDual || wrapperClippedBelow) {
-          actions.push({ el: cur, attr: "data-bf-height-unlocked" });
-        }
-      }
-    }
-    return actions;
-  }
-
-  _unlockTruncatedAncestors(rec, mode, beforeMetrics) {
-    const actions = this._collectUnlockActions(mode, beforeMetrics, rec);
-    if (!actions.length) return;
-    for (const item of actions) item.el.setAttribute(item.attr, "1");
-    rec.clampTargets = actions;
+    return collectUnlockActions(mode, beforeMetrics, this.siteRule, rec);
   }
 
   _markPluginMutation(el) {
     if (!el || typeof el !== "object") return;
     const prev = this.pluginMutatedNodes.get(el) || 0;
     this.pluginMutatedNodes.set(el, prev + 1);
-    setTimeout(() => {
+    const release = () => {
       const cur = this.pluginMutatedNodes.get(el) || 0;
       if (cur <= 1) this.pluginMutatedNodes.delete(el);
       else this.pluginMutatedNodes.set(el, cur - 1);
-    }, 0);
+    };
+    // Release after 2 microtasks (AFTER MutationObserver observes our synchronous write in microtask #1,
+    // but BEFORE any React 18+ MessageChannel / rAF / setTimeout host commit task can run).
+    if (typeof queueMicrotask === "function") {
+      queueMicrotask(() => queueMicrotask(release));
+    } else {
+      setTimeout(release, 0);
+    }
   }
 
   _isPluginMutation(node) {
@@ -1318,27 +1161,7 @@ export class PageTranslator {
       rec.preFormattedAdded = false;
     }
     if (rec.inPlaceBackup) {
-      for (const item of rec.inPlaceBackup.items || []) {
-        // Restore only nodes that still hold our translated string; never clobber fresh host-mutated text!
-        if (item.node?.isConnected && item.node.nodeValue === item.mapped) {
-          item.node.nodeValue = item.original;
-        }
-      }
-      for (const h of rec.inPlaceBackup.hiddenOriginals || []) {
-        if (h.el?.isConnected && h.el.style) {
-          h.el.style.display = h.prevDisplay;
-        }
-      }
-      if (rec.inPlaceBackup.fallbackWrapper?.isConnected) {
-        rec.inPlaceBackup.fallbackWrapper.remove();
-      }
-      if (rec.el?.isConnected) {
-        if (rec.inPlaceBackup.prevLang === null) rec.el.removeAttribute("lang");
-        else rec.el.setAttribute("lang", rec.inPlaceBackup.prevLang);
-        if (rec.inPlaceBackup.addedTranslationOnlyAttr) {
-          rec.el.removeAttribute("data-bf-translation-only");
-        }
-      }
+      revertInPlaceTextReplacement(rec.el, rec.inPlaceBackup, { preserveHostMutations: true });
       rec.inPlaceBackup = null;
     }
     if (rec.wrapper?.isConnected) {
@@ -1352,17 +1175,57 @@ export class PageTranslator {
       rec.el.removeAttribute(TRANSLATED_ATTR);
       rec.el.removeAttribute("data-bf-translation-only");
       rec.el.removeAttribute("data-bf-editing");
+      rec.el.removeAttribute("data-bf-theme");
+      rec.el.removeAttribute("data-bf-position");
+      rec.el.removeAttribute("data-bf-mask");
     }
     this.records.delete(rec);
     if (rec.el) {
+      this.resizeObserver?.unobserve?.(rec.el);
+      this._observedResizeTargets.delete(rec.el);
       if (this.recordByEl.get(rec.el) === rec) this.recordByEl.delete(rec.el);
       this.trackedElements.delete(rec.el);
       this.elementCache.delete(rec.el);
     }
   }
 
+  _pruneDisconnectedRecords(force = false) {
+    const now = Date.now();
+    if (!force && (this.records.size < 300 || now - this._lastPruneAt < 5000)) return;
+    this._lastPruneAt = now;
+    for (const rec of Array.from(this.records)) {
+      if (!rec.el?.isConnected) {
+        this.resizeObserver?.unobserve?.(rec.el);
+        this.deferredIo?.unobserve?.(rec.el);
+        this.io?.unobserve?.(rec.el);
+        this._observedResizeTargets.delete(rec.el);
+        this.records.delete(rec);
+        if (this.recordByEl.get(rec.el) === rec) this.recordByEl.delete(rec.el);
+        this.trackedElements.delete(rec.el);
+      }
+    }
+    for (const el of Array.from(this.trackedElements)) {
+      if (!el?.isConnected) {
+        this.io?.unobserve?.(el);
+        this.trackedElements.delete(el);
+      }
+    }
+    if (force && this.pendingQueue.length) {
+      this.pendingQueue = this.pendingQueue.filter((rec) => rec?.el?.isConnected);
+    }
+    if (force && this.shadowRoots.size) {
+      for (const sr of Array.from(this.shadowRoots)) {
+        if (sr?.host && !sr.host.isConnected) this.shadowRoots.delete(sr);
+      }
+    }
+  }
+
   _revertRecord(rec) {
-    if (rec?.el) this._markPluginMutation(rec.el);
+    if (rec?.el) {
+      this._markPluginMutation(rec.el);
+      this.resizeObserver?.unobserve?.(rec.el);
+      this._observedResizeTargets.delete(rec.el);
+    }
     if (rec.undoHighlights) {
       rec.undoHighlights();
       rec.undoHighlights = null;
@@ -1386,6 +1249,9 @@ export class PageTranslator {
       rec.el.removeAttribute(TRANSLATED_ATTR);
       rec.el.removeAttribute("data-bf-translation-only");
       rec.el.removeAttribute("data-bf-editing");
+      rec.el.removeAttribute("data-bf-theme");
+      rec.el.removeAttribute("data-bf-position");
+      rec.el.removeAttribute("data-bf-mask");
     }
   }
 
@@ -1396,11 +1262,14 @@ export class PageTranslator {
       excludeSelectors: isWholePage
         ? this.siteRule?.coreExcludeSelectors || this.siteRule?.excludeSelectors || []
         : this.siteRule?.excludeSelectors || [],
+      excludeSelectorsRegexes: isWholePage ? [] : this.siteRule?.excludeSelectorsRegexes || [],
       stayOriginalSelectors: this.siteRule?.stayOriginalSelectors || [],
       extraInlineSelectors: this.siteRule?.extraInlineSelectors || [],
       extraBlockSelectors: this.siteRule?.extraBlockSelectors || [],
       ignoreRichSelectors: this.siteRule?.ignoreRichSelectors || [],
       stayOriginalTags: this.siteRule?.stayOriginalTags || [],
+      removeStayOriginalTags: this.siteRule?.removeStayOriginalTags || [],
+      skipIgnoreSelectors: this.siteRule?.skipIgnoreSelectors || [],
       allowNotranslate: Boolean(this.siteRule?.allowNotranslate),
       includeSelectors: !isWholePage ? this.siteRule?.selectors || [] : [],
     };
@@ -1420,16 +1289,17 @@ export class PageTranslator {
       targetEl.focus();
 
       const commit = () => {
+        targetEl.removeEventListener("blur", commit);
+        targetEl.removeEventListener("keydown", onKey);
         targetEl.removeAttribute("contenteditable");
         targetEl.removeAttribute("data-bf-editing");
         const nextText = (targetEl.textContent || "").trim();
         if (nextText) {
           rec.translated = nextText;
           this.elementCache.set(rec.el, { key: rec.cacheKey, translated: nextText });
+          this._putTextCache(rec.cacheKey, nextText, rec.rawTextNorm || rec.text, rec.el);
           saveEditOverride(rec.text, rec.targetLang, nextText);
         }
-        targetEl.removeEventListener("blur", commit);
-        targetEl.removeEventListener("keydown", onKey);
       };
 
       const onKey = (kev) => {
@@ -1438,11 +1308,16 @@ export class PageTranslator {
           commit();
         } else if (kev.key === "Escape") {
           kev.preventDefault();
-          targetEl.textContent = stripTags(rec.translated);
-          targetEl.removeAttribute("contenteditable");
-          targetEl.removeAttribute("data-bf-editing");
           targetEl.removeEventListener("blur", commit);
           targetEl.removeEventListener("keydown", onKey);
+          targetEl.removeAttribute("contenteditable");
+          targetEl.removeAttribute("data-bf-editing");
+          targetEl.textContent = "";
+          if (rec.tagMap?.length > 0) {
+            targetEl.appendChild(renderTranslatedIntoFragment(rec.translated, rec.tagMap));
+          } else {
+            targetEl.textContent = stripTags(rec.translated);
+          }
         }
       };
 
@@ -1451,12 +1326,13 @@ export class PageTranslator {
     });
   }
 
-  _measureSourceLeafTypography(el) {
+  _measureSourceLeafTypography(el, { skipLayoutReads = false } = {}) {
     try {
       if (typeof getComputedStyle !== "function") return null;
       const nodes = collectElementTextNodes(el, {
         ...this._ruleFilterOpts(),
         checkVisibility: el.isConnected !== false,
+        skipLayoutReads,
       });
       const first = nodes.find((n) => (n.textContent || "").trim().length > 0);
       const leaf = first?.parentElement || el;
@@ -1537,10 +1413,16 @@ export class PageTranslator {
           continue;
         }
         // Only re-evaluate unlock constraints when horizontal width actually changed (e.g. viewport resize).
-        // Ignore the initial observe callback and vertical height growth caused by our own height-unlock!
+        // Seed initial post-unlock width on the first callback so applying data-bf-nowrap-unlocked never triggers
+        // a spurious 1-frame unlock -> relock -> unlock flash.
         const nextWidth = Math.round(
-          entry.contentRect?.width ?? entry.target.getBoundingClientRect?.().width ?? meta.lastWidth,
+          entry.contentRect?.width ?? entry.target.getBoundingClientRect?.().width ?? (meta.lastWidth ?? 0),
         );
+        if (!meta.initialized) {
+          meta.initialized = true;
+          meta.lastWidth = nextWidth;
+          continue;
+        }
         if (Math.abs(nextWidth - meta.lastWidth) <= 2) continue;
         meta.lastWidth = nextWidth;
         this._pendingResizeRecs.add(meta.rec);
@@ -1602,7 +1484,7 @@ export class PageTranslator {
     document.addEventListener("contentvisibilityautostatechange", this._cvListener, { capture: true });
   }
 
-  _applyRecordsBatch(items, { useCachedBeforeMetrics = true, forceMount = false } = {}) {
+  _applyRecordsBatch(items, { useCachedBeforeMetrics = true, forceMount = false, skipLayoutReads = false } = {}) {
     if (!items?.length) return;
     const allActive = items.filter((it) => it?.rec?.el?.isConnected && it.rec.translated);
     if (!allActive.length) return;
@@ -1617,6 +1499,10 @@ export class PageTranslator {
           it.rec.deferred = false;
           immediateItems.push(it);
         } else {
+          if (it.rec.inPlaceBackup) {
+            revertInPlaceTextReplacement(it.rec.el, it.rec.inPlaceBackup);
+            it.rec.inPlaceBackup = null;
+          }
           if (it.rec.wrapper?.isConnected) {
             it.rec.wrapper.remove();
             it.rec.wrapper = null;
@@ -1665,14 +1551,20 @@ export class PageTranslator {
           checkVisibility: true,
           excludeSelectors: filterOpts.excludeSelectors || [],
           stayOriginalSelectors: filterOpts.stayOriginalSelectors || [],
+          skipLayoutReads,
         }
       : null;
     const measured = withStyleCache(() =>
       activeItems.map((it) => {
+        if (it.mode !== "translation" && it.rec.sourceTypography === undefined) {
+          it.rec.sourceTypography = this._measureSourceLeafTypography(it.rec.el, { skipLayoutReads });
+        }
         const beforeMetrics =
           useCachedBeforeMetrics && it.rec.beforeMetrics
             ? it.rec.beforeMetrics
-            : this._measureAncestorsBefore(it.rec.el, styleCache);
+            : skipLayoutReads && it.mode === "translation"
+              ? new Map()
+              : this._measureAncestorsBefore(it.rec.el, styleCache);
         const precollectedSourceNodes =
           it.mode === "translation" && it.rec.el?.isConnected
             ? collectCleanTextNodes(it.rec.el, {
@@ -1705,7 +1597,9 @@ export class PageTranslator {
           rec.preLines ? [] : rec.tagMap,
           rec.targetLang,
           document,
-          precollectedSourceNodes ? { ...filterOpts, precollectedSourceNodes } : filterOpts,
+          precollectedSourceNodes
+            ? { ...filterOpts, skipLayoutReads, precollectedSourceNodes }
+            : { ...filterOpts, skipLayoutReads },
         );
         if (rec.preLines && rec.el?.classList && !rec.el.classList.contains("bf-preformatted")) {
           rec.el.classList.add("bf-preformatted");
@@ -1774,14 +1668,26 @@ export class PageTranslator {
       } else {
         const inlineWrap = document.createElement("font");
         inlineWrap.className = "bf-translate-inline-wrapper";
+        const rawPrefix = this.siteRule?.wrapperPrefix;
+        const rawSuffix = this.siteRule?.wrapperSuffix;
+        const prefixText =
+          rawPrefix === undefined || rawPrefix === null || rawPrefix === "smart"
+            ? " "
+            : String(rawPrefix);
+        const suffixText =
+          rawSuffix === undefined || rawSuffix === null || rawSuffix === "smart"
+            ? ""
+            : String(rawSuffix);
         if (putBefore) {
+          if (prefixText && prefixText !== " ") inlineWrap.appendChild(document.createTextNode(prefixText));
           inlineWrap.appendChild(inner);
-          inlineWrap.appendChild(document.createTextNode(" "));
+          inlineWrap.appendChild(document.createTextNode(suffixText || " "));
           wrapper.appendChild(inlineWrap);
           rec.el.insertBefore(wrapper, rec.el.firstChild);
         } else {
-          inlineWrap.appendChild(document.createTextNode(" "));
+          if (prefixText) inlineWrap.appendChild(document.createTextNode(prefixText));
           inlineWrap.appendChild(inner);
+          if (suffixText) inlineWrap.appendChild(document.createTextNode(suffixText));
           wrapper.appendChild(inlineWrap);
           rec.el.appendChild(wrapper);
         }
@@ -1797,36 +1703,29 @@ export class PageTranslator {
       );
     }
 
-    // Phase D: coalesce clipped-ancestor overflow checks into one rAF layout pass
-    // (avoids forcing full-document :has() style recalc + layout on every arriving batch)
+    // Phase D: coalesce clipped-ancestor overflow checks via microtask before the browser paints,
+    // eliminating the 1-frame clipped -> snapped-open visual flash while still batching multi-record updates.
     const clippedItems = measured.filter((m) => m.beforeMetrics?.size > 0);
     if (clippedItems.length) {
-      if (typeof requestAnimationFrame === "function") {
-        const gen = this.generation;
-        for (const { rec, mode, beforeMetrics } of clippedItems) {
-          this._pendingUnlockQueue.push({
-            rec,
-            mode: mode === "translation" ? "translation" : "dual",
-            beforeMetrics,
-            gen,
-          });
-        }
-        if (this._unlockRafId === null) {
-          this._unlockRafId = requestAnimationFrame(() => {
-            this._unlockRafId = null;
+      const gen = this.generation;
+      for (const { rec, mode, beforeMetrics } of clippedItems) {
+        this._pendingUnlockQueue.push({
+          rec,
+          mode: mode === "translation" ? "translation" : "dual",
+          beforeMetrics,
+          gen,
+        });
+      }
+      if (typeof queueMicrotask === "function") {
+        if (!this._unlockMicrotaskQueued) {
+          this._unlockMicrotaskQueued = true;
+          queueMicrotask(() => {
+            this._unlockMicrotaskQueued = false;
             this._flushPendingUnlocks();
           });
         }
       } else {
-        const unlockBatch = [];
-        for (const { rec, mode, beforeMetrics } of clippedItems) {
-          const actions = this._collectUnlockActions(mode === "translation" ? "translation" : "dual", beforeMetrics, rec);
-          if (actions.length) unlockBatch.push({ rec, actions });
-        }
-        for (const { rec, actions } of unlockBatch) {
-          for (const item of actions) item.el.setAttribute(item.attr, "1");
-          rec.clampTargets = actions;
-        }
+        this._flushPendingUnlocks();
       }
     }
 
@@ -1840,18 +1739,22 @@ export class PageTranslator {
     if (!this._pendingUnlockQueue.length) return;
     const queue = this._pendingUnlockQueue;
     this._pendingUnlockQueue = [];
+    // Phase 1: Pure DOM reads (collect unlock actions + current widths before mutating any attribute)
     const unlockBatch = [];
     for (const { rec, mode, beforeMetrics, gen } of queue) {
-      if (!this.active || gen !== this.generation || !rec?.el?.isConnected) continue;
+      if ((!this.active && !this.recordByEl.has(rec?.el)) || gen !== this.generation || !rec?.el?.isConnected) continue;
       const actions = this._collectUnlockActions(mode, beforeMetrics, rec);
-      if (actions.length) unlockBatch.push({ rec, actions });
+      if (actions.length) {
+        const needsObserve = Boolean(this.resizeObserver && !this._observedResizeTargets.has(rec.el));
+        unlockBatch.push({ rec, actions, needsObserve });
+      }
     }
-    for (const { rec, actions } of unlockBatch) {
+    // Phase 2: Pure DOM writes (eliminates interleaved read/write layout thrashing)
+    for (const { rec, actions, needsObserve } of unlockBatch) {
       for (const item of actions) item.el.setAttribute(item.attr, "1");
       rec.clampTargets = actions;
-      if (this.resizeObserver && rec.el?.isConnected && !this._observedResizeTargets.has(rec.el)) {
-        const lastWidth = Math.round(rec.el.getBoundingClientRect?.().width ?? 0);
-        this._observedResizeTargets.set(rec.el, { rec, lastWidth });
+      if (needsObserve && rec.el?.isConnected) {
+        this._observedResizeTargets.set(rec.el, { rec, lastWidth: null, initialized: false });
         this.resizeObserver.observe(rec.el);
       }
     }
@@ -1873,6 +1776,7 @@ export class PageTranslator {
         texts: [raw],
         providerId: this._effectiveProviderId(this.config, this.siteRule),
         pageUrl: location.href,
+        siteRuleGlossaries: this.siteRule?.glossaries || [],
       });
       if (gen !== this.generation || !this.active) return;
       const t = (res?.translations?.[0] || "").trim();
@@ -1947,10 +1851,17 @@ export class PageTranslator {
       return false;
     };
 
+    let flushingMutations = false;
     const flushMutations = async () => {
-      this.moTimer = null;
+      if (this.moTimer) {
+        clearTimeout(this.moTimer);
+        this.moTimer = null;
+      }
       this.moFirstQueuedAt = 0;
+      if (flushingMutations) return;
       if (!this.active || moGen !== this.generation) return;
+      flushingMutations = true;
+      try {
       await yieldToHostScheduler("background", 150);
       if (!this.active || moGen !== this.generation) return;
       const rawSnapshot = Array.from(addedNodes);
@@ -1978,11 +1889,12 @@ export class PageTranslator {
         const liveNorm = normalizeCompare(this._readLiveElementText(dirtyEl));
         const expectedTrans = normalizeCompare(rec.translated);
         const expectedOrig = normalizeCompare(rec.text);
+        const isTranslationOnly = Boolean(rec.inPlaceBackup);
         if (
           !liveNorm ||
           (rec.appliedLiveNorm && liveNorm === rec.appliedLiveNorm) ||
           liveNorm === expectedTrans ||
-          liveNorm === expectedOrig
+          (!isTranslationOnly && liveNorm === expectedOrig)
         ) {
           continue;
         }
@@ -1998,7 +1910,7 @@ export class PageTranslator {
               this._stableDirtyTimers.delete(dirtyEl);
               if (!this.active || moGen !== this.generation || !dirtyEl.isConnected) return;
               dirtyWalkedElements.add(dirtyEl);
-              flushMutations();
+              if (!flushingMutations) flushMutations();
             }, stableWindowMs);
             this._stableDirtyTimers.set(dirtyEl, tId);
             continue;
@@ -2022,16 +1934,24 @@ export class PageTranslator {
         retranslateTargets.push(dirtyEl);
       }
 
-      // Filter disconnected / boundary-ancestor nodes FIRST, then deduplicate nested descendants.
-      // Containers with an already-translated descendant (e.g. live chat lists or panels receiving
-      // new sibling messages) remain eligible so collectTranslatableElementsAsync can skip walked
-      // siblings while discovering newly added ones.
+      // Filter disconnected / boundary-ancestor nodes FIRST, then deduplicate nested descendants in O(K * depth).
       const eligible = [...rawSnapshot, ...retranslateTargets].filter(
         (n) => n.isConnected && !hasTranslationBoundaryAncestor(n),
       );
-      const snapshot = eligible.filter(
-        (n) => !eligible.some((other) => other !== n && other.contains?.(n)),
-      );
+      const eligibleSet = new Set(eligible);
+      const snapshot = [];
+      for (const n of eligibleSet) {
+        let cur = n.parentElement;
+        let nested = false;
+        while (cur) {
+          if (eligibleSet.has(cur)) {
+            nested = true;
+            break;
+          }
+          cur = cur.parentElement;
+        }
+        if (!nested) snapshot.push(n);
+      }
       if (snapshot.length) this._applyGlobalRuleAdjustments(snapshot);
 
       const area = this._effectiveArea(this.config, this.siteRule);
@@ -2076,10 +1996,13 @@ export class PageTranslator {
         if (this.immediateMode) this.enqueueImmediateElements(els);
         else for (const el of els) this._observeElement(el);
       }
-
-      if ((addedNodes.size > 0 || dirtyWalkedElements.size > 0) && !this.moTimer && this.active && moGen === this.generation) {
-        this.moFirstQueuedAt = Date.now();
-        this.moTimer = setTimeout(flushMutations, 120);
+      } finally {
+        flushingMutations = false;
+        this._pruneDisconnectedRecords();
+        if ((addedNodes.size > 0 || dirtyWalkedElements.size > 0) && !this.moTimer && this.active && moGen === this.generation) {
+          this.moFirstQueuedAt = Date.now();
+          this.moTimer = setTimeout(flushMutations, dirtyWalkedElements.size > 0 ? 16 : 120);
+        }
       }
     };
 
@@ -2108,11 +2031,14 @@ export class PageTranslator {
       }
       const moIgnore = getMoIgnoreSelectors();
       let addedAny = false;
+      const syncAdded = [];
+      const syncDirty = [];
       const queueNode = (node) => {
         if (!node || node.nodeType !== 1) return;
         if (!addedNodes.has(node)) {
           addedNodes.add(node);
           addedAny = true;
+          syncAdded.push(node);
         }
       };
 
@@ -2158,7 +2084,11 @@ export class PageTranslator {
           }
           if (
             node.id === "bilingual-flow-shadow-host" ||
-            node.id === "bf-translate-selection" ||
+            node.id === "bf-selection-shadow-host" ||
+            node.id === "bf-input-bar-host" ||
+            node.id === "bf-translate-area-root" ||
+            node.getAttribute?.("data-bf-search") === "1" ||
+            node.classList?.contains("bf-br-segment") ||
             node.classList?.contains(INLINE_RUN_CLASS) ||
             node.classList?.contains(WRAPPER_CLASS)
           ) {
@@ -2181,6 +2111,7 @@ export class PageTranslator {
           if (walkedEl) {
             if (!dirtyWalkedElements.has(walkedEl)) {
               dirtyWalkedElements.add(walkedEl);
+              syncDirty.push(walkedEl);
               addedAny = true;
             }
             continue;
@@ -2210,7 +2141,15 @@ export class PageTranslator {
         }
       }
       if (!addedAny) return;
-      scheduleFlush();
+      // Pre-paint synchronous cache hydration (runs inside the MutationObserver microtask BEFORE browser paint):
+      // eliminates English-flash frames when SPA frameworks (e.g. X.com React) remount, recycle, or overwrite
+      // tweets/posts whose translations are already in tab memory (`this.textCache`).
+      if (syncAdded.length > 0 || syncDirty.length > 0) {
+        this._syncHydrateCachedMutations(syncAdded, syncDirty, dirtyWalkedElements);
+      }
+      if (addedNodes.size > 0 || dirtyWalkedElements.size > 0) {
+        scheduleFlush();
+      }
     });
 
     const moOpts = {
@@ -2230,10 +2169,10 @@ export class PageTranslator {
         } catch {}
       }
     }
+    this._observedBody = document.body || document.documentElement;
     if (observedTargets.length > 0) {
       for (const t of new Set(observedTargets)) this.mo.observe(t, moOpts);
-    } else {
-      this._observedBody = document.body || document.documentElement;
+    } else if (this._observedBody) {
       this.mo.observe(this._observedBody, moOpts);
     }
 
@@ -2258,97 +2197,11 @@ export class PageTranslator {
   }
 
   _applyGlobalRuleAdjustments(roots = [document]) {
-    const globalStyles = this.siteRule?.globalStyles;
-    const initialAttrs = {
-      ...(this.siteRule?.initialGlobalAttributes || {}),
-      ...(this.siteRule?.globalAttributes || {}),
-    };
-    const hasStyles = globalStyles && typeof globalStyles === "object" && Object.keys(globalStyles).length > 0;
-    const hasAttrs = Object.keys(initialAttrs).length > 0;
-    if (!hasStyles && !hasAttrs) return;
-
-    const queryTargets = (root, sel) => {
-      const out = [];
-      try {
-        if (root.nodeType === 1 && root.matches?.(sel)) out.push(root);
-        root.querySelectorAll?.(sel).forEach((el) => out.push(el));
-      } catch {}
-      return out;
-    };
-
-    for (const root of roots) {
-      if (!root) continue;
-      if (hasAttrs) {
-        for (const [sel, attrMap] of Object.entries(initialAttrs)) {
-          if (!attrMap || typeof attrMap !== "object") continue;
-          for (const el of queryTargets(root, sel)) {
-            let backed = this.appliedGlobalAttrKeys.get(el);
-            if (!backed) {
-              backed = new Set();
-              this.appliedGlobalAttrKeys.set(el, backed);
-            }
-            for (const [attr, val] of Object.entries(attrMap)) {
-              if (!backed.has(attr)) {
-                backed.add(attr);
-                const prev = el.hasAttribute(attr) ? el.getAttribute(attr) : null;
-                this.globalAttrBackups.push({ el, attr, prev });
-              }
-              if (val === null || val === undefined) el.removeAttribute(attr);
-              else el.setAttribute(attr, String(val));
-            }
-          }
-        }
-      }
-      if (hasStyles) {
-        for (const [sel, cssDecl] of Object.entries(globalStyles)) {
-          if (!cssDecl || typeof cssDecl !== "string") continue;
-          for (const el of queryTargets(root, sel)) {
-            let applied = this.appliedGlobalStyleSelectors.get(el);
-            if (!applied) {
-              applied = new Set();
-              this.appliedGlobalStyleSelectors.set(el, applied);
-            }
-            if (applied.has(sel)) continue;
-            applied.add(sel);
-            if (!this.backedUpGlobalStyleEls.has(el)) {
-              this.backedUpGlobalStyleEls.add(el);
-              const prevStyle = el.hasAttribute("style") ? el.getAttribute("style") : null;
-              this.globalStyleBackups.push({ el, prevStyle });
-            }
-            const cur = (el.style?.cssText || "").trim();
-            const sep = cur && !cur.endsWith(";") ? ";" : "";
-            try {
-              el.style.cssText = `${cur}${sep}${cssDecl}`;
-            } catch {}
-          }
-        }
-      }
-    }
+    this.styleManager.applyGlobalRuleAdjustments(this.siteRule, roots);
   }
 
   _revertGlobalRuleAdjustments() {
-    for (let i = this.globalStyleBackups.length - 1; i >= 0; i--) {
-      const { el, prevStyle } = this.globalStyleBackups[i];
-      if (!el?.isConnected) continue;
-      try {
-        if (prevStyle === null) el.removeAttribute("style");
-        else el.setAttribute("style", prevStyle);
-      } catch {}
-    }
-    this.globalStyleBackups = [];
-    this.backedUpGlobalStyleEls = new WeakSet();
-    this.appliedGlobalStyleSelectors = new WeakMap();
-
-    for (let i = this.globalAttrBackups.length - 1; i >= 0; i--) {
-      const { el, attr, prev } = this.globalAttrBackups[i];
-      if (!el?.isConnected) continue;
-      try {
-        if (prev === null) el.removeAttribute(attr);
-        else el.setAttribute(attr, prev);
-      } catch {}
-    }
-    this.globalAttrBackups = [];
-    this.appliedGlobalAttrKeys = new WeakMap();
+    this.styleManager.revertGlobalRuleAdjustments();
   }
 
   _hasActiveRelation(el) {
@@ -2417,12 +2270,500 @@ export class PageTranslator {
     return true;
   }
 
-  _cacheKeyFor(serializedText) {
+  _cacheKeyPrefix() {
     const providerId = this._effectiveProviderId(this.config, this.siteRule);
-    return `${providerId}|${this.config?.targetLanguage || ""}|${this.config?.activeExpertId || ""}|${serializedText}`;
+    return `${providerId}|${this.config?.targetLanguage || ""}|${this.config?.activeExpertId || ""}|`;
   }
 
-  _prepareRecord(el, forcedMode = null, scene = "webpage", seenInBatch = null, styleCache = null) {
+  _cacheKeyFor(serializedText) {
+    return `${this._cacheKeyPrefix()}${serializedText}`;
+  }
+
+  _getTextCache(key) {
+    if (!key || this.config?.enableCache === false) return null;
+    const hit = this.textCache.get(key);
+    if (hit === undefined) return null;
+    this.textCache.delete(key);
+    this.textCache.set(key, hit);
+    return hit;
+  }
+
+  _indexPlainTextCache(prefix, plainText, tagName = "") {
+    const norm = normalizePlainLookup(plainText);
+    if (!norm) return;
+    const pKey = `${prefix}${norm}`;
+    let entry = this.plainTextCache.get(pKey);
+    if (entry) {
+      this.plainTextCache.delete(pKey);
+      if (tagName) entry.tags.add(tagName);
+      this.plainTextCache.set(pKey, entry);
+    } else {
+      const tags = new Set();
+      if (tagName) tags.add(tagName);
+      this.plainTextCache.set(pKey, { tags });
+      if (norm.length < this._minCachedPlainLen) this._minCachedPlainLen = norm.length;
+      if (norm.length > this._maxCachedPlainLen) this._maxCachedPlainLen = norm.length;
+      if (this.plainTextCache.size > 3000) {
+        const oldest = this.plainTextCache.keys().next().value;
+        if (oldest !== undefined) this.plainTextCache.delete(oldest);
+      }
+    }
+  }
+
+  _putTextCache(key, translated, rawTextNorm = null, el = null) {
+    if (!key || !translated || this.config?.enableCache === false) return;
+    if (this.textCache.has(key)) this.textCache.delete(key);
+    this.textCache.set(key, translated);
+    if (this.textCache.size > 2000) {
+      const oldest = this.textCache.keys().next().value;
+      if (oldest !== undefined) this.textCache.delete(oldest);
+    }
+    const prefix = this._cacheKeyPrefix();
+    const tagName = el?.tagName ? String(el.tagName).toUpperCase() : "";
+    if (rawTextNorm) this._indexPlainTextCache(prefix, rawTextNorm, tagName);
+    if (key.startsWith(prefix)) {
+      const serializedPart = key.slice(prefix.length);
+      const strippedPlain = normalizePlainLookup(stripTags(serializedPart));
+      if (strippedPlain && strippedPlain !== rawTextNorm) {
+        this._indexPlainTextCache(prefix, strippedPlain, tagName);
+      }
+    }
+  }
+
+  _getPlainTextCacheEntry(prefix, rawText) {
+    if (this.plainTextCache.size === 0 || !rawText) return null;
+    const len = rawText.length;
+    if (len < this._minCachedPlainLen) return null;
+    // Fast skip for huge wrapper containers (e.g. <section> wrapping 25 tweets) without running whitespace regex
+    if (this._maxCachedPlainLen > 0 && len > this._maxCachedPlainLen * 2 + 64) return null;
+    const norm = normalizePlainLookup(rawText);
+    if (!norm || norm.length < this._minCachedPlainLen || norm.length > this._maxCachedPlainLen) return null;
+    return this.plainTextCache.get(`${prefix}${norm}`) || null;
+  }
+
+  _getCombinedRuleSelector() {
+    if (this._cachedRuleSelectorRef === this.siteRule) {
+      return this._cachedCombinedRuleSelector;
+    }
+    this._cachedRuleSelectorRef = this.siteRule;
+    const list = Array.isArray(this.siteRule?.selectors)
+      ? this.siteRule.selectors.map((s) => String(s || "").trim()).filter(Boolean)
+      : [];
+    if (!list.length) {
+      this._cachedCombinedRuleSelector = "";
+      return "";
+    }
+    const probe = typeof document !== "undefined" ? document.createElement("div") : null;
+    const joined = list.join(", ");
+    if (probe) {
+      try {
+        probe.matches(joined);
+        this._cachedCombinedRuleSelector = joined;
+        return joined;
+      } catch {
+        const valid = list.filter((s) => {
+          try {
+            probe.matches(s);
+            return true;
+          } catch {
+            return false;
+          }
+        });
+        this._cachedCombinedRuleSelector = valid.join(", ");
+        return this._cachedCombinedRuleSelector;
+      }
+    }
+    this._cachedCombinedRuleSelector = joined;
+    return joined;
+  }
+
+  /**
+   * Synchronous zero-layout-read pre-paint cache hydration inside the MutationObserver microtask.
+   * Discovers cached elements via O(1) `plainTextCache` lookup + single-pass CSS selector / tag-guided DFS
+   * without calling `getBoundingClientRect()`, `innerText`, `checkVisibility()`, or `clientHeight`/`scrollHeight`,
+   * then replaces all cache hits in one write batch BEFORE the browser paints Frame 1.
+   * Eliminates English flashes AND vertical layout bounce on SPA Back/Forward/remount/recycle.
+   */
+  _syncHydrateCachedMutations(addedList, dirtyList, dirtyWalkedSet = null) {
+    if (
+      this._syncHydrating ||
+      !this.active ||
+      this.config?.enableCache === false ||
+      this.textCache.size === 0 ||
+      this.plainTextCache.size === 0
+    ) {
+      return;
+    }
+    this._syncHydrating = true;
+    const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const SELECTOR_BUDGET_MS = 24;
+    const DFS_BUDGET_MS = 10;
+    const MAX_HITS = 120;
+    const MAX_WALKED_NODES = 3200;
+    const hitsToApply = [];
+    const currentMode = this._effectiveMode(this.config, this.siteRule);
+    const cachePrefix = this._cacheKeyPrefix();
+    const seenPrepared = new Set();
+    const styleCache = new WeakMap();
+    const filterOpts = this._ruleFilterOpts();
+    const preLineEnabled =
+      this.config?.enablePreLineTranslation !== false &&
+      (this.siteRule?.isTransformPreTagNewLine === true || this.siteRule?.advanceTransformPreTagNewLine === true);
+
+    const tryHydrateCandidate = (el) => {
+      if (!el?.isConnected || this.recordByEl.has(el) || this._hasActiveRelation(el)) return false;
+      const isPreLike = preLineEnabled && isPreLikeElement(el, this.siteRule);
+      if (
+        isExcludedElement(el, filterOpts.excludeSelectors, filterOpts.stayOriginalSelectors, {
+          allowPre: isPreLike,
+          excludeSelectorsRegexes: filterOpts.excludeSelectorsRegexes,
+          allowNotranslate: filterOpts.allowNotranslate,
+          includeSelectors: filterOpts.includeSelectors,
+          skipIgnoreSelectors: filterOpts.skipIgnoreSelectors,
+        })
+      ) {
+        return false;
+      }
+      if (!isElementVisible(el, { checkAncestors: true, styleCache, skipLayoutReads: true })) {
+        this.hiddenSkippedElements.add(el);
+        return false;
+      }
+      const item = this._prepareRecord(el, null, "webpage", seenPrepared, styleCache, { skipLayoutReads: true });
+      if (!item) return false;
+      const { rec, mode } = item;
+      const cached = loadEditOverride(rec.text, rec.targetLang) || this._getTextCache(rec.cacheKey);
+      if (!cached) return false;
+
+      // IMPORTANT: Do NOT mutate DOM attributes (like WALKED_ATTR) here during the Read phase!
+      // Deferring all attribute/text writes to Phase 2 prevents N full-document style recalcs across N tweets.
+      rec.translated = cached;
+      hitsToApply.push({ rec, mode, isNew: true });
+      return true;
+    };
+
+    try {
+      withStyleCache(() => {
+        // Part A: If host framework overwrote an existing translated node back to its exact original text
+        // OR recycled a virtualized DOM node with a DIFFERENT already-cached text, hydrate synchronously before paint.
+        for (const dirtyEl of dirtyList) {
+          if (!dirtyEl?.isConnected) continue;
+          if (
+            dirtyEl.getAttribute?.("data-bf-editing") === "true" ||
+            dirtyEl.querySelector?.('[data-bf-editing="true"]')
+          ) {
+            continue;
+          }
+          const rec = this.recordByEl.get(dirtyEl);
+          if (!rec || !rec.translated) continue;
+          const liveText = this._readLiveElementText(dirtyEl);
+          const liveNorm = normalizeCompare(liveText);
+          const expectedOrig = normalizeCompare(rec.text);
+          const expectedTrans = normalizeCompare(rec.translated);
+          if (!liveNorm || liveNorm === expectedTrans) continue;
+
+          const now = Date.now();
+          const prevWin = this.retranslateCounts.get(dirtyEl);
+          const withinWindow = prevWin && now - prevWin.windowStart < 10000;
+          const nextCount = withinWindow ? prevWin.count + 1 : 1;
+          if (nextCount > 6) continue;
+
+          if (rec.inPlaceBackup && liveNorm === expectedOrig) {
+            this.retranslateCounts.set(dirtyEl, {
+              count: nextCount,
+              windowStart: withinWindow ? prevWin.windowStart : now,
+            });
+            rec.inPlaceBackup = null;
+            hitsToApply.push({ rec, mode: rec.forcedMode || currentMode });
+            dirtyWalkedSet?.delete(dirtyEl);
+            continue;
+          }
+
+          // Recycled DOM node carrying a different cached text (common in virtualized SPA feeds)
+          if (this._getPlainTextCacheEntry(cachePrefix, liveText)) {
+            this.retranslateCounts.set(dirtyEl, {
+              count: nextCount,
+              windowStart: withinWindow ? prevWin.windowStart : now,
+            });
+            this._detachStaleRecord(rec);
+            if (tryHydrateCandidate(dirtyEl)) {
+              dirtyWalkedSet?.delete(dirtyEl);
+            }
+          }
+        }
+
+        // Part B: Newly mounted subtrees whose leaf blocks already exist in `this.textCache`
+        if (addedList.length > 0) {
+          const eligible = addedList.filter((n) => n?.isConnected && !hasTranslationBoundaryAncestor(n));
+          if (eligible.length > 0) {
+            const eligibleSet = new Set(eligible);
+            const deduped = [];
+            for (const n of eligibleSet) {
+              let cur = n.parentElement;
+              let nested = false;
+              while (cur) {
+                if (eligibleSet.has(cur)) {
+                  nested = true;
+                  break;
+                }
+                cur = cur.parentElement;
+              }
+              if (!nested) deduped.push(n);
+            }
+
+            const area = this._effectiveArea(this.config, this.siteRule);
+            const activeRoots =
+              area === "main" ? resolveTranslationRoots(document, this.siteRule, "main", { skipLayoutReads: true }) : null;
+            const scanTargets = [];
+            const seenTargets = new Set();
+            const pushTarget = (t) => {
+              if (t && t.isConnected && !seenTargets.has(t) && !hasTranslationBoundaryAncestor(t)) {
+                seenTargets.add(t);
+                scanTargets.push(t);
+              }
+            };
+            for (const node of deduped) {
+              if (!activeRoots) {
+                pushTarget(node);
+                continue;
+              }
+              if (activeRoots.some((r) => r === node || r.contains(node))) {
+                pushTarget(node);
+                continue;
+              }
+              for (const r of activeRoots) {
+                if (node.contains?.(r)) pushTarget(r);
+              }
+            }
+
+            const combinedSel = this._getCombinedRuleSelector();
+            const hasRuleSelectors = Boolean(combinedSel);
+            const INLINE_HYDRATE_TAGS = new Set(["SPAN", "A", "STRONG", "EM", "B", "I", "SMALL", "MARK"]);
+            const expandedTargets = [];
+            const expandedSeen = new Set();
+            const pushExpanded = (t) => {
+              if (t && t.isConnected && !expandedSeen.has(t) && !hasTranslationBoundaryAncestor(t)) {
+                expandedSeen.add(t);
+                expandedTargets.push(t);
+              }
+            };
+            for (const t of scanTargets) {
+              if (hasRuleSelectors) {
+                try {
+                  const ruleAncestor = t.closest?.(combinedSel);
+                  if (ruleAncestor && !hasTranslationBoundaryAncestor(ruleAncestor)) {
+                    pushExpanded(ruleAncestor);
+                    continue;
+                  }
+                } catch {}
+              }
+              const tTag = String(t.tagName || "").toUpperCase();
+              if (
+                INLINE_HYDRATE_TAGS.has(tTag) &&
+                t.parentElement &&
+                t.parentElement !== document.body &&
+                t.parentElement !== document.documentElement &&
+                !hasTranslationBoundaryAncestor(t.parentElement)
+              ) {
+                pushExpanded(t.parentElement);
+                continue;
+              }
+              pushExpanded(t);
+            }
+
+            const candidateSet = new Set();
+            const candidates = [];
+            const addCandidate = (el) => {
+              if (!el || candidateSet.has(el)) return;
+              candidateSet.add(el);
+              candidates.push(el);
+            };
+
+            const hasDirectNonEmptyTextNode = (node) => {
+              for (let c = node.firstChild; c; c = c.nextSibling) {
+                if (c.nodeType === 3 && (c.nodeValue || "").trim().length > 0) return true;
+              }
+              return false;
+            };
+
+            let walkedNodes = 0;
+            const collectCachedByDfs = (rootNode) => {
+              const stack = [rootNode];
+              while (stack.length > 0) {
+                if (walkedNodes >= MAX_WALKED_NODES || candidates.length >= MAX_HITS) break;
+                if ((walkedNodes & 127) === 127) {
+                  const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+                  if (nowMs - startedAt > DFS_BUDGET_MS) break;
+                }
+                const el = stack.pop();
+                walkedNodes += 1;
+                if (!el || el.nodeType !== 1 || candidateSet.has(el)) continue;
+                const tag = String(el.tagName || "").toUpperCase();
+                if (SYNC_HYDRATE_SKIP_TAGS.has(tag)) continue;
+                if (
+                  el.hasAttribute?.(WALKED_ATTR) ||
+                  el.hasAttribute?.(QUEUED_ATTR) ||
+                  el.classList?.contains?.(WRAPPER_CLASS)
+                ) {
+                  continue;
+                }
+                const kids = el.children;
+                const skipOwnTextCheck = Boolean(kids && kids.length > 6 && !hasDirectNonEmptyTextNode(el));
+                if (!skipOwnTextCheck) {
+                  const raw = el.textContent || "";
+                  if (raw.length < this._minCachedPlainLen) continue;
+
+                  const entry = this._getPlainTextCacheEntry(cachePrefix, raw);
+                  if (entry) {
+                    // Drill past outer wrapper elements (e.g. <div class="card"><div><p>text</p></div></div>)
+                    // down to the exact matched rule selector or deepest element with identical normalized text,
+                    // preferring a cached tag when an outer container wraps an inline <span> child.
+                    let best = el;
+                    let drilling = true;
+                    while (drilling && best.children?.length > 0) {
+                      drilling = false;
+                      const bestNorm = normalizePlainLookup(best.textContent || "");
+                      if (hasRuleSelectors) {
+                        try {
+                          if (best.matches?.(combinedSel)) break;
+                        } catch {}
+                      }
+                      const bestTag = String(best.tagName || "").toUpperCase();
+                      const bestMatchesCachedTag = entry.tags.size > 0 && entry.tags.has(bestTag);
+                      for (const child of best.children) {
+                        const cTag = String(child.tagName || "").toUpperCase();
+                        if (SYNC_HYDRATE_SKIP_TAGS.has(cTag)) continue;
+                        const cMatchesCachedTag = entry.tags.size > 0 && entry.tags.has(cTag);
+                        // Stop at a cached block container (e.g. <div data-testid="tweetText">) rather than
+                        // drilling into an inline phrasing child (e.g. <span>), while still drilling through
+                        // block wrappers (e.g. <div> -> <div> -> <p>).
+                        if (bestMatchesCachedTag && !cMatchesCachedTag && INLINE_HYDRATE_TAGS.has(cTag)) continue;
+                        const cNorm = normalizePlainLookup(child.textContent || "");
+                        if (cNorm === bestNorm) {
+                          best = child;
+                          drilling = true;
+                          break;
+                        }
+                      }
+                    }
+                    addCandidate(best);
+                    continue;
+                  }
+                }
+
+                if (kids && kids.length > 0) {
+                  for (let i = kids.length - 1; i >= 0; i--) {
+                    stack.push(kids[i]);
+                  }
+                }
+                if (el.shadowRoot && this.shadowRoots.has(el.shadowRoot)) {
+                  const sKids = el.shadowRoot.children;
+                  for (let i = sKids.length - 1; i >= 0; i--) {
+                    stack.push(sKids[i]);
+                  }
+                }
+              }
+            };
+
+            const collectFromSelectorScope = (scope) => {
+              if (!scope || candidates.length >= MAX_HITS) return;
+              try {
+                if (scope.nodeType === 1 && scope.matches?.(combinedSel)) {
+                  const entry = this._getPlainTextCacheEntry(cachePrefix, scope.textContent || "");
+                  if (entry) addCandidate(scope);
+                  else if (scope.children?.length > 0) collectCachedByDfs(scope);
+                }
+                const matched = scope.querySelectorAll?.(combinedSel);
+                if (matched) {
+                  for (let i = 0; i < matched.length; i++) {
+                    if (candidates.length >= MAX_HITS) break;
+                    const m = matched[i];
+                    if (
+                      m.hasAttribute?.(WALKED_ATTR) ||
+                      m.hasAttribute?.(QUEUED_ATTR) ||
+                      m.classList?.contains?.(WRAPPER_CLASS)
+                    ) {
+                      continue;
+                    }
+                    const entry = this._getPlainTextCacheEntry(cachePrefix, m.textContent || "");
+                    if (entry) {
+                      addCandidate(m);
+                    } else if (m.children?.length > 0) {
+                      collectCachedByDfs(m);
+                    }
+                  }
+                }
+              } catch {}
+            };
+
+            // Run C++ selector fast-path & hydrate those rule-matched candidates FIRST in both `main` and `all` modes
+            // so heavy SPAs like X.com always hydrate all mounted tweets BEFORE any whole-page DFS runs.
+            let preparedIdx = 0;
+            const prepareNewCandidates = (budgetMs) => {
+              while (preparedIdx < candidates.length && hitsToApply.length < MAX_HITS) {
+                const checkMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+                if (hitsToApply.length > 0 && checkMs - startedAt > budgetMs) break;
+                tryHydrateCandidate(candidates[preparedIdx++]);
+              }
+            };
+
+            if (hasRuleSelectors) {
+              for (const target of expandedTargets) {
+                const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+                if (nowMs - startedAt > SELECTOR_BUDGET_MS || candidates.length >= MAX_HITS) break;
+                collectFromSelectorScope(target);
+                if (this.shadowRoots.size > 0) {
+                  for (const sr of this.shadowRoots) {
+                    if (sr?.host && (sr.host === target || target.contains?.(sr.host))) {
+                      collectFromSelectorScope(sr);
+                    }
+                  }
+                }
+              }
+              prepareNewCandidates(SELECTOR_BUDGET_MS);
+            }
+
+            if (area !== "main" || !hasRuleSelectors) {
+              for (const target of expandedTargets) {
+                const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+                if (nowMs - startedAt > DFS_BUDGET_MS || candidates.length >= MAX_HITS || walkedNodes >= MAX_WALKED_NODES) {
+                  break;
+                }
+                collectCachedByDfs(target);
+              }
+              prepareNewCandidates(hasRuleSelectors ? SELECTOR_BUDGET_MS : DFS_BUDGET_MS + 6);
+            }
+          }
+        }
+      });
+
+      if (hitsToApply.length > 0) {
+        // Phase 2 (Write-Only): register all new records and set WALKED_ATTR together AFTER all style reads finished.
+        const toRender = [];
+        for (const item of hitsToApply) {
+          const { rec } = item;
+          if (!rec?.el?.isConnected) continue;
+          if (item.isNew) {
+            if (this.recordByEl.has(rec.el)) continue;
+            this._markPluginMutation(rec.el);
+            rec.el.setAttribute(WALKED_ATTR, "1");
+            this.records.add(rec);
+            this.recordByEl.set(rec.el, rec);
+            this.elementCache.set(rec.el, { key: rec.cacheKey, translated: rec.translated });
+            if (normalizeCompare(rec.translated) === normalizeCompare(rec.text)) continue;
+          }
+          toRender.push(item);
+        }
+        if (toRender.length > 0) {
+          this._applyRecordsBatch(toRender, { useCachedBeforeMetrics: true, skipLayoutReads: true });
+          this._notifyStats();
+        }
+      }
+    } finally {
+      this._syncHydrating = false;
+    }
+  }
+
+  _prepareRecord(el, forcedMode = null, scene = "webpage", seenInBatch = null, styleCache = null, { skipLayoutReads = false } = {}) {
     if (!el || !el.isConnected) return null;
     if (this.recordByEl.has(el)) return null;
     if (hasTranslationBoundaryAncestor(el) || hasTranslationBoundaryDescendant(el)) return null;
@@ -2431,8 +2772,7 @@ export class PageTranslator {
       seenInBatch.add(el);
     }
 
-    const sourceTypography = this._measureSourceLeafTypography(el);
-    const beforeMetrics = this._measureAncestorsBefore(el, styleCache);
+    const rawTextNorm = normalizePlainLookup(el.textContent || "");
     const preserveNewlines =
       this.config?.enablePreLineTranslation !== false &&
       shouldPreserveElementNewlines(el, this.siteRule);
@@ -2455,10 +2795,11 @@ export class PageTranslator {
       const filterOpts = {
         ...this._ruleFilterOpts(),
         preserveNewlines,
+        skipLayoutReads,
       };
       ({ serializedText, tagMap } = useRich
         ? serializeInlineHtml(el, filterOpts)
-        : { serializedText: (el.innerText || el.textContent || "").trim(), tagMap: [] });
+        : { serializedText: (skipLayoutReads ? el.textContent || "" : el.innerText || el.textContent || "").trim(), tagMap: [] });
     }
 
     const targetLang = this.config?.targetLanguage || "zh-CN";
@@ -2467,10 +2808,24 @@ export class PageTranslator {
     const rawMinLen = this.siteRule?.paragraphMinTextCount ?? 2;
     const minLen = area !== "main" ? Math.min(rawMinLen, 2) : rawMinLen;
     const minWordCount = area !== "main" ? 1 : Math.max(1, this.siteRule?.paragraphMinWordCount ?? 1);
+    const noTranslateRegexes = [
+      ...(this.siteRule?.noTranslateRegexp || []),
+      ...(this.siteRule?.excludeRegexps || []),
+    ]
+      .map((pat) => {
+        try {
+          return pat ? new RegExp(pat) : null;
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
+    const skipLangCheck =
+      this.siteRule?.detectParagraphLanguage === false || this.siteRule?.sameLangCheck === false;
     if (
       !serializedText ||
-      !isTranslatableText(plainSource, minLen, [], minWordCount) ||
-      isAlreadyTargetLanguage(plainSource, targetLang, this.config?.translationLanguagePairs || [])
+      !isTranslatableText(plainSource, minLen, noTranslateRegexes, minWordCount) ||
+      (!skipLangCheck && isAlreadyTargetLanguage(plainSource, targetLang, this.config?.translationLanguagePairs || []))
     ) {
       return null;
     }
@@ -2493,6 +2848,9 @@ export class PageTranslator {
     }
 
     const mode = effectiveForcedMode || this._effectiveMode(this.config, this.siteRule);
+    const sourceTypography = mode === "translation" ? undefined : this._measureSourceLeafTypography(el, { skipLayoutReads });
+    const beforeMetrics =
+      skipLayoutReads && mode === "translation" ? new Map() : this._measureAncestorsBefore(el, styleCache);
     const cacheKey = this._cacheKeyFor(serializedText);
     let isVertical = false;
     try {
@@ -2505,6 +2863,7 @@ export class PageTranslator {
       rec: {
         el,
         text: serializedText,
+        rawTextNorm,
         preLines,
         preserveNewlines,
         tagMap,
@@ -2555,26 +2914,44 @@ export class PageTranslator {
       if (editedOverride) {
         rec.translated = editedOverride;
         this.elementCache.set(rec.el, { key: rec.cacheKey, translated: editedOverride });
+        this._putTextCache(rec.cacheKey, editedOverride, rec.rawTextNorm, rec.el);
         cacheHitsToApply.push({ rec, mode });
         continue;
       }
 
       const memHit = this.elementCache.get(rec.el);
-      if (memHit && memHit.key === rec.cacheKey) {
-        rec.translated = memHit.translated;
+      const cachedText =
+        memHit && memHit.key === rec.cacheKey
+          ? memHit.translated
+          : this._getTextCache(rec.cacheKey);
+      if (cachedText) {
+        rec.translated = cachedText;
+        this.elementCache.set(rec.el, { key: rec.cacheKey, translated: cachedText });
+        this._putTextCache(rec.cacheKey, cachedText, rec.rawTextNorm, rec.el);
         if (normalizeCompare(rec.translated) !== normalizeCompare(rec.text)) {
           cacheHitsToApply.push({ rec, mode });
         }
         continue;
       }
 
-      this._markPluginMutation(rec.el);
-      const spinnerWrap = this._createWrapper(rec.targetLang);
-      const spinner = document.createElement("span");
-      spinner.className = "bf-translate-loading-spinner";
-      spinnerWrap.appendChild(spinner);
-      rec.el.appendChild(spinnerWrap);
-      rec.wrapper = spinnerWrap;
+      // Avoid injecting an inline spinner child into flex/grid containers (where even a 0x0 child triggers `gap`
+      // and bounces sticky sidebars / toolbars during loading).
+      let isFlexOrGridEl = false;
+      try {
+        const cs = prepareStyleCache.get(rec.el) || (typeof getComputedStyle === "function" ? getComputedStyle(rec.el) : null);
+        const disp = String(cs?.display || "").toLowerCase();
+        isFlexOrGridEl = disp === "flex" || disp === "inline-flex" || disp === "grid" || disp === "inline-grid";
+      } catch {}
+      if (!isFlexOrGridEl) {
+        this._markPluginMutation(rec.el);
+        const spinnerWrap = this._createWrapper(rec.targetLang);
+        spinnerWrap.classList.add("bf-loading-wrapper");
+        const spinner = document.createElement("span");
+        spinner.className = "bf-translate-loading-spinner";
+        spinnerWrap.appendChild(spinner);
+        rec.el.appendChild(spinnerWrap);
+        rec.wrapper = spinnerWrap;
+      }
 
       this.pendingQueue.push(rec);
       queuedAny = true;
@@ -2657,7 +3034,19 @@ export class PageTranslator {
       return;
     }
 
-    await Promise.all(batches.map((batch) => this._dispatchBatch(batch)));
+    const lazyConc = Math.min(6, batches.length);
+    if (batches.length <= lazyConc) {
+      await Promise.all(batches.map((batch) => this._dispatchBatch(batch)));
+      return;
+    }
+    let lazyIdx = 0;
+    const lazyWorkers = Array.from({ length: lazyConc }, async () => {
+      while (lazyIdx < batches.length) {
+        const b = batches[lazyIdx++];
+        if (b) await this._dispatchBatch(b);
+      }
+    });
+    await Promise.all(lazyWorkers);
   }
 
   _sendBatch(payload, onPartial = null) {
@@ -2755,6 +3144,7 @@ export class PageTranslator {
     rec.translated = translated;
     rec.hasError = false;
     this.elementCache.set(rec.el, { key: rec.cacheKey, translated });
+    this._putTextCache(rec.cacheKey, translated, rec.rawTextNorm, rec.el);
     const targetMode = rec.forcedMode || currentMode;
     if (applyQueue) applyQueue.push({ rec, mode: targetMode });
     else this._applyRecordMode(rec, targetMode);
@@ -2767,9 +3157,11 @@ export class PageTranslator {
     this.inFlightBatches += 1;
     this.onLoadingChange(true);
     this._notifyStats();
+    const streamedSet = new Set();
 
     try {
       const providerId = this._effectiveProviderId(this.config, this.siteRule);
+      const siteRuleGlossaries = Array.isArray(this.siteRule?.glossaries) ? this.siteRule.glossaries : [];
 
       // Handle line-by-line pre-like element
       if (batch.length === 1 && batch[0].preLines) {
@@ -2781,6 +3173,7 @@ export class PageTranslator {
           providerId,
           pageUrl: location.href,
           articleContext: this.articleContext,
+          siteRuleGlossaries,
         });
         if (batchGen !== this.generation || !rec.el.isConnected) return;
         if (rec.wrapper?.isConnected) {
@@ -2792,12 +3185,12 @@ export class PageTranslator {
         rec.hasError = false;
         if (res?.providerId) this.activeProviderUsed = res.providerId;
         this.elementCache.set(rec.el, { key: rec.cacheKey, translated: joined });
+        this._putTextCache(rec.cacheKey, joined, rec.rawTextNorm, rec.el);
         this._applyRecordMode(rec, rec.forcedMode || this._effectiveMode(this.config, this.siteRule));
         return;
       }
 
       const currentMode = this._effectiveMode(this.config, this.siteRule);
-      const streamedSet = new Set();
       const plainRetries = [];
 
       const res = await this._sendBatch(
@@ -2807,6 +3200,7 @@ export class PageTranslator {
           providerId,
           pageUrl: location.href,
           articleContext: this.articleContext,
+          siteRuleGlossaries,
         },
         (idx, partialText, partialProviderId) => {
           if (batchGen !== this.generation || idx < 0 || idx >= batch.length || streamedSet.has(idx)) return;
@@ -2835,12 +3229,17 @@ export class PageTranslator {
     } catch (err) {
       if (batchGen !== this.generation) return;
       const msg = err?.message || "翻译失败";
-      batch.forEach((rec) => {
+      batch.forEach((rec, idx) => {
         if (!rec.el.isConnected) return;
+        // Preserve already-committed partial translations streamed before an error occurred
+        if (streamedSet.has(idx) || rec.translated) return;
         rec.hasError = true;
+        this._markPluginMutation(rec.el);
         if (!rec.wrapper?.isConnected) {
           rec.wrapper = this._createWrapper(rec.targetLang);
           rec.el.appendChild(rec.wrapper);
+        } else {
+          rec.wrapper.classList.remove("bf-loading-wrapper");
         }
         rec.wrapper.textContent = "";
         const retry = document.createElement("span");
@@ -2851,6 +3250,7 @@ export class PageTranslator {
           ev.stopPropagation();
           ev.preventDefault();
           rec.hasError = false;
+          rec.wrapper.classList.add("bf-loading-wrapper");
           rec.wrapper.textContent = "";
           const spinner = document.createElement("span");
           spinner.className = "bf-translate-loading-spinner";
@@ -2860,11 +3260,13 @@ export class PageTranslator {
         rec.wrapper.appendChild(retry);
       });
     } finally {
-      this.inFlightBatches = Math.max(0, this.inFlightBatches - 1);
-      if (this.inFlightBatches === 0) {
-        this.onLoadingChange(false);
+      if (batchGen === this.generation) {
+        this.inFlightBatches = Math.max(0, this.inFlightBatches - 1);
+        if (this.inFlightBatches === 0) {
+          this.onLoadingChange(false);
+        }
+        this._notifyStats();
       }
-      this._notifyStats();
     }
   }
 }

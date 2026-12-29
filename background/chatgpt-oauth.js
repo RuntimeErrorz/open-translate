@@ -222,6 +222,7 @@ export async function startChatgptOauth(fetchImpl = fetch) {
 }
 
 async function exchangeAuthorizationCode(authorizationCode, codeVerifier, previous, fetchImpl = fetch) {
+  const expectedDeviceId = previous?.pending?.deviceAuthId || null;
   let response;
   try {
     response = await fetchImpl(CODEX_OAUTH_TOKEN_URL, {
@@ -239,19 +240,25 @@ async function exchangeAuthorizationCode(authorizationCode, codeVerifier, previo
       }).toString(),
     });
   } catch (err) {
-    return storeError(err?.message || "Token exchange failed.", previous.tokens);
+    const latest = await readState();
+    if (expectedDeviceId && latest.pending?.deviceAuthId !== expectedDeviceId) return statusFromState(latest);
+    return storeError(err?.message || "Token exchange failed.", latest.tokens);
+  }
+  const latest = await readState();
+  if (expectedDeviceId && latest.pending?.deviceAuthId !== expectedDeviceId) {
+    return statusFromState(latest);
   }
   if (!response.ok) {
     return storeError(
       await responseMessage(response, `Token exchange failed (HTTP ${response.status}).`),
-      previous.tokens,
+      latest.tokens,
     );
   }
   const payload = await response.json().catch(() => null);
   const accessToken = nonEmpty(payload?.access_token);
   const refreshToken = nonEmpty(payload?.refresh_token);
   if (!accessToken || !refreshToken) {
-    return storeError("Token exchange missing access_token or refresh_token.", previous.tokens);
+    return storeError("Token exchange missing access_token or refresh_token.", latest.tokens);
   }
   const tokens = {
     accessToken,
@@ -283,23 +290,35 @@ export async function pollChatgptOauth(fetchImpl = fetch) {
         user_code: pending.userCode,
       }),
     });
-  } catch (err) {
-    return storeError(err?.message || "OAuth polling failed.", state.tokens);
+  } catch {
+    // Transient network error during polling: reschedule instead of terminating the 15-minute login session
+    const latest = await readState();
+    if (latest.pending?.deviceAuthId !== pending.deviceAuthId) return statusFromState(latest);
+    const nextPending = { ...latest.pending, nextPollAt: Date.now() + (pending.intervalSeconds || 5) * 1000 };
+    const next = { ...latest, pending: nextPending };
+    await writeState(next);
+    await schedulePoll(nextPending);
+    return statusFromState(next);
+  }
+
+  const latest = await readState();
+  if (latest.pending?.deviceAuthId !== pending.deviceAuthId) {
+    return statusFromState(latest);
   }
 
   if (response.status === 403 || response.status === 404 || response.status === 429) {
-    const retryAfter = Number(response.headers.get("Retry-After"));
+    const retryAfter = Number(response.headers?.get?.("Retry-After"));
     const waitSec = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : pending.intervalSeconds;
-    pending.nextPollAt = Date.now() + waitSec * 1000;
-    const next = { ...state, pending, error: undefined };
+    const nextPending = { ...latest.pending, nextPollAt: Date.now() + waitSec * 1000 };
+    const next = { ...latest, pending: nextPending, error: undefined };
     await writeState(next);
-    await schedulePoll(pending);
+    await schedulePoll(nextPending);
     return statusFromState(next);
   }
   if (!response.ok) {
     return storeError(
       await responseMessage(response, `OAuth polling failed (HTTP ${response.status}).`),
-      state.tokens,
+      latest.tokens,
     );
   }
 
@@ -307,9 +326,9 @@ export async function pollChatgptOauth(fetchImpl = fetch) {
   const authCode = nonEmpty(payload?.authorization_code);
   const codeVerifier = nonEmpty(payload?.code_verifier);
   if (!authCode || !codeVerifier) {
-    return storeError("Polling response missing authorization_code or code_verifier.", state.tokens);
+    return storeError("Polling response missing authorization_code or code_verifier.", latest.tokens);
   }
-  return exchangeAuthorizationCode(authCode, codeVerifier, state, fetchImpl);
+  return exchangeAuthorizationCode(authCode, codeVerifier, latest, fetchImpl);
 }
 
 export async function cancelChatgptOauth() {
@@ -356,12 +375,16 @@ export async function importCodexCliAuth(rawJson, now = Date.now()) {
 
 let refreshInFlight = null;
 
-export async function refreshChatgptOauthTokens(fetchImpl = fetch) {
+export async function refreshChatgptOauthTokens(fetchImpl = fetch, staleAccessToken = null) {
   if (refreshInFlight && fetchImpl === fetch) return refreshInFlight;
   const run = async () => {
     const state = await readState();
     const tokens = state.tokens;
     if (!tokens?.refreshToken) throw new Error("Not logged in to ChatGPT.");
+    // Avoid redundant refresh if another concurrent request already rotated the access token
+    if (staleAccessToken && tokens.accessToken && tokens.accessToken !== staleAccessToken && !isAccessTokenExpiring(tokens.accessToken)) {
+      return tokens;
+    }
 
     const response = await fetchImpl(CODEX_OAUTH_TOKEN_URL, {
       method: "POST",
@@ -388,7 +411,12 @@ export async function refreshChatgptOauthTokens(fetchImpl = fetch) {
       tokenType: nonEmpty(payload?.token_type) || tokens.tokenType,
       obtainedAt: Date.now(),
     };
-    await writeState({ tokens: refreshed });
+    const latest = await readState();
+    // Do not resurrect login if user logged out while refresh was in flight; preserve any active pending login
+    if (!latest.tokens?.refreshToken) {
+      throw new Error("Logged out during token refresh.");
+    }
+    await writeState({ ...latest, tokens: refreshed });
     return refreshed;
   };
   if (fetchImpl !== fetch) return run();
@@ -431,9 +459,17 @@ export async function getChatgptModels(force = false) {
   }
   try {
     const tokens = await getValidChatgptOauthTokens();
-    const res = await fetch(CODEX_MODELS_URL, {
-      headers: { ...buildChatgptHeaders(tokens), Accept: "application/json" },
-    });
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(new Error("Models fetch timeout")), 15000);
+    let res;
+    try {
+      res = await fetch(CODEX_MODELS_URL, {
+        headers: { ...buildChatgptHeaders(tokens), Accept: "application/json" },
+        signal: ctrl.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
     if (res.ok) {
       const json = await res.json();
       const models = (json?.models || [])
@@ -497,7 +533,7 @@ async function readCodexSseStream(response, onPartial) {
     }
     if (!line.startsWith("data:")) return;
     const data = line.slice(5).trim();
-    if (data === "[DONE]") return;
+    if (!data || data === "[DONE]") return;
     const delta = parseCodexSseEvent(data, currentEvent);
     if (delta) {
       accumulated += delta;
@@ -551,26 +587,46 @@ export async function callChatgptCodex({
     stream: true,
   };
 
-  let res = await fetch(CODEX_RESPONSES_URL, {
-    method: "POST",
-    headers: buildChatgptHeaders(tokens),
-    body: JSON.stringify(body),
-    signal,
-  });
-  if (res.status === 401) {
-    const refreshed = await refreshChatgptOauthTokens();
-    res = await fetch(CODEX_RESPONSES_URL, {
-      method: "POST",
-      headers: buildChatgptHeaders(refreshed),
-      body: JSON.stringify(body),
-      signal,
-    });
+  const fetchWithTimeout = async (tok) => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(new Error("ChatGPT Codex request timeout")), 90000);
+    const onAbort = () => ctrl.abort(signal?.reason);
+    if (signal?.aborted) ctrl.abort(signal.reason);
+    else signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      const r = await fetch(CODEX_RESPONSES_URL, {
+        method: "POST",
+        headers: buildChatgptHeaders(tok),
+        body: JSON.stringify(body),
+        signal: ctrl.signal,
+      });
+      return { res: r, cleanup: () => { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); } };
+    } catch (err) {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      throw err;
+    }
+  };
+
+  let handle = await fetchWithTimeout(tokens);
+  if (handle.res.status === 401) {
+    handle.cleanup();
+    const refreshed = await refreshChatgptOauthTokens(fetch, tokens.accessToken);
+    handle = await fetchWithTimeout(refreshed);
   }
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`ChatGPT Codex error ${res.status}: ${errText.slice(0, 300)}`);
+  try {
+    if (!handle.res.ok) {
+      const errText = await handle.res.text().catch(() => "");
+      const err = new Error(`ChatGPT Codex error ${handle.res.status}: ${errText.slice(0, 300)}`);
+      err.status = handle.res.status;
+      const ra = Number(handle.res.headers?.get?.("retry-after"));
+      if (Number.isFinite(ra) && ra > 0) err.retryAfterMs = Math.round(ra * 1000);
+      throw err;
+    }
+    return await readCodexSseStream(handle.res, onPartial);
+  } finally {
+    handle.cleanup();
   }
-  return readCodexSseStream(res, onPartial);
 }
 
 export function registerChatgptOauthPolling() {

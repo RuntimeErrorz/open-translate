@@ -3,65 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Open Translate 设置</title>
+  <title data-i18n="options.title">Open Translate 设置</title>
+  <link rel="stylesheet" href="../shared/ui-base.css" />
   <style>
-    :root {
-      color-scheme: light dark;
-      --bg: #f6f6f3;
-      --surface: #ffffff;
-      --sidebar: #f1f1ed;
-      --surface-muted: #ecece7;
-      --hover: #eaeae4;
-      --border: #e5e4de;
-      --control-border: #d5d4cd;
-      --text: #18181b;
-      --text-secondary: #3f3f46;
-      --muted: #606069;
-      --primary: #2558d4;
-      --primary-hover: #1d48b3;
-      --primary-soft: #ebf1fc;
-      --primary-border: rgba(37, 88, 212, 0.34);
-      --focus-ring: rgba(37, 88, 212, 0.18);
-      --danger: #dc2626;
-      --danger-border: #f3c4c4;
-      --danger-soft: #fef2f2;
-      --ok: #15803d;
-      --ok-soft: #eaf7ee;
-      --input-bg: #ffffff;
-      --shadow-xs: 0 1px 2px rgba(24, 24, 27, 0.04);
-      --shadow-sm: 0 1px 3px rgba(24, 24, 27, 0.08);
-      --font-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
-      --font-mono: ui-monospace, "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
-    }
-
-    @media (prefers-color-scheme: dark) {
-      :root {
-        --bg: #111215;
-        --surface: #1a1c21;
-        --sidebar: #15171b;
-        --surface-muted: #24272f;
-        --hover: #252831;
-        --border: #2a2d36;
-        --control-border: #383c48;
-        --text: #f4f4f6;
-        --text-secondary: #d4d4dc;
-        --muted: #989ca8;
-        --primary: #5e8ef7;
-        --primary-hover: #749ef9;
-        --primary-soft: rgba(94, 142, 247, 0.16);
-        --primary-border: rgba(94, 142, 247, 0.42);
-        --focus-ring: rgba(94, 142, 247, 0.28);
-        --danger: #f87171;
-        --danger-border: rgba(248, 113, 113, 0.35);
-        --danger-soft: rgba(248, 113, 113, 0.12);
-        --ok: #4ade80;
-        --ok-soft: rgba(74, 222, 128, 0.14);
-        --input-bg: #14161a;
-        --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.24);
-        --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.36);
-      }
-    }
-
     * {
       box-sizing: border-box;
       margin: 0;
@@ -277,6 +221,56 @@
 
     .nav-item.active .nav-icon {
       color: var(--primary);
+    }
+
+    .nav-row {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      margin-top: 1px;
+      border-radius: 8px;
+      padding-right: 8px;
+      transition: background-color 140ms ease, box-shadow 140ms ease;
+    }
+
+    .nav-row .nav-item {
+      flex: 1;
+      min-width: 0;
+      margin-top: 0;
+      padding-right: 6px;
+    }
+
+    .nav-row:hover {
+      background: var(--hover);
+    }
+
+    .nav-row:hover .nav-item {
+      background: transparent;
+      color: var(--text);
+    }
+
+    .nav-row:hover .nav-icon {
+      color: var(--text);
+    }
+
+    .nav-row.active {
+      background: var(--surface);
+      box-shadow: var(--shadow-xs);
+    }
+
+    .nav-row.active .nav-item {
+      background: transparent;
+      box-shadow: none;
+      color: var(--primary);
+    }
+
+    .nav-row.active .nav-icon {
+      color: var(--primary);
+    }
+
+    label.row-title {
+      display: block;
+      cursor: pointer;
     }
 
     .nav-switch {
@@ -1027,11 +1021,13 @@
         <span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7V4h16v3M9 20h6M12 4v16" /></svg></span>
         <span class="nav-label" data-i18n="opt.nav.style">译文样式</span>
       </button>
-      <div class="nav-item" role="button" tabindex="0" data-sec="floatBall">
-        <span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M8 12h8M12 8v8" /></svg></span>
-        <span class="nav-label" data-i18n="opt.nav.floatBall">悬浮球</span>
+      <div class="nav-row">
+        <button class="nav-item" data-sec="floatBall" type="button">
+          <span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M8 12h8M12 8v8" /></svg></span>
+          <span class="nav-label" data-i18n="opt.nav.floatBall">悬浮球</span>
+        </button>
         <label class="nav-switch" title="开启或关闭网页悬浮球">
-          <input type="checkbox" id="showFloatingBall" />
+          <input type="checkbox" id="showFloatingBall" aria-label="开启或关闭网页悬浮球" />
           <span class="nav-slider"></span>
         </label>
       </div>
@@ -1039,35 +1035,43 @@
 
     <div class="nav-group">
       <div class="nav-group-title" data-i18n="opt.group.entry">翻译入口</div>
-      <div class="nav-item" role="button" tabindex="0" data-sec="hover">
-        <span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4l6.5 16 2.5-6 6-2.5L5 4z" /></svg></span>
-        <span class="nav-label" data-i18n="opt.nav.hover">鼠标悬停</span>
+      <div class="nav-row">
+        <button class="nav-item" data-sec="hover" type="button">
+          <span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4l6.5 16 2.5-6 6-2.5L5 4z" /></svg></span>
+          <span class="nav-label" data-i18n="opt.nav.hover">鼠标悬停</span>
+        </button>
         <label class="nav-switch" title="开启或关闭鼠标悬停翻译">
-          <input type="checkbox" id="enableHoverTranslate" />
+          <input type="checkbox" id="enableHoverTranslate" aria-label="开启或关闭鼠标悬停翻译" />
           <span class="nav-slider"></span>
         </label>
       </div>
-      <div class="nav-item" role="button" tabindex="0" data-sec="selection">
-        <span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4h8M12 4v16M8 20h8" /></svg></span>
-        <span class="nav-label" data-i18n="opt.nav.selection">划词与词典</span>
+      <div class="nav-row">
+        <button class="nav-item" data-sec="selection" type="button">
+          <span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4h8M12 4v16M8 20h8" /></svg></span>
+          <span class="nav-label" data-i18n="opt.nav.selection">划词与词典</span>
+        </button>
         <label class="nav-switch" title="开启或关闭划词翻译">
-          <input type="checkbox" id="enableSelectionTranslate" />
+          <input type="checkbox" id="enableSelectionTranslate" aria-label="开启或关闭划词翻译" />
           <span class="nav-slider"></span>
         </label>
       </div>
-      <div class="nav-item" role="button" tabindex="0" data-sec="area">
-        <span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3" /></svg></span>
-        <span class="nav-label" data-i18n="opt.nav.screenshot">圈选截图 OCR</span>
+      <div class="nav-row">
+        <button class="nav-item" data-sec="area" type="button">
+          <span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3" /></svg></span>
+          <span class="nav-label" data-i18n="opt.nav.screenshot">圈选截图 OCR</span>
+        </button>
         <label class="nav-switch" title="开启或关闭圈选翻译">
-          <input type="checkbox" id="enableScreenshotArea" />
+          <input type="checkbox" id="enableScreenshotArea" aria-label="开启或关闭圈选翻译" />
           <span class="nav-slider"></span>
         </label>
       </div>
-      <div class="nav-item" role="button" tabindex="0" data-sec="input">
-        <span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="2" /><path d="M6.5 9.5h.01M10.5 9.5h.01M14.5 9.5h.01M17.5 9.5h.01M7 14h10" /></svg></span>
-        <span class="nav-label" data-i18n="opt.nav.inputBox">输入框翻译</span>
+      <div class="nav-row">
+        <button class="nav-item" data-sec="input" type="button">
+          <span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="2" /><path d="M6.5 9.5h.01M10.5 9.5h.01M14.5 9.5h.01M17.5 9.5h.01M7 14h10" /></svg></span>
+          <span class="nav-label" data-i18n="opt.nav.inputBox">输入框翻译</span>
+        </button>
         <label class="nav-switch" title="开启或关闭输入框翻译">
-          <input type="checkbox" id="enableInputTranslation" />
+          <input type="checkbox" id="enableInputTranslation" aria-label="开启或关闭输入框翻译" />
           <span class="nav-slider"></span>
         </label>
       </div>
@@ -1126,7 +1130,7 @@
     <div class="container">
       <div class="topbar">
         <h1 id="pageHeading">通用设置</h1>
-        <span id="saveMsg" class="save-status"></span>
+        <span id="saveMsg" class="save-status" role="status" aria-live="polite"></span>
       </div>
 
       <!-- 1. 通用设置 -->
@@ -1194,21 +1198,21 @@
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">默认开启译文模糊遮罩</div>
+              <label class="row-title" for="translationMask">默认开启译文模糊遮罩</label>
               <div class="row-sub">叠加模糊效果，鼠标悬停或双击编辑时自动清晰显示</div>
             </div>
             <input type="checkbox" id="translationMask" />
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">允许双击译文在线编辑</div>
+              <label class="row-title" for="enableEditTranslation">允许双击译文在线编辑</label>
               <div class="row-sub">双击双语译文可手动润色，修改按页面网址持久化记忆</div>
             </div>
             <input type="checkbox" id="enableEditTranslation" />
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">搜索结果页双语扩展</div>
+              <label class="row-title" for="enableSearchEnhancement">搜索结果页双语扩展</label>
               <div class="row-sub">在 Google、Bing、DuckDuckGo 检索非英文内容时，顶部提供英文扩展查询</div>
             </div>
             <input type="checkbox" id="enableSearchEnhancement" />
@@ -1222,49 +1226,49 @@
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">同站翻页 / 跳转自动延续翻译</div>
+              <label class="row-title" for="autoTranslateSameSite">同站翻页 / 跳转自动延续翻译</label>
               <div class="row-sub">在当前页面开启翻译后，点击同站下一页或链接时自动保持翻译状态（刷新页面则恢复原文）</div>
             </div>
             <input type="checkbox" id="autoTranslateSameSite" />
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">临时自动翻译当前网站时长（分钟）</div>
+              <label class="row-title" for="tempTranslateDomainMinutes">临时自动翻译当前网站时长（分钟）</label>
               <div class="row-sub">设为大于 0 时，手动翻译后在该时长内访问同域名均自动翻译；0 表示关闭</div>
             </div>
             <input type="number" id="tempTranslateDomainMinutes" class="row-inline-input" min="0" max="1440" />
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">立即全页并发翻译到底</div>
+              <label class="row-title" for="translateToPageEndImmediately">立即全页并发翻译到底</label>
               <div class="row-sub">跳过滚动懒加载，立即按并发数从上到下翻译完整页面</div>
             </div>
             <input type="checkbox" id="translateToPageEndImmediately" />
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">全页并发数</div>
+              <label class="row-title" for="immediateConcurrency">全页并发数</label>
               <div class="row-sub">开启立即全页翻译时的同时请求上限，建议 1 至 8</div>
             </div>
             <input type="number" id="immediateConcurrency" class="row-inline-input" min="1" max="8" />
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">保留行内 HTML 标签</div>
+              <label class="row-title" for="enableRichInlineTags">保留行内 HTML 标签</label>
               <div class="row-sub">翻译时保留超链接、加粗与行内代码结构，兼容所有翻译引擎</div>
             </div>
             <input type="checkbox" id="enableRichInlineTags" />
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">代码块与歌词逐行翻译</div>
+              <label class="row-title" for="enablePreLineTranslation">代码块与歌词逐行翻译</label>
               <div class="row-sub">对预格式化文本站点按行保留缩进与换行格式</div>
             </div>
             <input type="checkbox" id="enablePreLineTranslation" />
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">启用本地段落缓存</div>
+              <label class="row-title" for="enableCache">启用本地段落缓存</label>
               <div class="row-sub">使用 IndexedDB 按专家与术语版本隔离缓存译文，减少重复请求</div>
             </div>
             <input type="checkbox" id="enableCache" />
@@ -1280,7 +1284,7 @@
             <p class="desc">选择双语译文视觉样式，所有排版调整均在此即时呈现。</p>
           </div>
 
-          <div id="themePreviewBox" class="preview-box">
+          <div class="preview-box">
             <div class="preview-orig">Original: Design systems align engineering and design into a shared language.</div>
             <div id="themePreviewTarget" style="margin-top:6px;">译文样式实时预览：设计系统将工程与设计统一到同一套语言规范中。</div>
           </div>
@@ -1418,7 +1422,7 @@
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">默认开启无按键直接悬停翻译</div>
+              <label class="row-title" for="hoverDirectMode">默认开启无按键直接悬停翻译</label>
               <div class="row-sub">在网页内可随时按 Alt+H 快速切换</div>
             </div>
             <input type="checkbox" id="hoverDirectMode" />
@@ -1454,13 +1458,13 @@
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">英文单词自动显示音标与词典释义</div>
+              <label class="row-title" for="selectionDictionary">英文单词自动显示音标与词典释义</label>
             </div>
             <input type="checkbox" id="selectionDictionary" />
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">打开划词弹窗时自动朗读原文</div>
+              <label class="row-title" for="selectionAutoRead">打开划词弹窗时自动朗读原文</label>
             </div>
             <input type="checkbox" id="selectionAutoRead" />
           </div>
@@ -1564,16 +1568,16 @@
             </div>
           </div>
           <div class="row">
-            <div class="row-info"><div class="row-title">连按空格触发输入框翻译</div></div>
+            <div class="row-info"><label class="row-title" for="enableTripleSpaceInput">连按空格触发输入框翻译</label></div>
             <input type="checkbox" id="enableTripleSpaceInput" />
           </div>
           <div class="row">
-            <div class="row-info"><div class="row-title">在聚焦输入框右上角显示目标语种切换栏</div></div>
+            <div class="row-info"><label class="row-title" for="inputShowTargetBar">在聚焦输入框右上角显示目标语种切换栏</label></div>
             <input type="checkbox" id="inputShowTargetBar" />
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">自动中英互译</div>
+              <label class="row-title" for="enableEnToZhInput">自动中英互译</label>
               <div class="row-sub">输入英文内容时自动翻译为中文</div>
             </div>
             <input type="checkbox" id="enableEnToZhInput" />
@@ -1608,7 +1612,7 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L3 14h7l-1 8 10-12h-7l1-8z" /></svg>
               <span>批量测速</span>
             </button>
-            <span id="batchTestResult" class="field-hint"></span>
+            <span id="batchTestResult" class="field-hint" role="status" aria-live="polite"></span>
           </div>
         </div>
 
@@ -1636,7 +1640,7 @@
             </div>
           </div>
 
-          <div id="providerDynamicWrap" class="grid-2">
+          <div class="grid-2">
             <div class="field dyn-field" data-for="openai-compatible,claude,gemini,deepl,deeplx,azure-translator,volcengine,tencent,baidu,youdao,caiyun,aliyun,papago,transmart,niutrans,openl,custom-http">
               <label for="pApiUrl">接口地址</label>
               <input type="text" id="pApiUrl" />
@@ -1697,6 +1701,10 @@
               <label for="pRegion">服务区域</label>
               <input type="text" id="pRegion" placeholder="global / ap-beijing / cn-north-1" />
             </div>
+            <div class="field dyn-field" data-for="tencent">
+              <label for="pProjectId">腾讯云 ProjectId</label>
+              <input type="number" id="pProjectId" min="0" placeholder="0" />
+            </div>
             <div class="field dyn-field" data-for="openai-compatible,claude,gemini,chatgpt-oauth">
               <label for="pModel">模型名称</label>
               <input type="text" id="pModel" />
@@ -1712,12 +1720,15 @@
               </select>
             </div>
             <div class="field dyn-field" data-for="openai-compatible,azure-openai,claude,gemini">
-              <label>Temperature / Max Tokens / 超时毫秒</label>
-              <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">
-                <input type="number" step="0.1" id="pTemperature" placeholder="0" />
-                <input type="number" id="pMaxTokens" placeholder="2048" />
-                <input type="number" id="pTimeoutMs" placeholder="30000" />
+              <label>Temperature / Max Tokens</label>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                <input type="number" step="0.1" id="pTemperature" placeholder="0" aria-label="Temperature" />
+                <input type="number" id="pMaxTokens" placeholder="2048" aria-label="Max Tokens" />
               </div>
+            </div>
+            <div class="field dyn-field" data-for="openai-compatible,azure-openai,claude,gemini,deepl,deeplx,azure-translator,volcengine,tencent,baidu,youdao,caiyun,aliyun,papago,transmart,niutrans,openl,custom-http">
+              <label for="pTimeoutMs">请求超时（毫秒）</label>
+              <input type="number" id="pTimeoutMs" min="1000" max="180000" placeholder="30000" />
             </div>
             <div class="field dyn-field" data-for="custom-http">
               <label for="pHttpMethod">HTTP 方法</label>
@@ -1775,7 +1786,7 @@
 
           <div class="actions">
             <button id="testOneServiceBtn" class="btn" type="button">测试当前服务连通性</button>
-            <span id="oneTestResult" class="field-hint"></span>
+            <span id="oneTestResult" class="field-hint" role="status" aria-live="polite"></span>
           </div>
         </div>
       </section>
@@ -1860,15 +1871,15 @@
             <p class="desc">两阶段上下文感知翻译：先抽取文章主题、文风与专有名词表，再分发首屏翻译，并在译文中用虚线高亮术语以供悬停或双击查看原文。</p>
           </div>
           <div class="row">
-            <div class="row-info"><div class="row-title">开启两阶段上下文预分析</div></div>
+            <div class="row-info"><label class="row-title" for="aiRefinedEnabled">开启两阶段上下文预分析</label></div>
             <input type="checkbox" id="aiRefinedEnabled" />
           </div>
           <div class="row">
-            <div class="row-info"><div class="row-title">自动提取文章临时术语表并跨批次一致注入</div></div>
+            <div class="row-info"><label class="row-title" for="aiRefinedTerms">自动提取文章临时术语表并跨批次一致注入</label></div>
             <input type="checkbox" id="aiRefinedTerms" />
           </div>
           <div class="row">
-            <div class="row-info"><div class="row-title">在译文中标注并高亮展示提取出的术语</div></div>
+            <div class="row-info"><label class="row-title" for="aiRefinedHighlights">在译文中标注并高亮展示提取出的术语</label></div>
             <input type="checkbox" id="aiRefinedHighlights" />
           </div>
         </div>
@@ -1941,7 +1952,7 @@
             <p class="desc">配置外部 JSON 规则订阅源并按间隔自动同步更新。</p>
           </div>
           <div class="row">
-            <div class="row-info"><div class="row-title">启用远程 JSON 规则订阅源</div></div>
+            <div class="row-info"><label class="row-title" for="remoteRulesEnabled">启用远程 JSON 规则订阅源</label></div>
             <input type="checkbox" id="remoteRulesEnabled" />
           </div>
           <div class="grid-2" style="margin-top:14px;">
@@ -1975,7 +1986,7 @@
           </div>
           <div class="actions">
             <button id="validateRulesBtn" class="btn btn-primary" type="button">校验并保存自定义规则</button>
-            <span id="rulesValidationMsg" class="field-hint"></span>
+            <span id="rulesValidationMsg" class="field-hint" role="status" aria-live="polite"></span>
           </div>
         </div>
       </section>
@@ -1987,16 +1998,16 @@
             <h2>应用内快捷键</h2>
             <p class="desc">点击右侧按键框后直接按下组合键即可录制，按 Backspace 清空，按 Esc 取消。</p>
           </div>
-          <div class="row"><div class="row-info"><div class="row-title">切换翻译当前网页</div></div><input type="text" class="recorder" id="scTogglePage" readonly /></div>
-          <div class="row"><div class="row-info"><div class="row-title">切换双语对照与仅译文</div></div><input type="text" class="recorder" id="scToggleMode" readonly /></div>
-          <div class="row"><div class="row-info"><div class="row-title">切换全网页与仅正文区</div></div><input type="text" class="recorder" id="scToggleArea" readonly /></div>
-          <div class="row"><div class="row-info"><div class="row-title">切换译文模糊遮罩</div></div><input type="text" class="recorder" id="scToggleMask" readonly /></div>
-          <div class="row"><div class="row-info"><div class="row-title">立即全页并发翻译到底</div></div><input type="text" class="recorder" id="scImmediateEnd" readonly /></div>
-          <div class="row"><div class="row-info"><div class="row-title">开关无按键直接悬停翻译</div></div><input type="text" class="recorder" id="scHoverDirect" readonly /></div>
-          <div class="row"><div class="row-info"><div class="row-title">触发圈选截图 OCR</div></div><input type="text" class="recorder" id="scScreenshot" readonly /></div>
-          <div class="row"><div class="row-info"><div class="row-title">翻译当前聚焦输入框</div></div><input type="text" class="recorder" id="scInputBox" readonly /></div>
-          <div class="row"><div class="row-info"><div class="row-title">触发当前搜索页双语扩展</div></div><input type="text" class="recorder" id="scSearchBilingual" readonly /></div>
-          <div class="row"><div class="row-info"><div class="row-title">打开翻译侧边栏</div></div><input type="text" class="recorder" id="scSidePanel" readonly /></div>
+          <div class="row"><div class="row-info"><label class="row-title" for="scTogglePage">切换翻译当前网页</label></div><input type="text" class="recorder" id="scTogglePage" readonly /></div>
+          <div class="row"><div class="row-info"><label class="row-title" for="scToggleMode">切换双语对照与仅译文</label></div><input type="text" class="recorder" id="scToggleMode" readonly /></div>
+          <div class="row"><div class="row-info"><label class="row-title" for="scToggleArea">切换全网页与仅正文区</label></div><input type="text" class="recorder" id="scToggleArea" readonly /></div>
+          <div class="row"><div class="row-info"><label class="row-title" for="scToggleMask">切换译文模糊遮罩</label></div><input type="text" class="recorder" id="scToggleMask" readonly /></div>
+          <div class="row"><div class="row-info"><label class="row-title" for="scImmediateEnd">立即全页并发翻译到底</label></div><input type="text" class="recorder" id="scImmediateEnd" readonly /></div>
+          <div class="row"><div class="row-info"><label class="row-title" for="scHoverDirect">开关无按键直接悬停翻译</label></div><input type="text" class="recorder" id="scHoverDirect" readonly /></div>
+          <div class="row"><div class="row-info"><label class="row-title" for="scScreenshot">触发圈选截图 OCR</label></div><input type="text" class="recorder" id="scScreenshot" readonly /></div>
+          <div class="row"><div class="row-info"><label class="row-title" for="scInputBox">翻译当前聚焦输入框</label></div><input type="text" class="recorder" id="scInputBox" readonly /></div>
+          <div class="row"><div class="row-info"><label class="row-title" for="scSearchBilingual">触发当前搜索页双语扩展</label></div><input type="text" class="recorder" id="scSearchBilingual" readonly /></div>
+          <div class="row"><div class="row-info"><label class="row-title" for="scSidePanel">打开翻译侧边栏</label></div><input type="text" class="recorder" id="scSidePanel" readonly /></div>
           <div class="actions">
             <button id="openChromeShortcutsBtn" class="btn" type="button">打开浏览器全局快捷键设置</button>
           </div>
@@ -2011,12 +2022,12 @@
             <p class="desc">默认导出剥离所有服务密钥；勾选包含服务凭据并填写口令时，将启用 PBKDF2 与 AES-256-GCM 本地加密。</p>
           </div>
           <div class="row">
-            <div class="row-info"><div class="row-title">导出时包含自定义术语库</div></div>
+            <div class="row-info"><label class="row-title" for="exportIncludeTerms">导出时包含自定义术语库</label></div>
             <input type="checkbox" id="exportIncludeTerms" checked />
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">包含服务凭据</div>
+              <label class="row-title" for="exportIncludeSecrets">包含服务凭据</label>
               <div class="row-sub">在备份文件中包含 API Key 与 Secret，建议同时设置口令加密</div>
             </div>
             <input type="checkbox" id="exportIncludeSecrets" />
@@ -2054,18 +2065,18 @@
             <h2>隐私防火墙与开发者选项</h2>
           </div>
           <div class="row">
-            <div class="row-info"><div class="row-title">扩展总开关</div></div>
+            <div class="row-info"><label class="row-title" for="masterEnabled">扩展总开关</label></div>
             <input type="checkbox" id="masterEnabled" />
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">本地隐私脱敏防火墙</div>
+              <label class="row-title" for="enablePiiMasking">本地隐私脱敏防火墙</label>
               <div class="row-sub">发送云端翻译前在本地遮蔽邮箱、密钥、手机号、卡号、证件号与 IP，译后自动还原</div>
             </div>
             <input type="checkbox" id="enablePiiMasking" />
           </div>
           <div class="row">
-            <div class="row-info"><div class="row-title">开启调试日志</div></div>
+            <div class="row-info"><label class="row-title" for="debugMode">开启调试日志</label></div>
             <input type="checkbox" id="debugMode" />
           </div>
           <div class="section-divider"></div>

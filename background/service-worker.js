@@ -22,6 +22,7 @@ import {
   resolveMergedSiteRule,
   validateSiteRules,
 } from "../shared/site-rules.js";
+import { debugLog } from "../shared/debug.js";
 import { NavigationContinuityStore } from "./navigation-state.js";
 import { PermitGate } from "./permit-gate.js";
 import {
@@ -31,8 +32,12 @@ import {
   queryParagraphCacheBatch,
   setParagraphCacheBatch,
 } from "./cache.js";
-import { decryptConfigSecrets, encryptConfigSecrets, hasEncryptedSecrets } from "./crypto.js";
-import { detectLanguageOnDevice } from "./browser-translator.js";
+import {
+  decryptConfigSecrets,
+  encryptConfigSecrets,
+  hasEncryptedSecrets,
+  PROVIDER_SECRET_FIELDS,
+} from "./crypto.js";
 import {
   cancelChatgptOauth,
   getChatgptModels,
@@ -65,14 +70,126 @@ const activeControllers = new Map(); // key: `${tabId}:${requestId}` -> { tabId,
 // Top-frame -> nested iframe & same-site navigation continuity state per tab (persisted to storage.session)
 const navStore = new NavigationContinuityStore();
 
+// Register extension-scoped DNR session rules (initiatorDomains = [chrome.runtime.id])
+// so local LLM Origin rewrites NEVER apply to arbitrary third-party webpages (CSRF protection).
+async function syncScopedDnrRules() {
+  if (!chrome.declarativeNetRequest?.updateSessionRules || !chrome.runtime?.id) return;
+  const extId = chrome.runtime.id;
+  const rules = [
+    {
+      id: 1001,
+      priority: 1,
+      action: {
+        type: "modifyHeaders",
+        requestHeaders: [{ header: "origin", operation: "set", value: "http://127.0.0.1:11434" }],
+      },
+      condition: {
+        urlFilter: "http://*:11434/*",
+        requestDomains: ["127.0.0.1", "localhost"],
+        initiatorDomains: [extId],
+        resourceTypes: ["xmlhttprequest"],
+      },
+    },
+    {
+      id: 1002,
+      priority: 1,
+      action: {
+        type: "modifyHeaders",
+        requestHeaders: [{ header: "origin", operation: "set", value: "http://127.0.0.1:1234" }],
+      },
+      condition: {
+        urlFilter: "http://*:1234/*",
+        requestDomains: ["127.0.0.1", "localhost"],
+        initiatorDomains: [extId],
+        resourceTypes: ["xmlhttprequest"],
+      },
+    },
+    {
+      id: 1003,
+      priority: 1,
+      action: {
+        type: "modifyHeaders",
+        requestHeaders: [
+          { header: "origin", operation: "set", value: "https://transmart.qq.com" },
+          { header: "referer", operation: "set", value: "https://transmart.qq.com/" },
+        ],
+      },
+      condition: {
+        urlFilter: "https://transmart.qq.com/api/imt*",
+        initiatorDomains: [extId],
+        resourceTypes: ["xmlhttprequest"],
+      },
+    },
+  ];
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [1001, 1002, 1003],
+      addRules: rules,
+    });
+  } catch {
+    // Ignore on browsers without session DNR support
+  }
+}
+
+const PICKER_ALLOWED_RULE_FIELDS = new Set([
+  "additionalExcludeSelectors",
+  "additionalStayOriginalSelectors",
+  "additionalSelectors",
+  "skipIgnoreSelectors",
+  "additionalAtomicBlockSelectors",
+]);
+
+function isPrivilegedExtensionSender(sender) {
+  if (!sender || sender.id !== chrome.runtime.id) return false;
+  if (sender.tab) return false;
+  const extOrigin = chrome.runtime.getURL("");
+  return typeof sender.url === "string" && sender.url.startsWith(extOrigin);
+}
+
+function assertPrivilegedSender(sender, method) {
+  if (!isPrivilegedExtensionSender(sender)) {
+    throw new Error(`Permission denied for RPC "${method}"`);
+  }
+}
+
+function sanitizeConfigForContent(config) {
+  const clone = structuredClone(config);
+  for (const p of Object.values(clone.providers || {})) {
+    if (!p || typeof p !== "object") continue;
+    for (const field of PROVIDER_SECRET_FIELDS) {
+      if (field === "headersJson") {
+        if (p[field]) p[field] = "{}";
+      } else if (p[field]) {
+        p[field] = "";
+      }
+    }
+  }
+  return clone;
+}
+
+const CONTENT_WRITABLE_CONFIG_KEYS = new Set([
+  "translationMode",
+  "translationArea",
+  "translationMask",
+  "floatBallBlockUrls",
+  "inputTargetLanguage",
+]);
+
 function registerController(tabId, requestId) {
   const controller = new AbortController();
   const key = `${tabId ?? "bg"}:${requestId || crypto.randomUUID()}`;
+  const prev = activeControllers.get(key);
+  if (prev) {
+    try { prev.controller.abort(new Error("Superseded by newer request")); } catch {}
+  }
   activeControllers.set(key, { tabId: tabId ?? null, controller });
   return { key, controller };
 }
 
-function releaseController(key) {
+function releaseController(key, controller = null) {
+  const existing = activeControllers.get(key);
+  if (!existing) return;
+  if (controller && existing.controller !== controller) return;
   activeControllers.delete(key);
 }
 
@@ -109,21 +226,31 @@ function applyTabBadge(tabId, { status = "idle", count = 0, errors = 0 } = {}) {
 }
 
 let saveConfigChain = Promise.resolve();
+let cachedConfig = null;
+
+chrome.storage?.onChanged?.addListener((changes, area) => {
+  if (area === "local" && changes[CONFIG_STORAGE_KEY]) {
+    cachedConfig = mergeConfig(changes[CONFIG_STORAGE_KEY].newValue);
+  }
+});
 
 async function getConfig() {
+  if (cachedConfig) return structuredClone(cachedConfig);
   const data = await chrome.storage.local.get(CONFIG_STORAGE_KEY);
-  return mergeConfig(data[CONFIG_STORAGE_KEY]);
+  cachedConfig = mergeConfig(data[CONFIG_STORAGE_KEY]);
+  return structuredClone(cachedConfig);
 }
 
-function saveConfig(partial) {
+function saveConfig(partial, { replaceAll = false } = {}) {
   const run = async () => {
-    const current = await getConfig();
-    const next = mergeConfig({ ...current, ...(partial && typeof partial === "object" && !Array.isArray(partial) ? partial : {}) });
+    const cleanPartial = partial && typeof partial === "object" && !Array.isArray(partial) ? partial : {};
+    const next = replaceAll ? mergeConfig(cleanPartial) : mergeConfig({ ...(await getConfig()), ...cleanPartial });
+    cachedConfig = next;
     await chrome.storage.local.set({ [CONFIG_STORAGE_KEY]: next });
-    if (partial && Object.prototype.hasOwnProperty.call(partial, "remoteRules")) {
+    if (replaceAll || Object.prototype.hasOwnProperty.call(cleanPartial, "remoteRules")) {
       syncRemoteRulesAlarm(next).catch(() => {});
     }
-    return next;
+    return structuredClone(next);
   };
   const task = saveConfigChain.then(run, run);
   saveConfigChain = task.catch(() => {});
@@ -137,6 +264,9 @@ async function sendToActiveTab(message) {
 }
 
 async function handleTranslateBatch(data, sender, externalSignal = null, onPartial = null) {
+  if (externalSignal?.aborted) {
+    throw externalSignal.reason || Object.assign(new Error("Translation cancelled"), { name: "AbortError" });
+  }
   const config = await getConfig();
   const texts = Array.isArray(data?.texts) ? data.texts : [];
   if (!texts.length) return { translations: [] };
@@ -147,10 +277,24 @@ async function handleTranslateBatch(data, sender, externalSignal = null, onParti
   const to = data.to || config.targetLanguage || "zh-CN";
   const pageUrl = data.pageUrl || sender?.tab?.url || "";
   const articleContext = data.articleContext || null;
+  let siteRuleGlossaries = Array.isArray(data.siteRuleGlossaries) ? data.siteRuleGlossaries : null;
+  if (!siteRuleGlossaries && pageUrl) {
+    try {
+      const remoteRules = await getActiveRemoteRules(config).catch(() => []);
+      const rule = resolveMergedSiteRule(pageUrl, {
+        customRules: config.customSiteRules || [],
+        remoteRules,
+      });
+      siteRuleGlossaries = Array.isArray(rule?.glossaries) ? rule.glossaries : [];
+    } catch {
+      siteRuleGlossaries = [];
+    }
+  }
   const providerCfg = config.providers?.[providerId] || {};
   const tabId = sender?.tab?.id ?? null;
 
-  const variant = computeTranslationVariant(config, pageUrl, articleContext, providerId);
+  const variant = computeTranslationVariant(config, pageUrl, articleContext, providerId, siteRuleGlossaries || []);
+  debugLog(config, "sw", "handleTranslateBatch", { providerId, scene, count: texts.length, variant });
   const results = new Array(texts.length).fill(null);
   const missIndices = [];
   const missTexts = [];
@@ -158,6 +302,9 @@ async function handleTranslateBatch(data, sender, externalSignal = null, onParti
 
   if (useCache) {
     const hits = await queryParagraphCacheBatch({ service: providerId, from, to, variant, texts });
+    if (externalSignal?.aborted) {
+      throw externalSignal.reason || Object.assign(new Error("Translation cancelled"), { name: "AbortError" });
+    }
     for (let i = 0; i < texts.length; i++) {
       if (hits[i]?.translatedText) {
         results[i] = hits[i].translatedText;
@@ -213,14 +360,15 @@ async function handleTranslateBatch(data, sender, externalSignal = null, onParti
           scene,
           pageUrl,
           articleContext,
+          siteRuleGlossaries: siteRuleGlossaries || [],
           from,
           to,
           signal: controller.signal,
           onItem: typeof onPartial === "function"
-            ? (missPos, text) => {
+            ? (missPos, text, itemProviderId) => {
                 const origIdx = missIndices[missPos];
                 if (origIdx !== undefined && text) {
-                  onPartial(origIdx, text, providerId);
+                  onPartial(origIdx, text, itemProviderId || providerId);
                 }
               }
             : undefined,
@@ -228,7 +376,14 @@ async function handleTranslateBatch(data, sender, externalSignal = null, onParti
       );
       translatedMisses = resMeta.translations;
       actualProviderId = resMeta.providerId;
-      permitGate.reportSuccess(providerId);
+      if (resMeta.primaryError) {
+        const pErr = resMeta.primaryError;
+        if (pErr?.status === 429 || /\b429\b/.test(String(pErr?.message || ""))) {
+          permitGate.reportRateLimit(providerId, pErr?.retryAfterMs || 0);
+        }
+      } else {
+        permitGate.reportSuccess(providerId);
+      }
     } catch (err) {
       if (err?.status === 429 || /\b429\b/.test(String(err?.message || ""))) {
         permitGate.reportRateLimit(providerId, err?.retryAfterMs || 0);
@@ -240,18 +395,24 @@ async function handleTranslateBatch(data, sender, externalSignal = null, onParti
     for (let j = 0; j < missIndices.length; j++) {
       const idx = missIndices[j];
       const rawOut = translatedMisses[j];
-      const out = rawOut ?? missTexts[j];
+      const hasValidOut = typeof rawOut === "string" && rawOut.trim().length > 0;
+      const out = hasValidOut ? rawOut : missTexts[j];
       results[idx] = out;
-      if (useCache && typeof rawOut === "string" && rawOut.trim()) {
+      if (useCache && hasValidOut) {
         cacheWrites.push({ text: missTexts[j], translatedText: rawOut });
       }
     }
     if (cacheWrites.length) {
+      const cacheProviderId = actualProviderId || providerId;
+      const cacheVariant =
+        cacheProviderId === providerId
+          ? variant
+          : computeTranslationVariant(config, pageUrl, articleContext, cacheProviderId, siteRuleGlossaries || []);
       setParagraphCacheBatch({
-        service: actualProviderId || providerId,
+        service: cacheProviderId,
         from,
         to,
-        variant,
+        variant: cacheVariant,
         entries: cacheWrites,
       }).catch(() => {});
     }
@@ -262,7 +423,7 @@ async function handleTranslateBatch(data, sender, externalSignal = null, onParti
     };
   } finally {
     externalSignal?.removeEventListener("abort", abortForward);
-    releaseController(key);
+    releaseController(key, controller);
     if (ownerId !== null) permitGate.release(providerId, ownerId);
   }
 }
@@ -270,14 +431,16 @@ async function handleTranslateBatch(data, sender, externalSignal = null, onParti
 // --- RPC Message Router ---
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || msg.namespace !== "bilingualFlow") return false;
+  if (sender?.id && sender.id !== chrome.runtime.id) return false;
 
   (async () => {
     const { method, data } = msg;
+    const isContentSender = Boolean(sender?.tab);
     switch (method) {
-      case "ping":
-        return "pong";
-      case "getConfig":
-        return getConfig();
+      case "getConfig": {
+        const cfg = await getConfig();
+        return isContentSender ? sanitizeConfigForContent(cfg) : cfg;
+      }
       case "getFrameBootstrap": {
         await navStore.ensureHydrated();
         const cfg = await getConfig();
@@ -285,7 +448,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const remoteRules = await getActiveRemoteRules(cfg).catch(() => []);
         const generatedRules = getGeneratedRulesForUrl(url);
         let continueTranslation = null;
-        const isTopFrame = data?.isTopFrame ?? (sender?.frameId === 0 || sender?.frameId === undefined);
+        // Trust Chrome's authoritative sender.frameId === 0 instead of client-spoofable data.isTopFrame
+        const isTopFrame = sender?.frameId === 0 || (sender?.frameId === undefined && data?.isTopFrame !== false);
         if (isTopFrame && url) {
           const tabId = sender?.tab?.id ?? null;
           let openerTabId = sender?.tab?.openerTabId ?? null;
@@ -308,7 +472,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           });
         }
         return {
-          config: cfg,
+          config: isContentSender ? sanitizeConfigForContent(cfg) : cfg,
           remoteRules,
           generatedRules,
           continueTranslation,
@@ -320,25 +484,41 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       case "getBuiltinRulesSummary":
         return getBuiltinRulesSummary();
-      case "saveConfig":
+      case "saveConfig": {
+        if (isContentSender) {
+          // Content scripts may only update UI-facing preference keys, never provider credentials/endpoints
+          const filtered = {};
+          for (const [k, v] of Object.entries(data && typeof data === "object" ? data : {})) {
+            if (CONTENT_WRITABLE_CONFIG_KEYS.has(k)) filtered[k] = v;
+          }
+          const saved = await saveConfig(filtered);
+          return sanitizeConfigForContent(saved);
+        }
+        assertPrivilegedSender(sender, method);
         return saveConfig(data);
+      }
       case "translateBatch":
         return handleTranslateBatch(data, sender);
-      case "cancelTranslation":
-        abortControllersForTab(sender?.tab?.id ?? data?.tabId ?? null, data?.requestId || null);
+      case "cancelTranslation": {
+        const tabId = isContentSender ? sender.tab.id : (data?.tabId ?? null);
+        abortControllersForTab(tabId, data?.requestId || null);
         return true;
+      }
       case "translateImage": {
         const config = await getConfig();
-        const scene = data.scene || "screenshotArea";
-        const providerId = data.providerId || resolveSceneProviderId(config, scene);
+        const scene = data?.scene || "screenshotArea";
+        const providerId = data?.providerId || resolveSceneProviderId(config, scene);
         if (!data?.dataUrl) throw new Error("缺少截图数据");
         const boxes = await translateImageWithVision(data.dataUrl, config, {
           providerId,
-          to: data.to,
+          to: data?.to,
         });
         return { boxes };
       }
       case "captureVisibleTab": {
+        if (isContentSender && sender?.frameId !== undefined && sender.frameId !== 0) {
+          throw new Error("Only top frame can capture visible tab");
+        }
         let windowId = sender?.tab?.windowId;
         if (!windowId && sender?.tab?.id) {
           windowId = (await chrome.tabs.get(sender.tab.id)).windowId;
@@ -365,43 +545,128 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
       }
       case "testService": {
+        assertPrivilegedSender(sender, method);
         const config = await getConfig();
         return testTranslationService(data?.providerId || config.activeProvider, config);
       }
-      case "detectLanguage":
-        return detectLanguageOnDevice(data?.text || "");
       case "getCacheStats":
+        assertPrivilegedSender(sender, method);
         return getCacheStats();
       case "clearCache": {
+        assertPrivilegedSender(sender, method);
         const before = await getCacheStats();
         await clearAllCache();
+        await chrome.storage?.local?.remove?.("bilingualFlowEditOverrides").catch?.(() => {});
         return { clearedCount: before.entries || 0 };
       }
       case "getPermitSnapshot":
+        assertPrivilegedSender(sender, method);
         return permitGate.snapshot();
       case "validateRules":
         return validateSiteRules(data?.rules ?? data);
+      case "upsertCustomSiteRule": {
+        if (isContentSender) {
+          if (sender?.frameId !== undefined && sender.frameId !== 0) {
+            throw new Error("Only top frame can modify site rules");
+          }
+        } else {
+          assertPrivilegedSender(sender, method);
+        }
+        const field = String(data?.field || "").trim();
+        if (!PICKER_ALLOWED_RULE_FIELDS.has(field)) {
+          throw new Error(`Disallowed site rule field: ${field}`);
+        }
+        const selector = String(data?.selector || "").trim();
+        if (!selector || selector.length > 300 || /[\u0000-\u001F\u007F]/.test(selector)) {
+          throw new Error("Invalid CSS selector");
+        }
+        const rawUrl = isContentSender ? (sender?.tab?.url || "") : (data?.pageUrl || "");
+        let host = "";
+        try {
+          const parsedUrl = new URL(rawUrl);
+          if (parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:") {
+            host = parsedUrl.hostname.toLowerCase();
+          }
+        } catch {}
+        if (!host) {
+          throw new Error("Unsupported page URL for site rule picker");
+        }
+        const cfg = await getConfig();
+        const existing = Array.isArray(cfg.customSiteRules) ? structuredClone(cfg.customSiteRules) : [];
+        const pickerId = `picker-${host}`;
+        let idx = existing.findIndex(
+          (r) =>
+            r &&
+            (r.id === pickerId ||
+              (Array.isArray(r.matches) && r.matches.length === 1 && String(r.matches[0]).toLowerCase() === host)),
+        );
+        const remove = Boolean(data?.remove);
+        let updatedRule = null;
+        if (remove) {
+          if (idx >= 0) {
+            const rule = existing[idx];
+            if (Array.isArray(rule[field])) {
+              rule[field] = rule[field].filter((s) => s !== selector);
+              if (rule[field].length === 0) delete rule[field];
+            }
+            const hasRemainingFields = Object.keys(rule).some((k) => k !== "id" && k !== "matches");
+            if (!hasRemainingFields && rule.id === pickerId) {
+              existing.splice(idx, 1);
+            } else {
+              updatedRule = rule;
+            }
+          }
+        } else {
+          if (idx < 0) {
+            updatedRule = { id: pickerId, matches: [host], [field]: [selector] };
+            existing.push(updatedRule);
+          } else {
+            const rule = existing[idx];
+            const prevList = Array.isArray(rule[field]) ? rule[field] : [];
+            if (!prevList.includes(selector)) {
+              rule[field] = [...prevList, selector];
+            }
+            updatedRule = rule;
+          }
+        }
+        if (existing.length > 0) {
+          const validation = validateSiteRules(existing);
+          if (!validation.ok) {
+            throw new Error(validation.errors?.[0] || "Site rule validation failed");
+          }
+        }
+        await saveConfig({ customSiteRules: existing });
+        return { saved: true, host, rule: updatedRule };
+      }
       case "getRemoteRules": {
         const config = await getConfig();
         return getActiveRemoteRules(config);
       }
       case "refreshRemoteRules": {
+        assertPrivilegedSender(sender, method);
         const config = await getConfig();
         return refreshRemoteRulesNow(config);
       }
       case "chatgptOauthStatus":
+        assertPrivilegedSender(sender, method);
         return getChatgptOauthStatus();
       case "chatgptOauthStart":
+        assertPrivilegedSender(sender, method);
         return startChatgptOauth();
       case "chatgptOauthCancel":
+        assertPrivilegedSender(sender, method);
         return cancelChatgptOauth();
       case "chatgptOauthLogout":
+        assertPrivilegedSender(sender, method);
         return logoutChatgptOauth();
       case "chatgptOauthImportCodex":
+        assertPrivilegedSender(sender, method);
         return importCodexCliAuth(data?.json || "");
       case "chatgptOauthModels":
+        assertPrivilegedSender(sender, method);
         return getChatgptModels(Boolean(data?.force));
       case "exportConfig": {
+        assertPrivilegedSender(sender, method);
         const config = await getConfig();
         let out = structuredClone(config);
         if (data?.includeTerms === false) {
@@ -415,22 +680,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         } else {
           for (const p of Object.values(out.providers || {})) {
             if (!p || typeof p !== "object") continue;
-            if (p.apiKey) p.apiKey = "";
-            if (p.secretKey) p.secretKey = "";
-            if (p.accessKeySecret) p.accessKeySecret = "";
-            if (p.clientSecret) p.clientSecret = "";
-            if (p.token) p.token = "";
-            if (p.headersJson) p.headersJson = "{}";
+            for (const field of PROVIDER_SECRET_FIELDS) {
+              if (field === "headersJson") {
+                if (p[field]) p[field] = "{}";
+              } else if (p[field]) {
+                p[field] = "";
+              }
+            }
           }
         }
         return out;
       }
-      case "exportEncryptedConfig": {
-        const config = await getConfig();
-        if (!data?.password) throw new Error("需要提供加密口令");
-        return encryptConfigSecrets(config, data.password);
-      }
       case "importEncryptedConfig": {
+        assertPrivilegedSender(sender, method);
         const rawCfg = data?.config;
         if (!rawCfg || typeof rawCfg !== "object" || Array.isArray(rawCfg)) {
           throw new Error("配置数据格式无效（需要 JSON 对象）");
@@ -446,13 +708,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         const plain = data.password
           ? await decryptConfigSecrets(rawCfg, data.password)
-          : rawCfg;
-        return saveConfig(plain);
+          : structuredClone(rawCfg);
+        if (data.preserveLocalSecrets) {
+          const currentCfg = await getConfig();
+          for (const [id, curP] of Object.entries(currentCfg.providers || {})) {
+            const incomingP = plain.providers?.[id];
+            if (!incomingP || typeof incomingP !== "object" || !curP || typeof curP !== "object") continue;
+            for (const field of PROVIDER_SECRET_FIELDS) {
+              const incomingVal = incomingP[field];
+              const isEmptySecret = !incomingVal || (field === "headersJson" && String(incomingVal).trim() === "{}");
+              if (isEmptySecret && curP[field]) {
+                incomingP[field] = curP[field];
+              }
+            }
+          }
+        }
+        return saveConfig(plain, { replaceAll: true });
       }
       case "resetConfig": {
-        const fresh = structuredClone(DEFAULT_CONFIG);
-        await chrome.storage.local.set({ [CONFIG_STORAGE_KEY]: fresh });
-        return fresh;
+        assertPrivilegedSender(sender, method);
+        return saveConfig(structuredClone(DEFAULT_CONFIG), { replaceAll: true });
       }
       case "openSidePanel": {
         const winId = sender?.tab?.windowId ?? (await chrome.windows.getCurrent()).id;
@@ -463,7 +738,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         await chrome.runtime.openOptionsPage();
         return true;
       case "setBadge": {
-        const tabId = data?.tabId || sender?.tab?.id;
+        const tabId = isContentSender ? sender.tab.id : (data?.tabId || sender?.tab?.id);
         if (tabId) {
           if (data?.status) {
             applyTabBadge(tabId, data);
@@ -494,9 +769,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       case "broadcastToTabFrames": {
         await navStore.ensureHydrated();
-        const tabId = sender?.tab?.id ?? data?.tabId;
+        const tabId = isContentSender ? sender.tab.id : (data?.tabId ?? null);
         if (!tabId) return false;
-        if (data?.payload && typeof data.payload === "object") {
+        const isTopSender = !isContentSender || sender?.frameId === 0 || sender?.frameId === undefined;
+        if (isTopSender && data?.payload && typeof data.payload === "object") {
           const cfg = await getConfig();
           const patch = {};
           if (data.payload.active !== undefined) patch.active = data.payload.active;
@@ -529,8 +805,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return true;
 });
 
+function safePostPort(port, controller, payload) {
+  if (controller.signal.aborted) return false;
+  try {
+    port.postMessage(payload);
+    return true;
+  } catch {
+    controller.abort(new Error("Port disconnected"));
+    return false;
+  }
+}
+
 // --- Long-lived Ports ("fetchStream" for LLM / AI Chat streaming & "translateStream" for abortable batching) ---
 chrome.runtime.onConnect.addListener((port) => {
+  if (port.sender?.id && port.sender.id !== chrome.runtime.id) {
+    try { port.disconnect(); } catch {}
+    return;
+  }
+
   if (port.name === "fetchStream") {
     const controller = new AbortController();
     port.onDisconnect.addListener(() => controller.abort());
@@ -550,9 +842,9 @@ chrome.runtime.onConnect.addListener((port) => {
             providerId: msg.providerId,
             config,
             signal: controller.signal,
-            onDelta: (delta, acc) => port.postMessage({ type: "delta", delta, full: acc }),
+            onDelta: (delta, acc) => safePostPort(port, controller, { type: "delta", delta, full: acc }),
           });
-          port.postMessage({ type: "done", full });
+          safePostPort(port, controller, { type: "done", full });
           return;
         }
         const { translations } = await translateTextsWithMeta([msg.text], config, {
@@ -561,13 +853,13 @@ chrome.runtime.onConnect.addListener((port) => {
           to: msg.to,
           signal: controller.signal,
           onDelta: (delta, full) => {
-            port.postMessage({ type: "delta", delta, full });
+            safePostPort(port, controller, { type: "delta", delta, full });
           },
         });
-        port.postMessage({ type: "done", full: translations[0] || "" });
+        safePostPort(port, controller, { type: "done", full: translations[0] || "" });
       } catch (err) {
         if (!controller.signal.aborted) {
-          port.postMessage({ type: "error", error: err?.message || String(err) });
+          safePostPort(port, controller, { type: "error", error: err?.message || String(err) });
         }
       }
     });
@@ -589,19 +881,13 @@ chrome.runtime.onConnect.addListener((port) => {
           port.sender,
           controller.signal,
           (index, text, providerId) => {
-            if (!controller.signal.aborted) {
-              try {
-                port.postMessage({ type: "partial", requestId: msg.requestId, index, text, providerId });
-              } catch {}
-            }
+            safePostPort(port, controller, { type: "partial", requestId: msg.requestId, index, text, providerId });
           },
         );
-        if (!controller.signal.aborted) {
-          port.postMessage({ type: "done", requestId: msg.requestId, value: res });
-        }
+        safePostPort(port, controller, { type: "done", requestId: msg.requestId, value: res });
       } catch (err) {
         if (!controller.signal.aborted) {
-          port.postMessage({ type: "error", requestId: msg.requestId, error: err?.message || String(err) });
+          safePostPort(port, controller, { type: "error", requestId: msg.requestId, error: err?.message || String(err) });
         }
       }
     });
@@ -614,6 +900,13 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   permitGate.releaseTab(tabId);
   await navStore.ensureHydrated();
   navStore.onTabRemoved(tabId);
+});
+
+chrome.tabs.onReplaced?.addListener(async (_addedTabId, removedTabId) => {
+  abortControllersForTab(removedTabId);
+  permitGate.releaseTab(removedTabId);
+  await navStore.ensureHydrated();
+  navStore.onTabRemoved(removedTabId);
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
@@ -629,29 +922,42 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
 // --- Context Menus ---
 function setupContextMenus() {
   chrome.contextMenus.removeAll(() => {
-    chrome.contextMenus.create({
-      id: "bf-toggle-page",
-      title: "切换双语翻译当前网页",
-      contexts: ["page"],
-    });
-    chrome.contextMenus.create({
-      id: "bf-translate-selection",
-      title: "翻译选中文本",
-      contexts: ["selection"],
-    });
+    void chrome.runtime.lastError;
+    chrome.contextMenus.create(
+      {
+        id: "bf-toggle-page",
+        title: "切换双语翻译当前网页",
+        contexts: ["page"],
+      },
+      () => void chrome.runtime.lastError,
+    );
+    chrome.contextMenus.create(
+      {
+        id: "bf-translate-selection",
+        title: "翻译选中文本",
+        contexts: ["selection"],
+      },
+      () => void chrome.runtime.lastError,
+    );
   });
 }
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (!tab?.id) return;
   if (info.menuItemId === "bf-toggle-page") {
-    chrome.tabs.sendMessage(tab.id, { namespace: "bilingualFlow", action: "toggleTranslatePage" }).catch(() => {});
+    chrome.tabs.sendMessage(tab.id, { namespace: "bilingualFlow", action: "toggleTranslatePage" }, { frameId: 0 }).catch(() => {});
   } else if (info.menuItemId === "bf-translate-selection") {
-    chrome.tabs.sendMessage(tab.id, {
-      namespace: "bilingualFlow",
-      action: "translateSelection",
-      text: info.selectionText,
-    }).catch(() => {});
+    chrome.tabs
+      .sendMessage(
+        tab.id,
+        {
+          namespace: "bilingualFlow",
+          action: "translateSelection",
+          text: info.selectionText,
+        },
+        { frameId: info.frameId ?? 0 },
+      )
+      .catch(() => {});
   }
 });
 
@@ -669,23 +975,32 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
   };
   const action = actionMap[command];
   if (action) {
-    await sendToActiveTab({ namespace: "bilingualFlow", action });
+    const targetTabId = tab?.id;
+    const opts = action === "translateInputBox" ? undefined : { frameId: 0 };
+    if (targetTabId) {
+      chrome.tabs.sendMessage(targetTabId, { namespace: "bilingualFlow", action }, opts).catch(() => {});
+    } else {
+      await sendToActiveTab({ namespace: "bilingualFlow", action });
+    }
   }
 });
 
-// --- Background Alarms (OAuth polling + 24h Remote Rule Sync) ---
+// --- Background Alarms & Extension-Scoped DNR Rules ---
 registerChatgptOauthPolling();
 registerRemoteRulesScheduler(getConfig);
+syncScopedDnrRules();
 
 // --- Install & Startup ---
 chrome.runtime.onInstalled.addListener(async () => {
   setupContextMenus();
+  await syncScopedDnrRules();
   const cfg = await getConfig();
   await chrome.storage.local.set({ [CONFIG_STORAGE_KEY]: cfg });
   await pruneExpiredCache(cfg.cacheMaxAgeDays || 30);
 });
 
 chrome.runtime.onStartup.addListener(async () => {
+  await syncScopedDnrRules();
   const cfg = await getConfig();
   await pruneExpiredCache(cfg.cacheMaxAgeDays || 30);
 });

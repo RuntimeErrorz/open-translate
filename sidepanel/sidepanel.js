@@ -11,6 +11,9 @@ let chatMessages = [];
 let lastTranslation = "";
 let chatInFlight = false;
 let activeTabName = "translate";
+let streamGen = 0;
+let activeStreamingMsg = null;
+let activeStreamingDiv = null;
 
 async function init() {
   config = await rpc("getConfig");
@@ -31,7 +34,11 @@ async function init() {
     btn.addEventListener("click", () => {
       const target = btn.dataset.tab;
       activeTabName = target;
-      tabBtns.forEach((b) => b.classList.toggle("active", b === btn));
+      tabBtns.forEach((b) => {
+        const isActive = b === btn;
+        b.classList.toggle("active", isActive);
+        b.setAttribute("aria-selected", String(isActive));
+      });
       panes.forEach((p) => p.classList.toggle("active", p.id === `pane-${target}`));
       if (target === "page") refreshPageTab();
     });
@@ -54,7 +61,19 @@ async function init() {
   langSel.value = config.targetLanguage;
 
   function stopStream() {
+    streamGen += 1;
     chatInFlight = false;
+    if (activeStreamingMsg) {
+      if (activeStreamingMsg.content === "…") {
+        const idx = chatMessages.indexOf(activeStreamingMsg);
+        if (idx >= 0) chatMessages.splice(idx, 1);
+      } else if (activeStreamingMsg.ephemeral) {
+        activeStreamingMsg.ephemeral = false;
+      }
+      activeStreamingMsg = null;
+      activeStreamingDiv = null;
+      renderChat();
+    }
     if (activePort) {
       const p = activePort;
       activePort = null;
@@ -97,6 +116,8 @@ async function init() {
     for (const item of historyItems) {
       const row = document.createElement("div");
       row.className = "hist-item";
+      row.setAttribute("role", "button");
+      row.tabIndex = 0;
       const srcDiv = document.createElement("div");
       srcDiv.style.fontWeight = "600";
       srcDiv.textContent = item.source.slice(0, 70);
@@ -104,10 +125,17 @@ async function init() {
       outDiv.style.color = "var(--muted)";
       outDiv.textContent = item.translated.slice(0, 90);
       row.append(srcDiv, outDiv);
-      row.addEventListener("click", () => {
+      const loadEntry = () => {
         inputText.value = item.source;
         lastTranslation = item.translated;
         output.textContent = item.translated;
+      };
+      row.addEventListener("click", loadEntry);
+      row.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          loadEntry();
+        }
       });
       historyList.appendChild(row);
     }
@@ -238,10 +266,18 @@ async function init() {
     const source = gSource.value.trim();
     const target = gTarget.value.trim();
     if (!source || !target) return;
-    const next = [...getQuickGlossaryEntries(), { source, target }];
-    await saveQuickGlossaryEntries(next).catch(() => {});
-    gSource.value = "";
-    gTarget.value = "";
+    const existing = getQuickGlossaryEntries();
+    const key = source.toLowerCase();
+    const next = existing.filter((e) => String(e?.source || "").trim().toLowerCase() !== key);
+    next.push({ source, target });
+    try {
+      await saveQuickGlossaryEntries(next);
+      gSource.value = "";
+      gTarget.value = "";
+      statusEl.textContent = "术语已保存";
+    } catch (err) {
+      statusEl.textContent = `术语保存失败：${err?.message || "未知错误"}`;
+    }
   });
 
   // Migrate legacy flat config.glossary automatically if present
@@ -255,27 +291,39 @@ async function init() {
   const chatInput = document.getElementById("chatInput");
 
   function renderChat() {
+    const nearBottom = chatLog.scrollHeight - chatLog.scrollTop - chatLog.clientHeight < 48;
     chatLog.textContent = "";
+    activeStreamingDiv = null;
     for (const m of chatMessages) {
       const div = document.createElement("div");
       div.className = `msg ${m.role}`;
       div.textContent = m.content;
+      if (m === activeStreamingMsg) activeStreamingDiv = div;
       chatLog.appendChild(div);
     }
-    chatLog.scrollTop = chatLog.scrollHeight;
+    if (nearBottom) chatLog.scrollTop = chatLog.scrollHeight;
   }
 
   async function sendChat(promptText, includePageContext = false) {
     const content = promptText.trim();
     if (!content || chatInFlight) return;
     stopStream();
+    const myGen = ++streamGen;
     chatInFlight = true;
 
     let pageContext = "";
     if (includePageContext) {
       const tab = await getActiveTab().catch(() => null);
+      if (myGen !== streamGen) {
+        chatInFlight = false;
+        return;
+      }
       if (tab?.id) {
-        const snap = await sendTabMessage(tab.id, "getPageTextSnapshot", { maxChars: 2800 });
+        const snap = await sendTabMessage(tab.id, "getPageTextSnapshot", { maxChars: 2800 }, { frameId: 0 });
+        if (myGen !== streamGen) {
+          chatInFlight = false;
+          return;
+        }
         if (snap.ok && snap.value?.text) {
           pageContext = `Page URL: ${snap.value.url || tab.url || ""}\nTitle: ${snap.value.title || tab.title || ""}\n\nArticle Excerpt:\n${snap.value.text}`;
         } else if (tab.url) {
@@ -284,15 +332,27 @@ async function init() {
       }
     }
 
-    const requestHistory = chatMessages
+    const validHistory = chatMessages
       .filter((m) => !m.ephemeral && m.content && m.content !== "…")
       .map(({ role, content: c }) => ({ role, content: c }));
+    // Cap conversation context sent to LLM (last 20 turns / ~16k chars) to prevent HTTP 400 overflow
+    const requestHistory = [];
+    let historyChars = content.length;
+    for (let i = validHistory.length - 1; i >= 0 && requestHistory.length < 20; i--) {
+      const item = validHistory[i];
+      if (historyChars + item.content.length > 16000) break;
+      requestHistory.unshift(item);
+      historyChars += item.content.length;
+    }
     requestHistory.push({ role: "user", content });
 
     chatMessages.push({ role: "user", content });
     const assistantMsg = { role: "assistant", content: "…", ephemeral: true };
     chatMessages.push(assistantMsg);
+    if (chatMessages.length > 60) chatMessages = chatMessages.slice(-60);
+    activeStreamingMsg = assistantMsg;
     renderChat();
+    chatLog.scrollTop = chatLog.scrollHeight;
     statusEl.textContent = "AI 思考中…";
 
     const port = chrome.runtime.connect({ name: "fetchStream" });
@@ -301,36 +361,50 @@ async function init() {
 
     const releasePort = () => {
       chatInFlight = false;
+      if (activeStreamingMsg === assistantMsg) {
+        activeStreamingMsg = null;
+        activeStreamingDiv = null;
+      }
       if (activePort === port) activePort = null;
       try { port.disconnect(); } catch {}
     };
 
     port.onMessage.addListener((msg) => {
-      if (activePort !== port) return;
+      if (activePort !== port || myGen !== streamGen) return;
       if (msg.type === "delta") {
         assistantMsg.content = msg.full;
-        renderChat();
+        if (activeStreamingDiv?.isConnected) {
+          const nearBottom = chatLog.scrollHeight - chatLog.scrollTop - chatLog.clientHeight < 48;
+          activeStreamingDiv.textContent = msg.full;
+          if (nearBottom) chatLog.scrollTop = chatLog.scrollHeight;
+        } else {
+          renderChat();
+        }
       } else if (msg.type === "done") {
         settled = true;
         assistantMsg.content = msg.full || "";
         assistantMsg.ephemeral = !assistantMsg.content;
+        releasePort();
         renderChat();
         statusEl.textContent = "完成";
-        releasePort();
       } else if (msg.type === "error") {
         settled = true;
         assistantMsg.content = `错误：${msg.error}`;
         assistantMsg.ephemeral = true;
+        releasePort();
         renderChat();
         statusEl.textContent = "失败";
-        releasePort();
       }
     });
 
     port.onDisconnect.addListener(() => {
       chatInFlight = false;
+      if (activeStreamingMsg === assistantMsg) {
+        activeStreamingMsg = null;
+        activeStreamingDiv = null;
+      }
       if (activePort === port) activePort = null;
-      if (!settled) {
+      if (!settled && myGen === streamGen) {
         if (assistantMsg.content === "…") {
           assistantMsg.content = "连接已中断";
         }
@@ -351,6 +425,7 @@ async function init() {
 
   document.getElementById("chatSendBtn").addEventListener("click", () => {
     const val = chatInput.value;
+    if (chatInFlight || !val.trim()) return;
     chatInput.value = "";
     sendChat(val, true);
   });
@@ -366,6 +441,7 @@ async function init() {
   chatInput.addEventListener("keydown", (ev) => {
     if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
       const val = chatInput.value;
+      if (chatInFlight || !val.trim()) return;
       chatInput.value = "";
       sendChat(val, true);
     }
@@ -464,24 +540,40 @@ async function init() {
     }
     setTimeout(refreshPageTab, 400);
   });
+  document.getElementById("pageRulePickerBtn")?.addEventListener("click", async () => {
+    const tab = await getActiveTab().catch(() => null);
+    const res = await sendTabMessage(tab?.id, "startRulePicker", {}, { frameId: 0 });
+    if (!res.ok) {
+      pageInfo.textContent = t("popup.toggleFailed");
+      return;
+    }
+    statusEl.textContent = "已在当前页面启动规则拾取器";
+  });
 
   chrome.tabs.onActivated?.addListener(() => {
     if (activeTabName === "page") refreshPageTab();
   });
-  chrome.tabs.onUpdated?.addListener((_tabId, info) => {
-    if (activeTabName === "page" && info.status === "complete") refreshPageTab();
+  chrome.tabs.onUpdated?.addListener((_tabId, info, updatedTab) => {
+    if (activeTabName === "page" && info.status === "complete" && updatedTab?.active) refreshPageTab();
   });
 
   // Live config sync when changed from Popup or Options
   chrome.storage?.onChanged?.addListener((changes, area) => {
     if (area !== "local" || !changes[CONFIG_STORAGE_KEY]) return;
+    const prevCfg = config;
     config = mergeConfig(changes[CONFIG_STORAGE_KEY].newValue);
     setUiLocaleOverride(config.uiLanguage);
     applyI18nToDom(document);
-    if (config.activeProvider && providerSel.querySelector(`option[value="${CSS.escape(config.activeProvider)}"]`)) {
+    if (
+      config.activeProvider &&
+      config.activeProvider !== prevCfg?.activeProvider &&
+      providerSel.querySelector(`option[value="${CSS.escape(config.activeProvider)}"]`)
+    ) {
       providerSel.value = config.activeProvider;
     }
-    if (config.targetLanguage) langSel.value = config.targetLanguage;
+    if (config.targetLanguage && config.targetLanguage !== prevCfg?.targetLanguage) {
+      langSel.value = config.targetLanguage;
+    }
     renderGlossary();
   });
 
@@ -489,4 +581,7 @@ async function init() {
   await loadHistory();
 }
 
-init().catch(() => {});
+init().catch((err) => {
+  const statusEl = document.getElementById("streamStatus");
+  if (statusEl) statusEl.textContent = err?.message || "侧边栏初始化失败";
+});

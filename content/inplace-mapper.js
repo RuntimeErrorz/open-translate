@@ -5,13 +5,20 @@
  * listeners remain 100% untouched in Translation-Only mode.
  */
 
-import { WRAPPER_CLASS, collectElementTextNodes, renderTranslatedIntoFragment, stripPlaceholderTags } from "./dom-walker.js";
+import {
+  WRAPPER_CLASS,
+  collectElementTextNodes,
+  decodeHtmlEntitiesText,
+  renderTranslatedIntoFragment,
+  stripPlaceholderTags,
+} from "./dom-walker.js";
+
+const RTL_LANGS = new Set(["ar", "he", "fa", "ur"]);
 
 function isEllipsisOrNbsp(node) {
   const val = node.nodeValue || "";
   const trimmed = val.trim();
   if (!trimmed) return true;
-  if (/^[\s\u00A0]+$/.test(val) && val.includes("\u00A0")) return true;
   if (/^(?:\.|\u2026|\u22EF|\u3002|\u00B7|\u2022|\uFE19){3,}$/.test(trimmed)) return true;
   return false;
 }
@@ -238,8 +245,10 @@ export function applyInPlaceTextReplacement(
         checkVisibility: el?.isConnected !== false,
         excludeSelectors: filterOpts.excludeSelectors || [],
         stayOriginalSelectors: filterOpts.stayOriginalSelectors || [],
+        skipLayoutReads: Boolean(filterOpts.skipLayoutReads),
       });
-  const plainTranslated = stripTags(translatedText).trim();
+  const stripped = stripTags(translatedText).trim();
+  const plainTranslated = tagMap?.length > 0 ? decodeHtmlEntitiesText(stripped) : stripped;
   const prevLang = el.hasAttribute("lang") ? el.getAttribute("lang") : null;
   const backup = {
     items: [],
@@ -255,24 +264,57 @@ export function applyInPlaceTextReplacement(
     return backup;
   }
 
-  if (targetLang) el.setAttribute("lang", targetLang);
-  if (!el.hasAttribute("data-bf-translation-only")) {
-    el.setAttribute("data-bf-translation-only", "1");
-    backup.addedTranslationOnlyAttr = true;
+  // Fast Path: single meaningful TextNode (covers links, navs, table cells, dates, cards, headings).
+  // Skip fast path if a stayOriginal inline tag (e.g. <code>) exists AND was reordered by translation.
+  const hasStayOriginal = Array.isArray(tagMap) && tagMap.some((t) => t?.stayOriginal);
+  let stayOriginalReordered = false;
+  if (sourceNodes.length === 1 && hasStayOriginal && typeof translatedText === "string") {
+    const stayIdx = tagMap.findIndex((t) => t?.stayOriginal);
+    const stayEl = tagMap[stayIdx]?.originalEl;
+    const node = sourceNodes[0];
+    const origPos =
+      stayEl && typeof node.compareDocumentPosition === "function"
+        ? node.compareDocumentPosition(stayEl)
+        : 0;
+    const stayAfterInSource = Boolean(origPos & 4); // Node.DOCUMENT_POSITION_FOLLOWING
+    const stayBeforeInSource = Boolean(origPos & 2); // Node.DOCUMENT_POSITION_PRECEDING
+    const markerRe = new RegExp(`<span\\b[^>]*\\bid\\s*=\\s*["']?${stayIdx}["']?[^>]*>(?:<\\/span\\s*>)?`, "i");
+    const m = markerRe.exec(translatedText);
+    if (m) {
+      const beforeText = stripTags(translatedText.slice(0, m.index)).trim();
+      const afterText = stripTags(translatedText.slice(m.index + m[0].length)).trim();
+      if (
+        (beforeText && afterText) ||
+        (stayAfterInSource && !beforeText && afterText) ||
+        (stayBeforeInSource && beforeText && !afterText)
+      ) {
+        stayOriginalReordered = true;
+      }
+    }
   }
 
-  // Fast Path: single meaningful TextNode (covers links, navs, table cells, dates, cards, headings)
-  if (sourceNodes.length === 1) {
+  if (sourceNodes.length === 1 && !stayOriginalReordered) {
     const node = sourceNodes[0];
     const orig = node.nodeValue || "";
     const parentSig = elementSignature(node.parentElement);
     if (parentSig.includes("href:") && isMention(orig) && !isMention(plainTranslated)) {
       return backup;
     }
+    if (targetLang) el.setAttribute("lang", targetLang);
+    if (!el.hasAttribute("data-bf-translation-only")) {
+      el.setAttribute("data-bf-translation-only", "1");
+      backup.addedTranslationOnlyAttr = true;
+    }
     const nextVal = preserveEdgeAndNewlines(orig, plainTranslated);
     node.nodeValue = nextVal;
     backup.items.push({ node, original: orig, mapped: nextVal });
     return backup;
+  }
+
+  if (targetLang) el.setAttribute("lang", targetLang);
+  if (!el.hasAttribute("data-bf-translation-only")) {
+    el.setAttribute("data-bf-translation-only", "1");
+    backup.addedTranslationOnlyAttr = true;
   }
 
   // Token-Level Structural Mapping for multi-node / rich inline elements
@@ -369,17 +411,29 @@ export function applyInPlaceTextReplacement(
       continue;
     }
     hiddenSet.add(origEl);
+    const prevDisplay = origEl.style.getPropertyValue?.("display") ?? (origEl.style.display || "");
+    const prevDisplayPriority = origEl.style.getPropertyPriority?.("display") || "";
     backup.hiddenOriginals.push({
       el: origEl,
-      prevDisplay: origEl.style.display || "",
+      prevDisplay,
+      prevDisplayPriority,
     });
-    origEl.style.display = "none";
+    if (typeof origEl.style.setProperty === "function") {
+      origEl.style.setProperty("display", "none", "important");
+    } else {
+      origEl.style.display = "none";
+    }
   }
   if (doc?.createElement) {
     const wrapper = doc.createElement("font");
     wrapper.className = `notranslate ${WRAPPER_CLASS} bf-translation-only-fallback`;
     wrapper.setAttribute("translate", "no");
-    if (targetLang) wrapper.setAttribute("lang", targetLang);
+    if (targetLang) {
+      wrapper.setAttribute("lang", targetLang);
+      if (RTL_LANGS.has(String(targetLang).split("-")[0].toLowerCase())) {
+        wrapper.setAttribute("dir", "rtl");
+      }
+    }
     const inner = doc.createElement("font");
     inner.className = "bf-translate-inner";
     if (plainTranslated.includes("\n") || String(translatedText || "").includes("\n")) {
@@ -394,16 +448,21 @@ export function applyInPlaceTextReplacement(
   return backup;
 }
 
-export function revertInPlaceTextReplacement(el, backup) {
+export function revertInPlaceTextReplacement(el, backup, { preserveHostMutations = false } = {}) {
   if (!backup) return;
   for (const item of backup.items || []) {
-    if (item.node?.isConnected) {
-      item.node.nodeValue = item.original;
-    }
+    if (!item.node?.isConnected) continue;
+    if (preserveHostMutations && item.node.nodeValue !== item.mapped) continue;
+    item.node.nodeValue = item.original;
   }
   for (const h of backup.hiddenOriginals || []) {
     if (h.el?.isConnected && h.el.style) {
-      h.el.style.display = h.prevDisplay;
+      if (typeof h.el.style.setProperty === "function") {
+        if (h.prevDisplay) h.el.style.setProperty("display", h.prevDisplay, h.prevDisplayPriority || "");
+        else h.el.style.removeProperty("display");
+      } else {
+        h.el.style.display = h.prevDisplay || "";
+      }
     }
   }
   if (backup.fallbackWrapper?.isConnected) {

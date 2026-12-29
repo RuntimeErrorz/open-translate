@@ -103,8 +103,30 @@ export function shouldAutoTranslatePage(href, config, doc = globalThis.document,
 let initialized = false;
 
 export async function runContentMain() {
-  if (initialized) return;
+  if (initialized) return () => {};
   initialized = true;
+  const lifecycle = new AbortController();
+  const { signal } = lifecycle;
+  const pendingTimers = new Set();
+  const scheduleSafe = (fn, ms) => {
+    const id = setTimeout(() => {
+      pendingTimers.delete(id);
+      if (!signal.aborted) fn();
+    }, ms);
+    pendingTimers.add(id);
+    return id;
+  };
+
+  // Remove any stale Shadow DOM UI hosts left over from a previous extension reload
+  for (const staleId of [
+    "bilingual-flow-shadow-host",
+    "bf-selection-shadow-host",
+    "bf-input-bar-host",
+    "bf-translate-area-root",
+    "bf-rule-picker-host",
+  ]) {
+    document.getElementById(staleId)?.remove();
+  }
 
   let navigationType = "navigate";
   try {
@@ -128,12 +150,13 @@ export async function runContentMain() {
   const screenshotTool = new ScreenshotAreaTranslator(rpcCall, getConfig);
   const selectionTool = new SelectionTranslator(rpcCall, getConfig);
   const searchTool = new SearchEnhancement(rpcCall, getConfig, () => ({ remoteRules, generatedRules }));
+  let rulePicker = null;
 
   const syncUi = (translator) => {
     ui.setState({
       active: translator.active,
-      mode: config.translationMode,
-      area: config.translationArea,
+      mode: translator._effectiveMode(config, translator.siteRule),
+      area: translator._effectiveArea(config, translator.siteRule),
       mask: config.translationMask,
     });
   };
@@ -176,7 +199,7 @@ export async function runContentMain() {
     }
   };
 
-  const frameToken = Math.random().toString(36).slice(2);
+  const frameToken = crypto.randomUUID?.() || Math.random().toString(36).slice(2);
   let manualDisabledKey = null;
   let lastAutoCheckKey = routeKey(location.href);
   let autoStartInFlight = false;
@@ -310,7 +333,7 @@ export async function runContentMain() {
           return;
         }
         manualDisabledKey = null;
-        setTimeout(() => checkAutoTranslate(), 220);
+        scheduleSafe(() => checkAutoTranslate(), 220);
       }
     },
   });
@@ -324,16 +347,17 @@ export async function runContentMain() {
     config.showFloatingBall !== false && !matchUrlPattern(location.href, config.floatBallBlockUrls);
 
   const mountAllUi = () => {
+    if (signal.aborted) return;
     try { ui.mount(shouldShowBall(), config.floatBallTransparency ?? 30, config.floatBallPosition || "right"); } catch {}
     try { syncUi(translator); } catch {}
-    try { selectionTool.mount(); } catch {}
-    try { screenshotTool.bindHoldKey(); } catch {}
-    try { inputTool.bind(); } catch {}
+    try { selectionTool.mount(signal); } catch {}
+    try { screenshotTool.bindHoldKey(signal); } catch {}
+    try { inputTool.bind(signal); } catch {}
     try { searchTool.mount(); } catch {}
   };
 
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", mountAllUi, { once: true });
+    document.addEventListener("DOMContentLoaded", mountAllUi, { once: true, signal });
   } else {
     mountAllUi();
   }
@@ -366,14 +390,15 @@ export async function runContentMain() {
         articleContext: translator.articleContext || null,
       });
       if (syncFrames) {
-        broadcastToFrames("syncFrameState", {
+        const broadcastPayload = {
           active,
-          url: location.href,
           mode: config.translationMode,
           area: config.translationArea,
           mask: Boolean(config.translationMask),
           articleContext: translator.articleContext || null,
-        });
+        };
+        if (window === window.top) broadcastPayload.url = location.href;
+        broadcastToFrames("syncFrameState", broadcastPayload);
       }
       return active;
     };
@@ -429,41 +454,68 @@ export async function runContentMain() {
 
   // Local in-page shortcuts
   let modifierChordUsed = false;
-  document.addEventListener("keydown", (ev) => {
-    if (ev.isComposing || ev.keyCode === 229) return;
-    const sc = { ...DEFAULT_LOCAL_SHORTCUTS, ...(config.localShortcuts || {}) };
+  const isEditableActive = () => {
+    let el = document.activeElement;
+    while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+    if (!el) return false;
+    return el.isContentEditable || el.tagName === "INPUT" || el.tagName === "TEXTAREA";
+  };
+  const shortcutAllowedInInput = (combo) => {
+    if (!combo) return false;
+    const lower = String(combo).toLowerCase();
+    // Require Ctrl or Meta when focused inside an editable field (avoid hijacking typing or macOS Option dead-keys)
+    return lower.includes("ctrl") || lower.includes("control") || lower.includes("meta") || lower.includes("cmd");
+  };
 
-    if (matchesShortcut(ev, sc.toggleTranslatePage)) {
+  document.addEventListener("pointerdown", (ev) => {
+    if (ev.altKey || ev.ctrlKey || ev.shiftKey || ev.metaKey) {
+      modifierChordUsed = true;
+    }
+  }, { passive: true, signal });
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.isComposing || ev.keyCode === 229 || ev.repeat) return;
+    const sc = { ...DEFAULT_LOCAL_SHORTCUTS, ...(config.localShortcuts || {}) };
+    const inEditable = isEditableActive();
+
+    if (matchesShortcut(ev, sc.translateInputBox)) {
+      ev.preventDefault();
+      modifierChordUsed = true;
+      if (guardDuplicateShortcut()) inputTool.translateActiveInput();
+      return;
+    }
+
+    if (matchesShortcut(ev, sc.toggleTranslatePage) && (!inEditable || shortcutAllowedInInput(sc.toggleTranslatePage))) {
       ev.preventDefault();
       modifierChordUsed = true;
       if (guardDuplicateShortcut()) handleTogglePage(true);
       return;
     }
-    if (matchesShortcut(ev, sc.toggleTranslationMode)) {
+    if (matchesShortcut(ev, sc.toggleTranslationMode) && (!inEditable || shortcutAllowedInInput(sc.toggleTranslationMode))) {
       ev.preventDefault();
       modifierChordUsed = true;
       if (guardDuplicateShortcut()) handleToggleMode(true);
       return;
     }
-    if (matchesShortcut(ev, sc.toggleTranslationArea)) {
+    if (matchesShortcut(ev, sc.toggleTranslationArea) && (!inEditable || shortcutAllowedInInput(sc.toggleTranslationArea))) {
       ev.preventDefault();
       modifierChordUsed = true;
       if (guardDuplicateShortcut()) handleToggleArea(true);
       return;
     }
-    if (matchesShortcut(ev, sc.toggleTranslationMask)) {
+    if (matchesShortcut(ev, sc.toggleTranslationMask) && (!inEditable || shortcutAllowedInInput(sc.toggleTranslationMask))) {
       ev.preventDefault();
       modifierChordUsed = true;
       if (guardDuplicateShortcut()) handleToggleMask(true);
       return;
     }
-    if (matchesShortcut(ev, sc.toggleImmediateEnd)) {
+    if (matchesShortcut(ev, sc.toggleImmediateEnd) && (!inEditable || shortcutAllowedInInput(sc.toggleImmediateEnd))) {
       ev.preventDefault();
       modifierChordUsed = true;
       if (guardDuplicateShortcut()) handleImmediateEnd(true);
       return;
     }
-    if (matchesShortcut(ev, sc.toggleHoverDirect)) {
+    if (matchesShortcut(ev, sc.toggleHoverDirect) && (!inEditable || shortcutAllowedInInput(sc.toggleHoverDirect))) {
       ev.preventDefault();
       modifierChordUsed = true;
       if (guardDuplicateShortcut()) {
@@ -472,44 +524,43 @@ export async function runContentMain() {
       }
       return;
     }
-    if (matchesShortcut(ev, sc.screenshotAreaTranslate)) {
+    if (matchesShortcut(ev, sc.screenshotAreaTranslate) && (!inEditable || shortcutAllowedInInput(sc.screenshotAreaTranslate))) {
       ev.preventDefault();
       modifierChordUsed = true;
       if (guardDuplicateShortcut() && config.enableScreenshotArea !== false) {
-        screenshotTool.startSelection();
+        if (window === window.top) screenshotTool.startSelection();
+        else broadcastToFrames("startScreenshotArea");
       }
       return;
     }
-    if (matchesShortcut(ev, sc.translateInputBox)) {
-      ev.preventDefault();
-      modifierChordUsed = true;
-      if (guardDuplicateShortcut()) inputTool.translateActiveInput();
-      return;
-    }
-    if (matchesShortcut(ev, sc.toggleSidePanel)) {
+    if (matchesShortcut(ev, sc.toggleSidePanel) && (!inEditable || shortcutAllowedInInput(sc.toggleSidePanel))) {
       ev.preventDefault();
       modifierChordUsed = true;
       if (guardDuplicateShortcut()) rpcCall("openSidePanel").catch(() => {});
       return;
     }
-    if (matchesShortcut(ev, sc.searchBilingual)) {
+    if (matchesShortcut(ev, sc.searchBilingual) && (!inEditable || shortcutAllowedInInput(sc.searchBilingual))) {
       ev.preventDefault();
       modifierChordUsed = true;
       if (guardDuplicateShortcut()) searchTool.triggerCurrentSearch();
       return;
     }
 
+    const modKey = config.hoverModifierKey || "Alt";
     if (ev.altKey || ev.ctrlKey || ev.shiftKey || ev.metaKey) {
-      if (!["Alt", "Control", "Shift", "Meta"].includes(ev.key)) {
+      // Any non-modifier key OR a second distinct modifier key (e.g. Windows Alt+Shift IME switch) cancels hover tap
+      if (ev.key !== modKey) {
         modifierChordUsed = true;
       }
     }
-  });
+  }, { signal });
 
   // Mouse Hover Paragraph Translation (modifier tap OR direct-hover mode across arbitrary DOM & Shadow DOM)
   let lastHoverLeaf = null;
   let directHoverTimer = null;
   let lastDirectBlock = null;
+  let cachedHoverRuleHref = "";
+  let cachedHoverRule = null;
 
   const extractPointerLeaf = (ev) => {
     const path = typeof ev?.composedPath === "function" ? ev.composedPath() : null;
@@ -519,14 +570,19 @@ export async function runContentMain() {
 
   const resolveHoverBlock = (leafEl) => {
     if (!leafEl) return null;
-    const activeRule =
-      translator.siteRule ||
-      resolveMergedSiteRule(location.href, {
-        generatedRules,
-        customRules: config.customSiteRules || [],
-        remoteRules,
-        doc: document,
-      });
+    let activeRule = translator.siteRule;
+    if (!activeRule) {
+      if (cachedHoverRuleHref !== location.href || !cachedHoverRule) {
+        cachedHoverRuleHref = location.href;
+        cachedHoverRule = resolveMergedSiteRule(location.href, {
+          generatedRules,
+          customRules: config.customSiteRules || [],
+          remoteRules,
+          doc: document,
+        });
+      }
+      activeRule = cachedHoverRule;
+    }
     return resolveHoverTranslatableElement(leafEl, activeRule, {
       targetLanguage: config.targetLanguage || "zh-CN",
       configuredPairs: config.translationLanguagePairs || [],
@@ -545,19 +601,19 @@ export async function runContentMain() {
       lastDirectBlock = block;
       clearTimeout(directHoverTimer);
       directHoverTimer = setTimeout(() => {
-        if (directHoverActive && block.isConnected && !block.hasAttribute("data-bf-walked")) {
+        if (!signal.aborted && directHoverActive && block.isConnected && !block.hasAttribute("data-bf-walked")) {
           translator.translateSingleElement(block, config, "mouseHover");
         }
       }, 220);
     },
-    { passive: true },
+    { passive: true, signal },
   );
 
   window.addEventListener("blur", () => {
     lastHoverLeaf = null;
     modifierChordUsed = false;
     clearTimeout(directHoverTimer);
-  });
+  }, { signal });
 
   if (window === window.top) {
     document.addEventListener("visibilitychange", () => {
@@ -570,7 +626,7 @@ export async function runContentMain() {
         mask: Boolean(config.translationMask),
         articleContext: translator.articleContext || null,
       });
-    });
+    }, { signal });
   }
 
   document.addEventListener("keyup", (ev) => {
@@ -587,15 +643,20 @@ export async function runContentMain() {
     if (block) {
       translator.translateSingleElement(block, config, "mouseHover");
     }
-  });
+  }, { signal });
 
   // Live config sync from Popup / Options
-  chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== "local" || !changes[CONFIG_STORAGE_KEY]) return;
-    const prevDomains = JSON.stringify(config?.autoTranslateDomains || []);
+  const onStorageChanged = (changes, area) => {
+    if (signal.aborted || area !== "local" || !changes[CONFIG_STORAGE_KEY]) return;
+    const prevCfg = config;
+    const prevDomains = JSON.stringify(prevCfg?.autoTranslateDomains || []);
     config = mergeConfig(changes[CONFIG_STORAGE_KEY].newValue);
+    cachedHoverRule = null;
     setUiLocaleOverride(config.uiLanguage);
-    directHoverActive = Boolean(config.hoverDirectMode);
+    // Only overwrite local Alt+H directHoverActive toggle when hoverDirectMode itself changed in storage
+    if (Boolean(prevCfg?.hoverDirectMode) !== Boolean(config.hoverDirectMode)) {
+      directHoverActive = Boolean(config.hoverDirectMode);
+    }
     translator.applyDocumentState(config);
     ui.setBallVisibility(
       shouldShowBall(),
@@ -605,22 +666,60 @@ export async function runContentMain() {
     syncUi(translator);
     inputTool.syncConfig();
     searchTool.syncConfig();
-    if (JSON.stringify(config.autoTranslateDomains || []) !== prevDomains) {
+    const autoDomainsChanged = JSON.stringify(config.autoTranslateDomains || []) !== prevDomains;
+    if (autoDomainsChanged) {
       manualDisabledKey = null;
     }
-    checkAutoTranslate();
-  });
+    if (
+      autoDomainsChanged ||
+      prevCfg?.enabled !== config.enabled ||
+      prevCfg?.targetLanguage !== config.targetLanguage ||
+      JSON.stringify(prevCfg?.alwaysTranslateLangs || []) !== JSON.stringify(config.alwaysTranslateLangs || []) ||
+      JSON.stringify(prevCfg?.userBlockUrls || []) !== JSON.stringify(config.userBlockUrls || [])
+    ) {
+      checkAutoTranslate();
+    }
+  };
+  chrome.storage.onChanged.addListener(onStorageChanged);
+
+  const TOP_FRAME_ONLY_ACTIONS = new Set([
+    "getPageStatus",
+    "getPageTextSnapshot",
+    "toggleTranslatePage",
+    "toggleTranslationMode",
+    "toggleTranslationMask",
+    "setTranslationArea",
+    "startScreenshotArea",
+    "startRulePicker",
+  ]);
+  const KNOWN_TAB_ACTIONS = new Set([
+    ...TOP_FRAME_ONLY_ACTIONS,
+    "immediateTranslateToEnd",
+    "translateInputBox",
+    "translateSelection",
+    "syncFrameState",
+  ]);
 
   // Commands from Service Worker / Popup / SidePanel / Parent Frame
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  const onRuntimeMessage = (msg, sender, sendResponse) => {
+    if (signal.aborted) return false;
     if (msg?.namespace !== "bilingualFlow") return false;
+    if (sender?.id && sender.id !== chrome.runtime.id) return false;
+    if (!KNOWN_TAB_ACTIONS.has(msg.action)) return false;
+
+    const isTop = window === window.top;
+    // Prevent multi-frame fan-out double-toggles and subframe hijacking of top-frame replies
+    if (TOP_FRAME_ONLY_ACTIONS.has(msg.action) && !isTop) return false;
+    if (msg.action === "immediateTranslateToEnd" && !msg._fromFrameBroadcast && !isTop) return false;
+    if (msg.action === "translateInputBox" && !document.hasFocus()) return false;
+
     (async () => {
       switch (msg.action) {
         case "getPageStatus":
           return {
             ...translator.getStats(),
-            mode: config.translationMode,
-            area: translator._effectiveArea(config),
+            mode: translator._effectiveMode(config, translator.siteRule),
+            area: translator._effectiveArea(config, translator.siteRule),
             mask: Boolean(config.translationMask),
             url: location.href,
             selectedText: String(window.getSelection?.()?.toString() || "").trim(),
@@ -632,26 +731,68 @@ export async function runContentMain() {
             text: translator.getPageTextSnapshot(msg.maxChars || 3000),
           };
         case "toggleTranslatePage":
-          if (!guardDuplicateShortcut()) return { active: translator.active };
           return { active: await handleTogglePage(true) };
         case "toggleTranslationMode":
-          if (!guardDuplicateShortcut()) return { mode: config.translationMode };
           await handleToggleMode(true);
           return { mode: config.translationMode };
         case "toggleTranslationMask":
           await handleToggleMask(true);
           return { mask: Boolean(config.translationMask) };
+        case "setTranslationArea": {
+          const nextArea = msg.area === "main" ? "main" : "all";
+          config = await rpcCall("saveConfig", { translationArea: nextArea }).catch(() => ({
+            ...config,
+            translationArea: nextArea,
+          }));
+          translator.setArea(nextArea);
+          syncUi(translator);
+          syncTopFrameBridge({ area: nextArea });
+          broadcastToFrames("syncFrameState", { area: nextArea });
+          return { area: nextArea };
+        }
         case "immediateTranslateToEnd":
           if (msg._senderFrameToken && msg._senderFrameToken === frameToken) return true;
-          await handleImmediateEnd(window === window.top && !msg._fromFrameBroadcast);
+          await handleImmediateEnd(isTop && !msg._fromFrameBroadcast);
           return true;
         case "translateInputBox":
-          if (!guardDuplicateShortcut()) return true;
           await inputTool.translateActiveInput();
           return true;
         case "startScreenshotArea":
           screenshotTool.startSelection();
           return true;
+        case "startRulePicker": {
+          if (!rulePicker) {
+            const modUrl =
+              typeof chrome !== "undefined" && chrome.runtime?.getURL
+                ? chrome.runtime.getURL("content/rule-picker.js")
+                : "./rule-picker.js";
+            const { RulePicker } = await import(modUrl);
+            rulePicker = new RulePicker({
+              getConfig,
+              getSiteRule: () =>
+                resolveMergedSiteRule(location.href, {
+                  generatedRules,
+                  customRules: config.customSiteRules || [],
+                  remoteRules,
+                  doc: document,
+                }),
+              getEffectiveArea: () => translator._effectiveArea(config),
+              rpcCall,
+              onRuleChanged: async () => {
+                config = await rpcCall("getConfig").catch(() => config);
+                cachedHoverRule = null;
+                if (translator.active) {
+                  translator.restore();
+                  await translator.start(config);
+                  syncUi(translator);
+                }
+              },
+              onToast: (m) => ui.showToast(m, 2200),
+            });
+          }
+          rulePicker.start();
+          return true;
+        }
         case "translateSelection": {
           const text = String(msg.text || "").trim();
           if (!text) return false;
@@ -661,38 +802,43 @@ export async function runContentMain() {
         case "syncFrameState": {
           if (msg._senderFrameToken && msg._senderFrameToken === frameToken) return true;
           if (!canTranslateInFrame()) return true;
-          if (msg.articleContext !== undefined && translator.active && !translator.articleContext) {
-            translator.articleContext = msg.articleContext;
-          }
-          if (msg.mode && config.translationMode !== msg.mode) {
-            config = { ...config, translationMode: msg.mode };
-          }
-          if (msg.area && config.translationArea !== msg.area) {
-            config = { ...config, translationArea: msg.area };
-          }
-          if (msg.mask !== undefined && Boolean(config.translationMask) !== Boolean(msg.mask)) {
-            config = { ...config, translationMask: Boolean(msg.mask) };
-          }
-          if (msg.active === true && !translator.active) {
-            manualDisabledKey = null;
-            await translator.start(config, { articleContext: msg.articleContext || null });
-          } else if (msg.active === false && translator.active) {
-            manualDisabledKey = routeKey(location.href);
-            translator.restore();
-          }
-          if (msg.mode) translator.setMode(msg.mode);
-          if (msg.area) translator.setArea(msg.area);
-          if (msg.mask !== undefined) translator.setMask(msg.mask);
-          syncUi(translator);
-          if (window === window.top) {
-            syncTopFrameBridge({
-              active: translator.active,
-              mode: config.translationMode,
-              area: config.translationArea,
-              mask: Boolean(config.translationMask),
-              articleContext: translator.articleContext || null,
-            });
-          }
+          const runSync = async () => {
+            if (msg.articleContext !== undefined && translator.active && !translator.articleContext) {
+              translator.articleContext = msg.articleContext;
+            }
+            if (msg.mode && config.translationMode !== msg.mode) {
+              config = { ...config, translationMode: msg.mode };
+            }
+            if (msg.area && config.translationArea !== msg.area) {
+              config = { ...config, translationArea: msg.area };
+            }
+            if (msg.mask !== undefined && Boolean(config.translationMask) !== Boolean(msg.mask)) {
+              config = { ...config, translationMask: Boolean(msg.mask) };
+            }
+            if (msg.active === true && !translator.active) {
+              manualDisabledKey = null;
+              await translator.start(config, { articleContext: msg.articleContext || null });
+            } else if (msg.active === false && translator.active) {
+              manualDisabledKey = routeKey(location.href);
+              translator.restore();
+            }
+            if (msg.mode) translator.setMode(msg.mode);
+            if (msg.area) translator.setArea(msg.area);
+            if (msg.mask !== undefined) translator.setMask(msg.mask);
+            syncUi(translator);
+            if (isTop) {
+              syncTopFrameBridge({
+                active: translator.active,
+                mode: config.translationMode,
+                area: config.translationArea,
+                mask: Boolean(config.translationMask),
+                articleContext: translator.articleContext || null,
+              });
+            }
+          };
+          const queued = toggleQueue.then(runSync, runSync);
+          toggleQueue = queued.catch(() => {});
+          await queued;
           return true;
         }
         default:
@@ -702,15 +848,35 @@ export async function runContentMain() {
       .then((value) => sendResponse({ ok: true, value }))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
-  });
+  };
+  chrome.runtime.onMessage.addListener(onRuntimeMessage);
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", () => {
       checkAutoTranslate();
-      setTimeout(() => checkAutoTranslate(), 800);
-    }, { once: true });
+      scheduleSafe(() => checkAutoTranslate(), 800);
+    }, { once: true, signal });
   } else {
     checkAutoTranslate();
-    setTimeout(() => checkAutoTranslate(), 800);
+    scheduleSafe(() => checkAutoTranslate(), 800);
   }
+
+  return function destroy() {
+    if (signal.aborted) return;
+    lifecycle.abort();
+    clearTimeout(directHoverTimer);
+    for (const id of pendingTimers) clearTimeout(id);
+    pendingTimers.clear();
+    try { chrome.storage?.onChanged?.removeListener?.(onStorageChanged); } catch {}
+    try { chrome.runtime?.onMessage?.removeListener?.(onRuntimeMessage); } catch {}
+    try { translator.restore(); } catch {}
+    try { translator.urlUnsub?.(); translator.urlUnsub = null; } catch {}
+    try { ui.destroy(); } catch {}
+    try { selectionTool.destroy(); } catch {}
+    try { inputTool.destroy(); } catch {}
+    try { screenshotTool.destroy(); } catch {}
+    try { searchTool.destroy(); } catch {}
+    try { rulePicker?.destroy(); rulePicker = null; } catch {}
+    initialized = false;
+  };
 }

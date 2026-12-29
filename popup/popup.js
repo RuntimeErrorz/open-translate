@@ -55,23 +55,30 @@ async function init() {
   themeSel.value = config.theme || "default";
 
   const renderMode = (mode) => {
-    modeDual.classList.toggle("active", mode !== "translation");
-    modeOnly.classList.toggle("active", mode === "translation");
+    const isOnly = mode === "translation";
+    modeDual.classList.toggle("active", !isOnly);
+    modeOnly.classList.toggle("active", isOnly);
+    modeDual.setAttribute("aria-pressed", String(!isOnly));
+    modeOnly.setAttribute("aria-pressed", String(isOnly));
   };
   renderMode(config.translationMode);
 
   const renderArea = (area) => {
-    areaAll.classList.toggle("active", area !== "main");
-    areaMain.classList.toggle("active", area === "main");
+    const isMain = area === "main";
+    areaAll.classList.toggle("active", !isMain);
+    areaMain.classList.toggle("active", isMain);
+    areaAll.setAttribute("aria-pressed", String(!isMain));
+    areaMain.setAttribute("aria-pressed", String(isMain));
   };
   renderArea(config.translationArea || "all");
 
   const renderMask = (mask) => {
     maskBtn.classList.toggle("active", Boolean(mask));
+    maskBtn.setAttribute("aria-pressed", String(Boolean(mask)));
   };
   renderMask(config.translationMask);
 
-  const localToggleKey = config.localShortcuts?.toggleTranslatePage || "Alt+Q";
+  const localToggleKey = config.localShortcuts?.toggleTranslatePage ?? "Alt+Q";
   let effectiveToggleKey = localToggleKey;
   if (chrome.commands?.getAll) {
     const cmds = await chrome.commands.getAll().catch(() => []);
@@ -119,11 +126,26 @@ async function init() {
   const siteHostEl = document.getElementById("siteHost");
   const alwaysSiteCb = document.getElementById("alwaysSiteCb");
   const neverSiteCb = document.getElementById("neverSiteCb");
+  const screenshotBtn = document.getElementById("screenshotBtn");
+  const rulePickerBtn = document.getElementById("rulePickerBtn");
   let siteHostname = "";
+  let isTranslatablePage = false;
   try {
     const u = new URL(tab?.url || "");
-    if (u.protocol === "http:" || u.protocol === "https:") siteHostname = u.hostname;
+    const restrictedHost = u.hostname === "chromewebstore.google.com" || u.hostname === "chrome.google.com";
+    if ((u.protocol === "http:" || u.protocol === "https:") && !restrictedHost) {
+      siteHostname = u.hostname;
+      isTranslatablePage = true;
+    } else if (u.protocol === "file:") {
+      isTranslatablePage = true;
+    }
   } catch {}
+  if (!isTranslatablePage) {
+    toggleBtn.disabled = true;
+    immediateEndBtn.disabled = true;
+    if (screenshotBtn) screenshotBtn.disabled = true;
+    if (rulePickerBtn) rulePickerBtn.disabled = true;
+  }
 
   if (siteHostname) {
     siteHostEl.textContent = siteHostname;
@@ -142,8 +164,12 @@ async function init() {
       const nextNever = alwaysSiteCb.checked
         ? (config.userBlockUrls || []).filter((pat) => !matchUrlPattern(tab?.url || "", [pat]))
         : config.userBlockUrls;
-      neverSiteCb.checked = matchUrlPattern(tab?.url || "", nextNever || []);
-      config = await rpc("saveConfig", { autoTranslateDomains: nextAuto, userBlockUrls: nextNever });
+      const ok = await saveField({ autoTranslateDomains: nextAuto, userBlockUrls: nextNever });
+      if (ok) {
+        neverSiteCb.checked = matchUrlPattern(tab?.url || "", nextNever || []);
+      } else {
+        alwaysSiteCb.checked = matchUrlPattern(tab?.url || "", config.autoTranslateDomains || []);
+      }
     });
     neverSiteCb.addEventListener("change", async () => {
       let nextNever;
@@ -157,8 +183,12 @@ async function init() {
       const nextAuto = neverSiteCb.checked
         ? (config.autoTranslateDomains || []).filter((pat) => !matchUrlPattern(tab?.url || "", [pat]))
         : config.autoTranslateDomains;
-      alwaysSiteCb.checked = matchUrlPattern(tab?.url || "", nextAuto || []);
-      config = await rpc("saveConfig", { autoTranslateDomains: nextAuto, userBlockUrls: nextNever });
+      const ok = await saveField({ autoTranslateDomains: nextAuto, userBlockUrls: nextNever });
+      if (ok) {
+        alwaysSiteCb.checked = matchUrlPattern(tab?.url || "", nextAuto || []);
+      } else {
+        neverSiteCb.checked = matchUrlPattern(tab?.url || "", config.userBlockUrls || []);
+      }
     });
   } else {
     siteHostEl.textContent = t("popup.noSite");
@@ -169,7 +199,7 @@ async function init() {
     document.getElementById("neverSiteWrap")?.classList.add("disabled");
   }
 
-  const sendTabMsg = (action) => sendTabMessage(tab?.id, action);
+  const sendTabMsg = (action, payload = {}) => sendTabMessage(tab?.id, action, payload, { frameId: 0 });
 
   const queryStatus = async () => {
     const res = await sendTabMsg("getPageStatus");
@@ -177,22 +207,33 @@ async function init() {
   };
   queryStatus();
 
+  let toggleInFlight = false;
   toggleBtn.addEventListener("click", async () => {
-    const res = await sendTabMsg("toggleTranslatePage");
-    if (!res.ok) {
-      statsText.textContent = t("popup.toggleFailed");
-      statsText.hidden = false;
-      return;
+    if (toggleInFlight) return;
+    toggleInFlight = true;
+    toggleBtn.disabled = true;
+    try {
+      const res = await sendTabMsg("toggleTranslatePage");
+      if (!res.ok) {
+        statsText.textContent = t("popup.toggleFailed");
+        statsText.hidden = false;
+        return;
+      }
+      await queryStatus();
+    } finally {
+      toggleInFlight = false;
+      toggleBtn.disabled = false;
     }
-    queryStatus();
   });
 
   const saveField = async (patch) => {
     try {
       config = await rpc("saveConfig", patch);
+      return true;
     } catch (err) {
       statsText.textContent = err?.message || t("common.saveFailed");
       statsText.hidden = false;
+      return false;
     }
   };
 
@@ -201,26 +242,27 @@ async function init() {
   themeSel.addEventListener("change", () => saveField({ theme: themeSel.value }));
 
   modeDual.addEventListener("click", async () => {
-    await saveField({ translationMode: "dual" });
-    renderMode("dual");
+    if (await saveField({ translationMode: "dual" })) renderMode("dual");
   });
   modeOnly.addEventListener("click", async () => {
-    await saveField({ translationMode: "translation" });
-    renderMode("translation");
+    if (await saveField({ translationMode: "translation" })) renderMode("translation");
   });
   areaAll.addEventListener("click", async () => {
-    await saveField({ translationArea: "all" });
-    renderArea("all");
+    if (await saveField({ translationArea: "all" })) {
+      renderArea("all");
+      if (isTranslatablePage) sendTabMsg("setTranslationArea", { area: "all" }).catch(() => {});
+    }
   });
   areaMain.addEventListener("click", async () => {
-    await saveField({ translationArea: "main" });
-    renderArea("main");
+    if (await saveField({ translationArea: "main" })) {
+      renderArea("main");
+      if (isTranslatablePage) sendTabMsg("setTranslationArea", { area: "main" }).catch(() => {});
+    }
   });
 
   maskBtn.addEventListener("click", async () => {
     const next = !config.translationMask;
-    await saveField({ translationMask: next });
-    renderMask(next);
+    if (await saveField({ translationMask: next })) renderMask(next);
   });
 
   immediateEndBtn.addEventListener("click", async () => {
@@ -242,11 +284,29 @@ async function init() {
     }
     window.close();
   });
+  rulePickerBtn?.addEventListener("click", async () => {
+    const res = await sendTabMsg("startRulePicker");
+    if (!res.ok) {
+      statsText.textContent = t("popup.toggleFailed");
+      statsText.hidden = false;
+      return;
+    }
+    window.close();
+  });
   document.getElementById("openSidePanel").addEventListener("click", async () => {
     try {
-      if (tab?.windowId) await chrome.sidePanel.open({ windowId: tab.windowId });
+      const winId = tab?.windowId ?? (await chrome.windows.getCurrent())?.id;
+      if (!winId) {
+        statsText.textContent = "无法获取当前窗口以打开侧边栏";
+        statsText.hidden = false;
+        return;
+      }
+      await chrome.sidePanel.open({ windowId: winId });
       window.close();
-    } catch {}
+    } catch (err) {
+      statsText.textContent = err?.message || "打开侧边栏失败";
+      statsText.hidden = false;
+    }
   });
   document.getElementById("openOptions").addEventListener("click", () => rpc("openOptions").catch(() => {}));
 

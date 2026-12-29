@@ -11,13 +11,7 @@ import {
   serializeGlossaryCsv,
 } from "../shared/ai-experts.js";
 import { rpc } from "../shared/rpc.js";
-
-function csvToArray(text) {
-  return String(text || "")
-    .split(/[,，\n]/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
+import { csvToArray, downloadBlob } from "../shared/ui-utils.js";
 
 export function createExpertsController({ getConfig, setConfig, populateSelect, flashStatus }) {
   function renderExperts() {
@@ -161,6 +155,7 @@ export function createExpertsController({ getConfig, setConfig, populateSelect, 
       customList.appendChild(empty);
     }
     customs.forEach((g, idx) => {
+      const gKey = g.id || `idx:${idx}`;
       const item = document.createElement("div");
       item.className = "list-item";
 
@@ -180,17 +175,17 @@ export function createExpertsController({ getConfig, setConfig, populateSelect, 
       const cb = document.createElement("input");
       cb.type = "checkbox";
       cb.className = "toggle-switch";
-      cb.dataset.cgToggle = String(idx);
+      cb.dataset.cgToggle = gKey;
       cb.checked = Boolean(g.enabled);
       const exportBtn = document.createElement("button");
       exportBtn.className = "btn btn-sm";
       exportBtn.type = "button";
-      exportBtn.dataset.cgExport = String(idx);
+      exportBtn.dataset.cgExport = gKey;
       exportBtn.textContent = "导出 CSV";
       const delBtn = document.createElement("button");
       delBtn.className = "btn btn-sm btn-danger";
       delBtn.type = "button";
-      delBtn.dataset.cgDel = String(idx);
+      delBtn.dataset.cgDel = gKey;
       delBtn.textContent = "删除";
       actionsWrap.append(cb, exportBtn, delBtn);
       head.append(titleWrap, actionsWrap);
@@ -203,11 +198,18 @@ export function createExpertsController({ getConfig, setConfig, populateSelect, 
       customList.appendChild(item);
     });
 
+    const findByKey = (glossaries, key) => {
+      if (key.startsWith("idx:")) return glossaries[Number(key.slice(4))];
+      return glossaries.find((g) => g.id === key);
+    };
+
     customList.querySelectorAll("[data-cg-toggle]").forEach((cb) => {
       cb.addEventListener("change", async () => {
         try {
           const { glossaries } = buildUnifiedGlossaries(getConfig());
-          glossaries[Number(cb.dataset.cgToggle)].enabled = cb.checked;
+          const target = findByKey(glossaries, cb.dataset.cgToggle);
+          if (!target) return;
+          target.enabled = cb.checked;
           const saved = await rpc("saveConfig", { glossaries, glossary: [] });
           setConfig(saved);
           flashStatus("术语库状态已保存");
@@ -219,23 +221,21 @@ export function createExpertsController({ getConfig, setConfig, populateSelect, 
     customList.querySelectorAll("[data-cg-export]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const { glossaries } = buildUnifiedGlossaries(getConfig());
-        const g = glossaries[Number(btn.dataset.cgExport)];
+        const g = findByKey(glossaries, btn.dataset.cgExport);
+        if (!g) return;
         const csv = serializeGlossaryCsv(g.entries);
-        const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
-        const a = document.createElement("a");
-        a.href = url;
         const safeName = String(g.name || "glossary").replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim() || "glossary";
-        a.download = `${safeName}.csv`;
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        downloadBlob(csv, `${safeName}.csv`, "text/csv;charset=utf-8");
       });
     });
     customList.querySelectorAll("[data-cg-del]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         try {
-          const idx = Number(btn.dataset.cgDel);
+          const key = btn.dataset.cgDel;
           const { glossaries } = buildUnifiedGlossaries(getConfig());
-          const next = glossaries.filter((_, i) => i !== idx);
+          const target = findByKey(glossaries, key);
+          if (!target) return;
+          const next = glossaries.filter((g) => g !== target);
           const saved = await rpc("saveConfig", { glossaries: next, glossary: [] });
           setConfig(saved);
           renderGlossaries();
@@ -258,7 +258,7 @@ export function createExpertsController({ getConfig, setConfig, populateSelect, 
       try {
         const cfg = getConfig();
         const exp = {
-          id: `custom-${Date.now()}`,
+          id: `custom-${crypto.randomUUID?.() || Date.now()}`,
           name,
           description: "用户自定义专家策略",
           matches: csvToArray(document.getElementById("newExpertMatches").value),
@@ -287,7 +287,7 @@ export function createExpertsController({ getConfig, setConfig, populateSelect, 
       try {
         const { glossaries } = buildUnifiedGlossaries(getConfig());
         const g = {
-          id: `gloss-${Date.now()}`,
+          id: `gloss-${crypto.randomUUID?.() || Date.now()}`,
           name,
           enabled: true,
           matches: csvToArray(document.getElementById("newGlossaryMatches").value),

@@ -94,12 +94,22 @@ export class NavigationContinuityStore {
       if (exp <= now) this.tempDomainExpiries.delete(host);
     }
     const trimMap = (map) => {
-      if (map.size <= MAX_STORED_TABS) return Object.fromEntries(map.entries());
-      const entries = Array.from(map.entries())
-        .sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0))
-        .slice(0, MAX_STORED_TABS);
-      return Object.fromEntries(entries);
+      if (map.size > MAX_STORED_TABS) {
+        const kept = Array.from(map.entries())
+          .sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0))
+          .slice(0, MAX_STORED_TABS);
+        map.clear();
+        for (const [k, v] of kept) map.set(k, v);
+      }
+      return Object.fromEntries(map.entries());
     };
+    if (this.tempDomainExpiries.size > MAX_STORED_TABS) {
+      const kept = Array.from(this.tempDomainExpiries.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, MAX_STORED_TABS);
+      this.tempDomainExpiries.clear();
+      for (const [k, v] of kept) this.tempDomainExpiries.set(k, v);
+    }
     const payload = {
       tabFrameStates: trimMap(this.tabFrameStates),
       tabPendingContinuation: trimMap(this.tabPendingContinuation),

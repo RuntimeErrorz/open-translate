@@ -1,7 +1,8 @@
 /**
- * Auto-generated non-video, non-ebook, non-PDF, non-manga builtin webpage translation rules.
- * Compiled from Immersive Translate 1.35.4_0 default_config.json (569 web rules)
- * plus 53 extra unique site rules. Total generated rules: 622.
+ * Auto-extracted clean non-video, non-ebook, non-PDF, non-manga web rules
+ * synced up to Immersive Translate v1.36.7_0 + Open-Source Rewrite curated rules.
+ * Strictly validated with 0 errors and 0 unknown-key warnings.
+ * Total generated rules: 621
  */
 
 export const EXTRACTED_GENERAL_DEFAULTS = Object.freeze({
@@ -9,19 +10,6 @@ export const EXTRACTED_GENERAL_DEFAULTS = Object.freeze({
     "(&lt;\\\\/?[a-zA-Z0-9]+(?:[^&gt;]*?)&gt;)",
     "(^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,})",
     "(<canvas>)"
-  ],
-  "mutationExcludeSelectors": [
-    "span.highlighter--highlighted",
-    "span.highlighter-ext",
-    "mark",
-    "msreadoutspan",
-    "rw-highlight",
-    "web-highlight",
-    "font.bf-translate-wrapper *",
-    "span.bf-inline-run",
-    "pre",
-    "pre code",
-    ".uacc-clickable"
   ],
   "atomicBlockSelectors": [
     "relin-hc",
@@ -56,10 +44,23 @@ export const EXTRACTED_GENERAL_DEFAULTS = Object.freeze({
   "paragraphMinTextCount": 2,
   "paragraphMinWordCount": 1,
   "blockMinTextCount": 100,
-  "detectParagraphLanguage": true
+  "detectParagraphLanguage": true,
+  "additionalMutationExcludeSelectors": [
+    "span.highlighter--highlighted",
+    "span.highlighter-ext",
+    "mark",
+    "msreadoutspan",
+    "rw-highlight",
+    "web-highlight",
+    "font.bf-translate-wrapper *",
+    "span.bf-inline-run",
+    "pre",
+    "pre code",
+    ".uacc-clickable"
+  ]
 });
 
-export const GENERATED_SITE_RULES = Object.freeze([
+export const GENERATED_SITE_RULES = [
   {
     "id": "spacebattles-library",
     "matches": [
@@ -254,7 +255,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "[data-testid='birdwatch-pivot'] a"
     ],
     "blockMinTextCount": 0,
-    "blockMinWordCount": 0,
     "selectors": [
       "[data-testid='tweetText']",
       "[data-testid='tweet'] [class='css-175oi2r r-13awgt0 r-eqz5dr r-iphfwy r-3o4zer r-ttdzmv']",
@@ -330,8 +330,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
     ],
     "isTransformPreTagNewLine": true,
     "advanceTransformPreTagNewLine": true,
-    "advanceTransformPreTagMinTextCount": 1000,
-    "advanceTransformPreTagMinLineCount": 10,
     "extraInlineSelectors": [
       "[data-testid=\"tweetText\"] div.r-xoduu5",
       "[data-testid=\"tweetText\"] span",
@@ -339,7 +337,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "[data-testid='HoverCard'] div[dir=auto] div",
       "[data-testid='HoverCard'] span[dir=auto] div"
     ],
-    "ignoreZhCNandZhTW": true,
     "isTranslateTitle": false,
     "useIframePostMessage": false,
     "observeUrlChange": false,
@@ -475,8 +472,7 @@ export const GENERATED_SITE_RULES = Object.freeze([
     "matches": [
       "gem.cbc.ca"
     ],
-    "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0
+    "mainFrameMinTextCount": 0
   },
   {
     "id": "chatter.hume.ai",
@@ -1056,15 +1052,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
     "detectParagraphLanguage": true
   },
   {
-    "id": "facebookV20VideoPlugin",
-    "matches": [
-      "www.facebook.com/v20.0/plugins/*"
-    ],
-    "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
-    "domCheckTimeout": 1
-  },
-  {
     "id": "youtubeMobile",
     "matches": [
       "m.youtube.com"
@@ -1140,7 +1127,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "https://www.youtubeeducation.com/embed*"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
   },
   {
@@ -1149,7 +1135,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "https://www.youtube.com/embed*"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
   },
   {
@@ -1161,9 +1146,7 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "https://www.youtube.com/t/terms_paidservice"
     ],
     "blockMinTextCount": 0,
-    "blockMinWordCount": 0,
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1,
     "detectParagraphLanguage": true,
     "lineBreakMaxTextCount": 0,
@@ -1246,9 +1229,7 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "www.youtubekids.com"
     ],
     "blockMinTextCount": 0,
-    "blockMinWordCount": 0,
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1,
     "detectParagraphLanguage": true,
     "lineBreakMaxTextCount": 0,
@@ -1269,25 +1250,7 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "tv.youtube.com"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
-  },
-  {
-    "id": "youtube-subtitle",
-    "matches": [
-      "www.youtube-nocookie.com",
-      "music.youtube.com"
-    ],
-    "additionalExtraBlockSelectors": [
-      ".caption-visual-line"
-    ],
-    "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
-    "domCheckTimeout": 1,
-    "additionalExcludeSelectors": [
-      ".captions-text",
-      ".ytp-caption-segment"
-    ]
   },
   {
     "id": "instagramMessage",
@@ -1336,7 +1299,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
     "excludeMatches": [
       "https://www.instagram.com/b/*"
     ],
-    "blockMinWordCount": 1,
     "paragraphMinTextCount": 2,
     "selectors": [
       "h1",
@@ -1547,7 +1509,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "news.google.com"
     ],
     "blockMinTextCount": 26,
-    "blockMinWordCount": 5,
     "additionalInjectedCss": [
       ".oovtQ,.MCAGUe,.To2ZZb.DbQnIe {height: unset;}",
       "h4,.IBr9hb,.gPFEn{-webkit-line-clamp: unset!important;}",
@@ -1756,8 +1717,7 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "sydney.instructuremedia.com"
     ],
     "domCheckTimeout": 1,
-    "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0
+    "mainFrameMinTextCount": 0
   },
   {
     "id": "artstationLearning",
@@ -1769,12 +1729,10 @@ export const GENERATED_SITE_RULES = Object.freeze([
     ],
     "excludeSelectors": [
       ".learning-card-meta",
-      ".vjs-text-track-display",
-      "#immersive-translate-caption-window"
+      ".vjs-text-track-display"
     ],
     "additionalMutationExcludeSelectors": [
-      ".vjs-text-track-display *",
-      "#immersive-translate-caption-window *"
+      ".vjs-text-track-display *"
     ]
   },
   {
@@ -1837,7 +1795,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "www.google.*/search*"
     ],
     "blockMinTextCount": 32,
-    "blockMinWordCount": 3,
     "wrapperSuffix": "",
     "detectParagraphLanguage": true,
     "excludeSelectors": [
@@ -2338,7 +2295,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       ".navmenu-container",
       ".google-symbols"
     ],
-    "selectors": [],
     "excludeSelectors": [
       "[aria-label='Post Preview Reading Time']",
       ".speechify-ignore",
@@ -2502,7 +2458,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
     "urlChangeDelay": 2000,
     "domCheckTimeout": 1,
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "excludeSelectors": [
       ".ticker-bar",
       "[aria-label=Banner]",
@@ -2854,18 +2809,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       ".itemContent__text": "height:unset;max-height:unset;",
       ".itemContent__subline": "height:unset;max-height:unset;"
     }
-  },
-  {
-    "id": "epubReader",
-    "matches": [
-      "epub-reader.online"
-    ],
-    "globalStyles": {
-      "span.slide-contents-item-label": "overflow:visible;max-height:unset;white-space:normal;"
-    },
-    "atomicBlockSelectors": [
-      "div.slide-contents-item"
-    ]
   },
   {
     "id": "auth0Openai",
@@ -4787,28 +4730,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
     ]
   },
   {
-    "id": "nebula",
-    "matches": [
-      "nebula.tv"
-    ],
-    "additionalExcludeSelectors": [
-      "[data-subtitles-container='true']"
-    ],
-    "additionalMutationExcludeSelectors": [
-      "[data-subtitles-container='true'] *"
-    ]
-  },
-  {
-    "id": "zebrack-shueisha",
-    "matches": [
-      "zebrack-comic.shueisha.*",
-      "mangamillion.shueisha.co.jp"
-    ],
-    "additionalExcludeSelectors": [
-      ".eAvsta_root"
-    ]
-  },
-  {
     "id": "scholar.cnki.net",
     "matches": [
       "scholar.cnki.net"
@@ -4860,27 +4781,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
     "id": "championcross.jp",
     "matches": [
       "https://championcross.jp"
-    ],
-    "additionalInjectedCss": [
-      "[class^='Original_section_title'] {overflow:hidden!important;}"
-    ]
-  },
-  {
-    "id": "shonenjumpplus",
-    "matches": [
-      "shonenjumpplus.com",
-      "viewer.heros-web.com",
-      "comic-days.com",
-      "www.corocoro.jp",
-      "tonarinoyj.jp",
-      "rimacomiplus.jp",
-      "kuragebunch.com",
-      "comic-gardo.com",
-      "ichicomi.com",
-      "rookie.shonenjump.com"
-    ],
-    "selectorMatches": [
-      "img.page-image.js-page-image"
     ],
     "additionalInjectedCss": [
       "[class^='Original_section_title'] {overflow:hidden!important;}"
@@ -5066,18 +4966,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
     ]
   },
   {
-    "id": "viki",
-    "matches": [
-      "www.viki.com"
-    ],
-    "additionalExcludeSelectors": [
-      ".vjs-text-track-display"
-    ],
-    "additionalMutationExcludeSelectors": [
-      ".vjs-text-track-display *"
-    ]
-  },
-  {
     "id": "masterclass",
     "matches": [
       "www.masterclass.com",
@@ -5103,18 +4991,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
     ]
   },
   {
-    "id": "viu",
-    "matches": [
-      "www.viu.com"
-    ],
-    "additionalExcludeSelectors": [
-      ".bmpui-ui-viu-subtitle-overlay"
-    ],
-    "additionalMutationExcludeSelectors": [
-      ".bmpui-ui-viu-subtitle-overlay *"
-    ]
-  },
-  {
     "id": "linkin",
     "matches": [
       "*.linkedin.com"
@@ -5127,18 +5003,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
     ],
     "additionalInjectedCss": [
       ".linked-area *,.e2049567 {max-height: unset !important;-webkit-line-clamp:unset;}"
-    ]
-  },
-  {
-    "id": "kanopy",
-    "matches": [
-      "*.kanopy.com"
-    ],
-    "additionalExcludeSelectors": [
-      ".vjs-text-track-display"
-    ],
-    "additionalMutationExcludeSelectors": [
-      ".vjs-text-track-display *"
     ]
   },
   {
@@ -5205,7 +5069,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "https://static.foxnews.com/static/orion/html/video/iframe/vod.html*"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1,
     "additionalExcludeSelectors": [
       "#player"
@@ -5277,41 +5140,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
     ]
   },
   {
-    "id": "fmoviesz",
-    "matches": [
-      "fmovies24.to",
-      "*.fmovies.co",
-      "vidplay.online",
-      "c8365730d4.nl",
-      "kerapoxy.cc",
-      "vid41c.site",
-      "https://*/*sub.info=*fmovies24.to*",
-      "https://*/*sub.info=*bflixhd.to*",
-      "mcloud.vvid30c.site",
-      "rabbitstream.net",
-      "kerolaunochan.*",
-      "megacloud.*",
-      "netusa.xyz",
-      "cdnstreame.net",
-      "9animetv.to",
-      "hianime.to",
-      "videostr.net",
-      "anthropic.skilljar.com",
-      "streameeeeee.site"
-    ],
-    "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
-    "domCheckTimeout": 1,
-    "additionalExcludeSelectors": [
-      ".jw-wrapper",
-      "#immersive-translate-caption-window"
-    ],
-    "additionalMutationExcludeSelectors": [
-      ".jw-wrapper *",
-      "#immersive-translate-caption-window *"
-    ]
-  },
-  {
     "id": "dailymotion",
     "matches": [
       "*.dailymotion.com"
@@ -5323,24 +5151,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       ".player *"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
-    "domCheckTimeout": 1
-  },
-  {
-    "id": "crunchyroll",
-    "matches": [
-      "*.crunchyroll.com"
-    ],
-    "additionalExcludeSelectors": [
-      "#vilos",
-      "#immersive-translate-caption-window"
-    ],
-    "additionalMutationExcludeSelectors": [
-      "#vilos *",
-      "#immersive-translate-caption-window *"
-    ],
-    "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
   },
   {
@@ -5349,15 +5159,12 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "*.osmosis.org"
     ],
     "additionalExcludeSelectors": [
-      "#video-player-container",
-      "#immersive-translate-caption-window"
+      "#video-player-container"
     ],
     "additionalMutationExcludeSelectors": [
-      "#video-player-container *",
-      "#immersive-translate-caption-window *"
+      "#video-player-container *"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
   },
   {
@@ -5366,15 +5173,12 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "*.pbs.org"
     ],
     "additionalExcludeSelectors": [
-      ".wrapper",
-      "#immersive-translate-caption-window"
+      ".wrapper"
     ],
     "additionalMutationExcludeSelectors": [
-      ".wrapper *",
-      "#immersive-translate-caption-window *"
+      ".wrapper *"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
   },
   {
@@ -5383,28 +5187,11 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "internetfundamentals.com"
     ],
     "additionalExcludeSelectors": [
-      "#vjs_video_3",
-      "#immersive-translate-caption-window"
+      "#vjs_video_3"
     ],
     "additionalMutationExcludeSelectors": [
-      "#vjs_video_3 *",
-      "#immersive-translate-caption-window *"
+      "#vjs_video_3 *"
     ]
-  },
-  {
-    "id": "mgtv",
-    "matches": [
-      "w.mgtv.com"
-    ],
-    "additionalExcludeSelectors": [
-      "#immersive-translate-caption-window"
-    ],
-    "additionalMutationExcludeSelectors": [
-      "#immersive-translate-caption-window *"
-    ],
-    "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
-    "domCheckTimeout": 1
   },
   {
     "id": "themotionmagic",
@@ -5415,14 +5202,7 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "iframe[src*='player.hotmart.com']"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
-    "domCheckTimeout": 1,
-    "additionalExcludeSelectors": [
-      "#immersive-translate-caption-window"
-    ],
-    "additionalMutationExcludeSelectors": [
-      "#immersive-translate-caption-window *"
-    ]
+    "domCheckTimeout": 1
   },
   {
     "id": "movie-web",
@@ -5464,18 +5244,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
     ]
   },
   {
-    "id": "docubay",
-    "matches": [
-      "www.docubay.com"
-    ],
-    "additionalExcludeSelectors": [
-      "#immersive-translate-caption-window"
-    ],
-    "additionalMutationExcludeSelectors": [
-      "#immersive-translate-caption-window *"
-    ]
-  },
-  {
     "id": "backrooms-wiki",
     "matches": [
       "backrooms-wiki.wikidot.com"
@@ -5483,21 +5251,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
     "removeStayOriginalTags": [
       "TT"
     ]
-  },
-  {
-    "id": "hubspotvideo",
-    "matches": [
-      "*.hubspotvideo.com"
-    ],
-    "additionalExcludeSelectors": [
-      "#immersive-translate-caption-window"
-    ],
-    "additionalMutationExcludeSelectors": [
-      "#immersive-translate-caption-window *"
-    ],
-    "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
-    "domCheckTimeout": 1
   },
   {
     "id": "quantinsti",
@@ -5572,7 +5325,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       ".jw-wrapper *"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
   },
   {
@@ -5600,7 +5352,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       ".jw-media *"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
   },
   {
@@ -5615,7 +5366,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "#vjs_video_3 *"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
   },
   {
@@ -5655,7 +5405,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       ".vp-captions *"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
   },
   {
@@ -5680,7 +5429,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
     ],
     "allowNotranslate": true,
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
   },
   {
@@ -5689,7 +5437,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "laracasts.com"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
   },
   {
@@ -5720,12 +5467,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
     "id": "comsol",
     "matches": [
       "*.comsol.com"
-    ],
-    "additionalExcludeSelectors": [
-      "#immersive-translate-caption-window"
-    ],
-    "additionalMutationExcludeSelectors": [
-      "#immersive-translate-caption-window *"
     ]
   },
   {
@@ -5771,7 +5512,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       ".secondary-controls"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
   },
   {
@@ -5810,7 +5550,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       ".p_accessibleHitArea *"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
   },
   {
@@ -5835,47 +5574,10 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "www.zdf.de"
     ],
     "additionalExcludeSelectors": [
-      ".zdfplayer-video-container",
-      "#immersive-translate-caption-window"
+      ".zdfplayer-video-container"
     ],
     "additionalMutationExcludeSelectors": [
-      ".zdfplayer-video-container *",
-      "#immersive-translate-caption-window *"
-    ]
-  },
-  {
-    "id": "disneyplus",
-    "matches": [
-      "www.disneyplus.com"
-    ],
-    "additionalExcludeSelectors": [
-      ".dss-hls-subtitle-overlay"
-    ],
-    "additionalMutationExcludeSelectors": [
-      ".dss-hls-subtitle-overlay *"
-    ]
-  },
-  {
-    "id": "hulu",
-    "matches": [
-      "https://*.hulu.com",
-      "https://*.hulu.*"
-    ],
-    "additionalExcludeSelectors": [
-      ".PlayerMetadata__subTitle",
-      ".CaptionBox"
-    ]
-  },
-  {
-    "id": "youku.tv",
-    "matches": [
-      "www.youku.tv"
-    ],
-    "additionalExcludeSelectors": [
-      "#subtitle"
-    ],
-    "additionalMutationExcludeSelectors": [
-      "#subtitle *"
+      ".zdfplayer-video-container *"
     ]
   },
   {
@@ -5900,18 +5602,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
     ]
   },
   {
-    "id": "www.iq.com",
-    "matches": [
-      "www.iq.com"
-    ],
-    "additionalExcludeSelectors": [
-      ".iqp-subtitle"
-    ],
-    "additionalMutationExcludeSelectors": [
-      ".iqp-subtitle *"
-    ]
-  },
-  {
     "id": "cbsnews",
     "matches": [
       "www.cbsnews.com"
@@ -5923,7 +5613,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       ".avia-container *"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
   },
   {
@@ -5980,7 +5669,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "api.playposit.com"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1,
     "additionalExcludeSelectors": [
       "#overlay-container"
@@ -6043,7 +5731,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "customer-*.cloudflarestream.com"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
   },
   {
@@ -6058,7 +5745,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "[data-testid=\"video-player\"] *"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
   },
   {
@@ -6137,12 +5823,10 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "*.dr.dk"
     ],
     "additionalExcludeSelectors": [
-      ".vjs-text-track-display > div",
-      "#immersive-translate-caption-window"
+      ".vjs-text-track-display > div"
     ],
     "additionalMutationExcludeSelectors": [
-      ".vjs-text-track-display > div *",
-      "#immersive-translate-caption-window *"
+      ".vjs-text-track-display > div *"
     ]
   },
   {
@@ -6151,12 +5835,10 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "tv.nrk.no"
     ],
     "additionalExcludeSelectors": [
-      "tv-player[data-testid=\"tv-player\"]",
-      "#immersive-translate-caption-window"
+      "tv-player[data-testid=\"tv-player\"]"
     ],
     "additionalMutationExcludeSelectors": [
-      "tv-player[data-testid=\"tv-player\"] *",
-      "#immersive-translate-caption-window *"
+      "tv-player[data-testid=\"tv-player\"] *"
     ]
   },
   {
@@ -6165,15 +5847,12 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "iframe.mediadelivery.net"
     ],
     "additionalExcludeSelectors": [
-      ".plyr__captions",
-      "#immersive-translate-caption-window"
+      ".plyr__captions"
     ],
     "additionalMutationExcludeSelectors": [
-      ".plyr__captions *",
-      "#immersive-translate-caption-window *"
+      ".plyr__captions *"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
   },
   {
@@ -6182,36 +5861,22 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "tver.jp"
     ],
     "additionalExcludeSelectors": [
-      "div[class*=\"player_container\"]",
-      "#immersive-translate-caption-window"
+      "div[class*=\"player_container\"]"
     ],
     "additionalMutationExcludeSelectors": [
-      "div[class*=\"player_container\"] *",
-      "#immersive-translate-caption-window *"
+      "div[class*=\"player_container\"] *"
     ]
   },
   {
     "id": "aljazeera",
     "matches": [
       "www.aljazeera.com"
-    ],
-    "additionalExcludeSelectors": [
-      "#immersive-translate-caption-window"
-    ],
-    "additionalMutationExcludeSelectors": [
-      "#immersive-translate-caption-window *"
     ]
   },
   {
     "id": "arte",
     "matches": [
       "www.arte.tv"
-    ],
-    "additionalExcludeSelectors": [
-      "#immersive-translate-caption-window"
-    ],
-    "additionalMutationExcludeSelectors": [
-      "#immersive-translate-caption-window *"
     ]
   },
   {
@@ -6219,14 +5884,7 @@ export const GENERATED_SITE_RULES = Object.freeze([
     "matches": [
       "updraft.cyfrin.io"
     ],
-    "additionalExcludeSelectors": [
-      "#immersive-translate-caption-window"
-    ],
-    "additionalMutationExcludeSelectors": [
-      "#immersive-translate-caption-window *"
-    ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "allowNotranslate": true,
     "removeExcludeTags": [
       "PRE"
@@ -6238,12 +5896,10 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "learning.sap.com"
     ],
     "additionalExcludeSelectors": [
-      ".playkit-subtitles",
-      "#immersive-translate-caption-window"
+      ".playkit-subtitles"
     ],
     "additionalMutationExcludeSelectors": [
-      ".playkit-subtitles",
-      "#immersive-translate-caption-window *"
+      ".playkit-subtitles"
     ]
   },
   {
@@ -6252,12 +5908,10 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "www.feynmanlectures.caltech.edu"
     ],
     "additionalExcludeSelectors": [
-      ".videoview",
-      "#immersive-translate-caption-window"
+      ".videoview"
     ],
     "additionalMutationExcludeSelectors": [
-      ".videoview",
-      "#immersive-translate-caption-window *"
+      ".videoview"
     ]
   },
   {
@@ -6526,7 +6180,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "www.xiaohongshu.com"
     ],
     "blockMinTextCount": 6,
-    "blockMinWordCount": 1,
     "additionalExcludeSelectors": [
       ".author-wrapper",
       ".info",
@@ -6810,7 +6463,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
     "injectedCss": [
       "font.notranslate { all: unset!important;}"
     ],
-    "excludeSelectors": [],
     "additionalExcludeSelectors": [
       "#Web-QBPL-Menu"
     ]
@@ -7016,18 +6668,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
     ],
     "additionalInjectedCss": [
       "a > font {width: max-content;}"
-    ]
-  },
-  {
-    "id": "img-ob-src",
-    "matches": [
-      "imhentai.xxx",
-      "www.webtoons.com",
-      "m.webtoons.com",
-      "about.webtoon.com"
-    ],
-    "additionalInjectedCss": [
-      ".bf-translate-wrapper {font-size: initial;}"
     ]
   },
   {
@@ -7848,12 +7488,9 @@ export const GENERATED_SITE_RULES = Object.freeze([
     ]
   },
   {
-    "id": "wistia-hook",
+    "id": "graphpad",
     "matches": [
-      "agencysupremacy.io",
-      "dynamous.ai",
-      "dynamous.wistia.com",
-      "academy.klaviyo.com"
+      "www.graphpad.com"
     ],
     "additionalExcludeSelectors": [
       "div[data-handle='captions']"
@@ -7862,53 +7499,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "div[data-handle='captions'] *"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
-    "domCheckTimeout": 1
-  },
-  {
-    "id": "graphpad",
-    "matches": [
-      "www.graphpad.com"
-    ],
-    "additionalExcludeSelectors": [
-      "div[data-handle='captions']",
-      "#immersive-translate-caption-window"
-    ],
-    "additionalMutationExcludeSelectors": [
-      "div[data-handle='captions'] *",
-      "#immersive-translate-caption-window *"
-    ],
-    "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
-    "domCheckTimeout": 1
-  },
-  {
-    "id": "wistia",
-    "matches": [
-      "ahrefs.com",
-      "*.wistia.net",
-      "*.thinkific.com",
-      "courses.kevinpowell.co",
-      "learn.ni.com",
-      "cgcookie.com",
-      "academy.yoast.com",
-      "courses.mavenanalytics.io",
-      "apclassroom.collegeboard.org",
-      "learn.getdbt.com"
-    ],
-    "selectorMatches": [
-      ".wistia_embed"
-    ],
-    "additionalExcludeSelectors": [
-      "div[data-handle='captions']",
-      "#immersive-translate-caption-window"
-    ],
-    "additionalMutationExcludeSelectors": [
-      "div[data-handle='captions'] *",
-      "#immersive-translate-caption-window *"
-    ],
-    "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
   },
   {
@@ -8138,25 +7728,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
     ]
   },
   {
-    "id": "read.amazon",
-    "matches": [
-      "read.amazon.com",
-      "read.amazon.co.jp"
-    ],
-    "additionalExtraInlineSelectors": [
-      "span.kg-a11y-rel[role=text]"
-    ],
-    "additionalAtomicBlockSelectors": [
-      "span.kg-a11y-rel[role=text]"
-    ],
-    "enableRichTranslate": false,
-    "additionalInjectedCss": [
-      "font { color:#333!important; white-space: pre-wrap;}",
-      "p > font { position:absolute;left:0;right:0; }",
-      ".kg-a11y-rel { background:white!important; }"
-    ]
-  },
-  {
     "id": "mckinsey",
     "matches": [
       "www.mckinsey.com"
@@ -8314,7 +7885,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "dramawave.chartdrama.com"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
   },
   {
@@ -8328,7 +7898,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "play.gumlet.io"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1,
     "allowNotranslate": true
   },
@@ -8346,7 +7915,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       ".jw-wrapper *"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
   },
   {
@@ -8355,30 +7923,12 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "av.tib.eu"
     ],
     "additionalExcludeSelectors": [
-      ".video-js",
-      "#immersive-translate-caption-window"
+      ".video-js"
     ],
     "additionalMutationExcludeSelectors": [
-      ".video-js *",
-      "#immersive-translate-caption-window *"
+      ".video-js *"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
-    "domCheckTimeout": 1
-  },
-  {
-    "id": "kaltura",
-    "matches": [
-      "kaf.keats.kcl.ac.uk"
-    ],
-    "additionalExcludeSelectors": [
-      ".playkit-subtitles, .playkit-subtitles *"
-    ],
-    "additionalMutationExcludeSelectors": [
-      ".playkit-subtitles, .playkit-subtitles *"
-    ],
-    "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
   },
   {
@@ -8387,7 +7937,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "www.tagesschau.de"
     ],
     "mainFrameMinTextCount": 0,
-    "mainFrameMinWordCount": 0,
     "domCheckTimeout": 1
   },
   {
@@ -8864,7 +8413,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-google",
-    "category": "search",
     "matches": [
       "*://*.google.*/*"
     ],
@@ -8903,7 +8451,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-bing",
-    "category": "search",
     "matches": [
       "*://*.bing.com/*"
     ],
@@ -8917,14 +8464,12 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-brave-search",
-    "category": "search",
     "matches": [
       "*://search.brave.com/*"
     ]
   },
   {
     "id": "ported-you-search",
-    "category": "search",
     "matches": [
       "*://you.com/search*"
     ],
@@ -8968,35 +8513,30 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-kagi",
-    "category": "search",
     "matches": [
       "*://kagi.com/*"
     ]
   },
   {
     "id": "ported-baidu",
-    "category": "search",
     "matches": [
       "*://www.baidu.com/*"
     ]
   },
   {
     "id": "ported-mdn",
-    "category": "developer",
     "matches": [
       "*://developer.mozilla.org/*"
     ]
   },
   {
     "id": "ported-python-docs",
-    "category": "developer",
     "matches": [
       "*://docs.python.org/*"
     ]
   },
   {
     "id": "ported-npm",
-    "category": "developer",
     "matches": [
       "*://www.npmjs.com/*",
       "*://npmjs.com/*"
@@ -9004,70 +8544,60 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-pypi",
-    "category": "developer",
     "matches": [
       "*://pypi.org/*"
     ]
   },
   {
     "id": "ported-anthropic-docs",
-    "category": "developer",
     "matches": [
       "*://docs.anthropic.com/*"
     ]
   },
   {
     "id": "ported-radix-ui",
-    "category": "developer",
     "matches": [
       "*://www.radix-ui.com/*"
     ]
   },
   {
     "id": "ported-cloudflare-docs",
-    "category": "developer",
     "matches": [
       "*://developers.cloudflare.com/*"
     ]
   },
   {
     "id": "ported-aws-docs",
-    "category": "developer",
     "matches": [
       "*://docs.aws.amazon.com/*"
     ]
   },
   {
     "id": "ported-azure-docs",
-    "category": "developer",
     "matches": [
       "*://learn.microsoft.com/azure/*"
     ]
   },
   {
     "id": "ported-kubernetes-docs",
-    "category": "developer",
     "matches": [
       "*://kubernetes.io/docs/*"
     ]
   },
   {
     "id": "ported-docker-docs",
-    "category": "developer",
     "matches": [
       "*://docs.docker.com/*"
     ]
   },
   {
     "id": "ported-rust-docs",
-    "category": "developer",
     "matches": [
       "*://doc.rust-lang.org/*"
     ]
   },
   {
     "id": "ported-vue-docs",
-    "category": "developer",
     "matches": [
       "*://vuejs.org/*",
       "*://*.vuejs.org/*"
@@ -9075,14 +8605,12 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-svelte-docs",
-    "category": "developer",
     "matches": [
       "*://svelte.dev/*"
     ]
   },
   {
     "id": "ported-nextjs-docs",
-    "category": "developer",
     "matches": [
       "*://nextjs.org/docs*",
       "*://nextjs.org/learn*"
@@ -9090,7 +8618,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-vite-docs",
-    "category": "developer",
     "matches": [
       "*://vite.dev/*",
       "*://vitejs.dev/*"
@@ -9098,7 +8625,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-node-docs",
-    "category": "developer",
     "matches": [
       "*://nodejs.org/docs*",
       "*://nodejs.org/api/*"
@@ -9106,7 +8632,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-reddit",
-    "category": "social",
     "matches": [
       "*://reddit.com/*",
       "*://*.reddit.com/*"
@@ -9125,7 +8650,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-discord",
-    "category": "social",
     "matches": [
       "*://discord.com/*",
       "*://*.discord.com/*"
@@ -9162,7 +8686,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-telegram-web",
-    "category": "social",
     "matches": [
       "*://web.telegram.org/*"
     ],
@@ -9189,7 +8712,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-v2ex",
-    "category": "social",
     "matches": [
       "*://www.v2ex.com/*",
       "*://v2ex.com/*"
@@ -9197,7 +8719,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-zhihu",
-    "category": "social",
     "matches": [
       "*://www.zhihu.com/*",
       "*://zhihu.com/*"
@@ -9205,14 +8726,12 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-juejin",
-    "category": "social",
     "matches": [
       "*://juejin.cn/*"
     ]
   },
   {
     "id": "ported-csdn",
-    "category": "social",
     "matches": [
       "*://blog.csdn.net/*",
       "*://www.csdn.net/*"
@@ -9220,7 +8739,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-douban",
-    "category": "social",
     "matches": [
       "*://www.douban.com/*",
       "*://*.douban.com/*"
@@ -9228,7 +8746,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-bbc",
-    "category": "news",
     "matches": [
       "*://*.bbc.com/*",
       "*://*.bbc.co.uk/*"
@@ -9246,7 +8763,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-guardian",
-    "category": "news",
     "matches": [
       "*://www.theguardian.com/*",
       "*://theguardian.com/*"
@@ -9254,14 +8770,12 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-techcrunch",
-    "category": "news",
     "matches": [
       "*://techcrunch.com/*"
     ]
   },
   {
     "id": "ported-wired",
-    "category": "news",
     "matches": [
       "*://www.wired.com/*",
       "*://wired.com/*"
@@ -9269,28 +8783,24 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-ars-technica",
-    "category": "news",
     "matches": [
       "*://arstechnica.com/*"
     ]
   },
   {
     "id": "ported-washington-post",
-    "category": "news",
     "matches": [
       "*://www.washingtonpost.com/*"
     ]
   },
   {
     "id": "ported-forbes",
-    "category": "news",
     "matches": [
       "*://www.forbes.com/*"
     ]
   },
   {
     "id": "ported-seeking-alpha",
-    "category": "news",
     "matches": [
       "*://seekingalpha.com/*"
     ],
@@ -9305,7 +8815,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-arxiv",
-    "category": "academic",
     "matches": [
       "*://arxiv.org/*",
       "*://*.arxiv.org/*"
@@ -9322,7 +8831,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-nature",
-    "category": "academic",
     "matches": [
       "*://www.nature.com/*",
       "*://nature.com/*"
@@ -9345,7 +8853,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-springer",
-    "category": "academic",
     "matches": [
       "*://link.springer.com/*",
       "*://*.springer.com/*"
@@ -9353,14 +8860,12 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-acm",
-    "category": "academic",
     "matches": [
       "*://dl.acm.org/*"
     ]
   },
   {
     "id": "ported-semantic-scholar",
-    "category": "academic",
     "matches": [
       "*://www.semanticscholar.org/*",
       "*://semanticscholar.org/*"
@@ -9368,21 +8873,18 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-wiley",
-    "category": "academic",
     "matches": [
       "*://onlinelibrary.wiley.com/*"
     ]
   },
   {
     "id": "ported-academia",
-    "category": "academic",
     "matches": [
       "*://www.academia.edu/*"
     ]
   },
   {
     "id": "ported-amazon",
-    "category": "commerce",
     "matches": [
       "*://www.amazon.com/*",
       "*://*.amazon.com/*",
@@ -9417,7 +8919,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-aliexpress",
-    "category": "commerce",
     "matches": [
       "*://www.aliexpress.com/*",
       "*://*.aliexpress.com/*"
@@ -9431,7 +8932,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-epic-games",
-    "category": "commerce",
     "matches": [
       "*://store.epicgames.com/*",
       "*://www.epicgames.com/*"
@@ -9439,7 +8939,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-figma",
-    "category": "ai-productivity",
     "matches": [
       "*://www.figma.com/*",
       "*://help.figma.com/*"
@@ -9447,7 +8946,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-phind",
-    "category": "ai-productivity",
     "matches": [
       "*://www.phind.com/*",
       "*://phind.com/*"
@@ -9455,7 +8953,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-jira",
-    "category": "ai-productivity",
     "matches": [
       "*://*.atlassian.net/*",
       "*://jira.*.com/*"
@@ -9469,7 +8966,6 @@ export const GENERATED_SITE_RULES = Object.freeze([
   },
   {
     "id": "ported-confluence",
-    "category": "ai-productivity",
     "matches": [
       "*://*.atlassian.net/wiki/*"
     ]
@@ -9577,11 +9073,128 @@ export const GENERATED_SITE_RULES = Object.freeze([
       "html[lang=fa-IR]",
       "html[lang=fi]",
       "html[lang=fi-FI]"
+    ]
+  },
+  {
+    "id": "saleshandy",
+    "matches": [
+      "https://my.saleshandy.com/v2/leads/people/*"
     ],
-    "pageLangDetectWeight": {
-      "html": 2,
-      "body": 1,
-      "tab": 1
-    }
+    "additionalInjectedCss": [
+      ".tanstack-table--td[style*='--col-job_title-size'] .v2-lead-text-cell > span { width: 100%; }"
+    ]
+  },
+  {
+    "id": "chatpdf",
+    "matches": [
+      "www.chatpdf.com"
+    ],
+    "excludeSelectors": [
+      ".chat-message-row.ai *",
+      ".pdf-viewer"
+    ]
+  },
+  {
+    "id": "iceberg.apache.org",
+    "matches": [
+      "https://iceberg.apache.org/"
+    ],
+    "selectors": [
+      "article",
+      ".md-sidebar__inner",
+      ".md-container[data-md-component] > section :is(h2,h3,h4,p)"
+    ]
+  },
+  {
+    "id": "player.vimeo-no-controls",
+    "matches": [
+      "https://player.vimeo.com/video/*&texttrack=*&controls=0&*",
+      "https://player.vimeo.com/video/*&texttrack=*&controls=0",
+      "https://player.vimeo.com/video/*&controls=0&texttrack=*",
+      "https://player.vimeo.com/video/*&controls=0&*&texttrack=*"
+    ],
+    "mainFrameMinTextCount": 0,
+    "domCheckTimeout": 1,
+    "additionalExcludeSelectors": [
+      ".vp-captions"
+    ],
+    "additionalMutationExcludeSelectors": [
+      ".vp-captions *"
+    ]
+  },
+  {
+    "id": "mediadelivery-embed",
+    "matches": [
+      "iframe.mediadelivery.net/embed/*"
+    ],
+    "additionalExcludeSelectors": [
+      ".plyr__captions"
+    ],
+    "additionalMutationExcludeSelectors": [
+      ".plyr__captions *"
+    ],
+    "mainFrameMinTextCount": 0,
+    "domCheckTimeout": 1
+  },
+  {
+    "id": "peacocktv",
+    "matches": [
+      "*.peacocktv.com"
+    ],
+    "injectedCss": [
+      ".video-player__subtitles__line > font,.video-player__subtitles__line:only-child{display:block;}"
+    ]
+  },
+  {
+    "id": "intercom",
+    "matches": [
+      "app.intercom.com"
+    ],
+    "additionalExcludeSelectors": [
+      ".inbox2__conversation-list-sidebar a[data-conversation-id] .line-clamp-1.break-all.font-semibold"
+    ],
+    "additionalInjectedCss": [
+      ".inbox2__conversation-list-sidebar a[data-conversation-id] .break-all > .line-clamp-1 { word-break: normal; overflow-wrap: anywhere; }"
+    ]
+  },
+  {
+    "id": "nof1.ai",
+    "matches": [
+      "nof1.ai"
+    ]
+  },
+  {
+    "id": "megaplay",
+    "matches": [
+      "megaplay.buzz"
+    ],
+    "additionalExcludeSelectors": [
+      ".jw-wrapper"
+    ],
+    "additionalMutationExcludeSelectors": [
+      ".jw-wrapper *"
+    ],
+    "mainFrameMinTextCount": 0,
+    "domCheckTimeout": 1
+  },
+  {
+    "id": "bugzillaMozilla",
+    "matches": [
+      "bugzilla.mozilla.org"
+    ],
+    "isTransformPreTagNewLine": true,
+    "additionalLikePreSelectors": [
+      ".change-set .comment-text:not(:has(*))"
+    ],
+    "removeExcludeTags": [
+      "PRE"
+    ]
+  },
+  {
+    "id": "common.pdfWebPage",
+    "waitForSelectorsTimeout": 1,
+    "selectorMatches": [
+      "embed[type='application/pdf']"
+    ]
   }
-]);
+];

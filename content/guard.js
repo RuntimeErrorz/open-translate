@@ -34,6 +34,7 @@
   // Same-document duplicate-instance retirement handshake (scopes by document-level DOM marker so
   // sibling tabs on the same origin never retire each other, while stale extension reloads yield cleanly).
   let retired = false;
+  let teardownFn = null;
   const instanceId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
   const docEl = document.documentElement;
   if (docEl) docEl.dataset.bfGuardInstance = instanceId;
@@ -46,10 +47,10 @@
         // Only retire if this message came from a newer instance in the EXACT SAME document
         if (document.documentElement?.dataset?.bfGuardInstance === msg.sender) {
           retired = true;
+          try { teardownFn?.(); } catch {}
+          teardownFn = null;
           try { bc.close(); } catch {}
-          return;
         }
-        bc.postMessage({ type: "pong", sender: instanceId, href: location.href });
       }
     });
     bc.postMessage({ type: "ping", sender: instanceId, href: location.href });
@@ -130,26 +131,45 @@
     const url = chrome.runtime.getURL("content/main.js");
     import(url)
       .then((mod) => mod.runContentMain({ guardReason: reason }))
+      .then((destroy) => {
+        if (typeof destroy === "function") {
+          if (retired) {
+            try { destroy(); } catch {}
+          } else {
+            teardownFn = destroy;
+          }
+        }
+      })
       .catch(() => {});
+  }
+
+  function findFrameByWindow(root, sourceWin, visited = new Set()) {
+    if (!root || visited.has(root)) return null;
+    visited.add(root);
+    try {
+      for (const frame of root.querySelectorAll?.("iframe, frame") || []) {
+        try {
+          if (frame.contentWindow === sourceWin) return frame;
+        } catch {}
+      }
+      for (const el of root.querySelectorAll?.("*") || []) {
+        if (el.shadowRoot) {
+          const hit = findFrameByWindow(el.shadowRoot, sourceWin, visited);
+          if (hit) return hit;
+        }
+      }
+    } catch {}
+    return null;
   }
 
   function setupParentVisibilityReporter() {
     window.addEventListener(
       "message",
       (ev) => {
+        if (retired) return;
         if (!ev.data || ev.data.type !== ASK_MSG || !ev.data.checkId || !ev.data.token) return;
 
-        let targetEl = null;
-        for (const frame of document.querySelectorAll("iframe, frame")) {
-          try {
-            if (frame.contentWindow === ev.source) {
-              targetEl = frame;
-              break;
-            }
-          } catch {
-            // cross-origin access allowed for contentWindow identity
-          }
-        }
+        const targetEl = findFrameByWindow(document, ev.source);
         if (!targetEl) return;
 
         try {
@@ -175,7 +195,8 @@
             const ok =
               cs.display !== "none" &&
               cs.visibility !== "hidden" &&
-              (rect.width > 1 || rect.height > 1);
+              rect.width > 1 &&
+              rect.height > 1;
             reply(ok);
           }, 150);
         };
@@ -208,58 +229,75 @@
   }
 
   function negotiateIframeVisibility() {
+    const startHandshake = () => {
+      if (retired) return;
+      try {
+        const fe = window.frameElement;
+        if (fe && (fe.clientWidth <= 1 || fe.clientHeight <= 1)) {
+          return;
+        }
+      } catch {}
+
+      const checkId = Math.random().toString(36).slice(2);
+      const token = Math.random().toString(36).slice(2);
+      let settled = false;
+      let ackTimer = null;
+      let resTimer = null;
+
+      const finish = (shouldLoad, reason) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(ackTimer);
+        clearTimeout(resTimer);
+        window.removeEventListener("message", onMessage, { capture: true });
+        if (shouldLoad) loadContentMain(reason);
+      };
+
+      const onMessage = (ev) => {
+        if (ev.source !== window.parent) return;
+        if (ev.data?.checkId !== checkId || ev.data?.token !== token) return;
+        if (ev.data?.type === ACK_MSG) {
+          clearTimeout(ackTimer);
+          resTimer = setTimeout(() => finish(true, "iframe-result-timeout"), 4000);
+        } else if (ev.data?.type === RES_MSG) {
+          finish(Boolean(ev.data.visible), ev.data.visible ? "iframe-visible" : "iframe-invisible");
+        }
+      };
+
+      window.addEventListener("message", onMessage, { capture: true });
+      ackTimer = setTimeout(() => finish(true, "iframe-ack-timeout"), 1800);
+
+      setTimeout(() => {
+        try {
+          window.parent.postMessage({ type: ASK_MSG, checkId, token }, "*");
+        } catch {
+          finish(true, "iframe-postmessage-failed");
+        }
+      }, 50);
+    };
+
     try {
       const fe = window.frameElement;
       if (fe && (fe.clientWidth <= 1 || fe.clientHeight <= 1)) {
+        // Give dynamically sized iframes a short grace window before aborting
+        setTimeout(startHandshake, 180);
         return;
       }
     } catch {}
-
-    const checkId = Math.random().toString(36).slice(2);
-    const token = Math.random().toString(36).slice(2);
-    let settled = false;
-    let ackTimer = null;
-    let resTimer = null;
-
-    const finish = (shouldLoad, reason) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(ackTimer);
-      clearTimeout(resTimer);
-      window.removeEventListener("message", onMessage, { capture: true });
-      if (shouldLoad) loadContentMain(reason);
-    };
-
-    const onMessage = (ev) => {
-      if (ev.source !== window.parent) return;
-      if (ev.data?.checkId !== checkId || ev.data?.token !== token) return;
-      if (ev.data?.type === ACK_MSG) {
-        clearTimeout(ackTimer);
-        resTimer = setTimeout(() => finish(true, "iframe-result-timeout"), 4000);
-      } else if (ev.data?.type === RES_MSG) {
-        finish(Boolean(ev.data.visible), ev.data.visible ? "iframe-visible" : "iframe-invisible");
-      }
-    };
-
-    window.addEventListener("message", onMessage, { capture: true });
-    ackTimer = setTimeout(() => finish(true, "iframe-ack-timeout"), 1800);
-
-    setTimeout(() => {
-      try {
-        window.parent.postMessage({ type: ASK_MSG, checkId, token }, "*");
-      } catch {
-        finish(true, "iframe-postmessage-failed");
-      }
-    }, 50);
+    startHandshake();
   }
 
   async function init() {
-    if (!/^https?:$|^file:$/.test(location.protocol)) return;
+    const inIframe = isInIframe();
+    if (!/^https?:$|^file:$/.test(location.protocol) && !(inIframe && location.protocol === "about:")) {
+      return;
+    }
     if (isBlockedUrl(location.href)) return;
+    // Register parent visibility responder synchronously BEFORE async storage check so child iframes never miss ASK_MSG
+    setupParentVisibilityReporter();
     if (await isUserBlocked(location.href)) return;
 
-    setupParentVisibilityReporter();
-    if (isInIframe()) {
+    if (inIframe) {
       negotiateIframeVisibility();
     } else {
       loadContentMain("top-frame");

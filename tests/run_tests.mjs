@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 
@@ -3488,6 +3488,189 @@ console.log("33. Testing excluded ancestor precedence (x.com main-area) & bidi/c
   assert.ok(xRule.coreExcludeSelectors.includes("[id$='-counts']"));
   assert.ok(xRule.excludeSelectors.includes("article[data-testid='tweet'] [role='group']"));
   console.log("   OK");
+}
+
+// 34. Deep Audit Security, Engine, Concurrency & Contract Fixes
+console.log("34. Testing deep audit security, PermitGate, site-rules, lang/PII/CSV, DOM & provider fixes...");
+{
+  const { GENERAL_RULE, isSafeRuleAttribute, matchUrlPattern, validateSiteRules } = await import("../shared/site-rules.js");
+  const { isSameLang, normalizeLang, detectLang } = await import("../shared/lang.js");
+  const { maskPiiText, restorePiiText } = await import("../shared/pii-guard.js");
+  const { parseGlossaryCsv, serializeGlossaryCsv, collectActiveGlossaryEntries } = await import("../shared/ai-experts.js");
+  const { mergeConfig } = await import("../shared/constants.js");
+  const { t } = await import("../shared/i18n.js");
+  const { PermitGate } = await import("../background/permit-gate.js");
+  const { supportsLanguagePair, buildAzureOpenAiUrl, renderBodyTemplate } = await import("../background/mt-providers.js");
+  const { decryptSecret, encryptConfigSecrets, hasEncryptedSecrets } = await import("../background/crypto.js");
+  const { testTranslationService, translateTextsWithMeta } = await import("../background/providers.js");
+  const { renderTranslatedIntoFragment, decodeHtmlEntitiesText, isExcludedElement } = await import("../content/dom-walker.js");
+
+  // 1) DNR static ruleset disabled & dead rules removed; SW registers extension-scoped session DNR rules
+  const mf = JSON.parse(fs.readFileSync(path.join(ROOT, "manifest.json"), "utf8"));
+  assert.equal(mf.declarative_net_request.rule_resources[0].enabled, false, "Static unscoped DNR ruleset must be disabled");
+  assert.equal(mf.web_accessible_resources[0].resources.includes("shared/ai-experts.js"), false);
+  const dnrList = JSON.parse(fs.readFileSync(path.join(ROOT, "rules/local_llm_cors.json"), "utf8"));
+  assert.equal(dnrList.length, 3, "Dead Volcengine CRX / DeepL JSONRPC DNR rules must be removed");
+  const swSrc = fs.readFileSync(path.join(ROOT, "background/service-worker.js"), "utf8");
+  assert.ok(swSrc.includes("initiatorDomains: [extId]"), "SW must scope dynamic/session DNR rules to extension ID");
+  assert.ok(swSrc.includes("sanitizeConfigForContent"), "SW must strip secrets before sending config to content scripts");
+  assert.ok(swSrc.includes("assertPrivilegedSender"), "SW must gate privileged admin RPCs");
+  assert.equal(fs.existsSync(path.join(ROOT, "shared/ui-tokens.css")), false, "Dead ui-tokens.css must be removed");
+
+  // 2) Universal XSS blocked in validateSiteRules & isSafeRuleAttribute
+  assert.equal(isSafeRuleAttribute("onclick", "alert(1)"), false);
+  assert.equal(isSafeRuleAttribute("href", "javascript:alert(1)"), false);
+  assert.equal(isSafeRuleAttribute("style", "background:url(https://evil.com/leak)"), false);
+  assert.equal(isSafeRuleAttribute("style", "inset: unset;"), true);
+  assert.equal(isSafeRuleAttribute("data-custom", "1"), true);
+  assert.equal(validateSiteRules({ matches: ["example.com"], globalAttributes: { body: { onmousemove: "x()" } } }).ok, false);
+  assert.equal(validateSiteRules({ matches: ["example.com"], excludeSelectorsRegexes: { ".item": ["^foo"] } }).ok, true);
+
+  // 3) GENERAL_RULE preserves Open Translate's own mutationExcludeSelectors
+  assert.ok(GENERAL_RULE.mutationExcludeSelectors.includes("[data-bf-translated]"));
+  assert.ok(GENERAL_RULE.mutationExcludeSelectors.includes(".bf-translate-wrapper"));
+  assert.ok(GENERAL_RULE.mutationExcludeSelectors.includes("#bilingual-flow-shadow-host"));
+  assert.ok(GENERAL_RULE.mutationExcludeSelectors.includes("span.highlighter--highlighted"));
+
+  // 4) matchUrlPattern & globToRegExp fixes
+  assert.equal(matchUrlPattern("https://www.jetbrains.com/", ["https://*.jetbrains.com"]), true);
+  assert.equal(matchUrlPattern("https://www.google.com/search?q=hello", ["*.google.com/search"]), true);
+  assert.equal(matchUrlPattern("https://example.com/foo?other=2", ["https://example.com/foo?bar=1"]), false);
+  assert.equal(matchUrlPattern("https://example.com/foo?bar=1", ["https://example.com/foo?bar=1"]), true);
+
+  // 5) lang.js & i18n.js fixes
+  assert.equal(isSameLang("uk", "pl"), false, "Two unknown languages normalizing to auto must not be equal");
+  assert.equal(normalizeLang("zh-cmn-Hant"), "zh-TW");
+  assert.equal(detectLang("Phở bò Hà Nội rất ngon và phổ biến"), "vi");
+  assert.equal(t("search.bilingualButton", {}, "zh-TW"), "雙語擴展搜尋");
+
+  // 6) PII guard false-positive & placeholder-collision fixes
+  const verMask = maskPiiText("Upgrade Node 18.19.0.1 and Version 1.2.3.4 today.");
+  assert.equal(verMask.tokens.length, 0, "Software version numbers must not be masked as IPv4");
+  const tsMask = maskPiiText("Order 1234567890 at timestamp 1700000000123");
+  assert.equal(tsMask.tokens.length, 0, "Plain numeric order IDs/timestamps must not be masked as phones");
+  const colMask = maskPiiText("Literal [[PII_EMAIL_0]] and real user@example.com");
+  assert.notEqual(colMask.tokens[0].placeholder, "[[PII_EMAIL_0]]", "Must avoid colliding with literal placeholder");
+  assert.equal(restorePiiText(colMask.maskedText, colMask.tokens), "Literal [[PII_EMAIL_0]] and real user@example.com");
+  const fuzzyRestored = restorePiiText("联系 [PII EMAIL 1] 获取帮助", [{ placeholder: "[[PII_EMAIL_1]]", original: "a@b.com" }]);
+  assert.equal(fuzzyRestored, "联系 a@b.com 获取帮助");
+
+  // 7) CSV RFC4180 multiline / 3-col / formula injection & site-scoped glossary guard
+  const parsedCsv = parseGlossaryCsv('"Multi\nLine","多\n行"\nLLM,大语言模型,AI note\nSource,来源');
+  assert.equal(parsedCsv.length, 3);
+  assert.equal(parsedCsv[0].source, "Multi\nLine");
+  assert.equal(parsedCsv[1].target, "大语言模型");
+  assert.equal(parsedCsv[2].source, "Source");
+  const exportedCsv = serializeGlossaryCsv([{ source: "=CMD()", target: "+1+1" }]);
+  assert.ok(exportedCsv.includes("\"'=CMD()\",\"'+1+1\""), "CSV export must neutralize spreadsheet formula injection");
+  const emptyUrlGloss = collectActiveGlossaryEntries(
+    { builtinGlossaryEnabled: { "builtin-esports": true }, glossaries: [], glossary: [] },
+    "",
+    matchUrlPattern,
+  );
+  assert.equal(emptyUrlGloss.length, 0, "Site-scoped glossaries must not leak when pageUrl is empty");
+
+  // 8) mergeConfig deep sanitization & selectionMode sync
+  const merged = mergeConfig({ selectionMode: "icon", selectionTriggerMode: "direct", userBlockUrls: null });
+  assert.equal(merged.selectionMode, "direct");
+  assert.deepEqual(merged.userBlockUrls, []);
+
+  // 9) PermitGate.reportRateLimit preserves configured limit & minIntervalMs
+  const pg = new PermitGate();
+  const ow = await pg.acquire("fast-svc", { limit: 20, minIntervalMs: 150 });
+  pg.release("fast-svc", ow);
+  pg.reportRateLimit("fast-svc", 200);
+  const pgSnap = pg.snapshot().find((b) => b.key === "fast-svc");
+  assert.equal(pgSnap.limit, 20, "reportRateLimit must not clobber configured limit to 4");
+  assert.equal(pgSnap.effectiveLimit, 10, "reportRateLimit must halve from 20 -> 10");
+
+  // 10) MT aliases, Azure OpenAI empty URL, body template in string literal, crypto UX
+  assert.equal(supportsLanguagePair("bing-free", "en", "zh-CN"), true);
+  assert.equal(supportsLanguagePair("azure-translator", "en", "zh-CN"), true);
+  assert.equal(buildAzureOpenAiUrl("", "gpt-4o"), "");
+  assert.equal(
+    JSON.parse(renderBodyTemplate('{"prompt":"Translate to {{to}}: {{text}}"}', { to: "zh-CN", text: 'Hi "Bob"' })).prompt,
+    'Translate to zh-CN: Hi "Bob"',
+  );
+  const defEncrypted = await encryptConfigSecrets(mergeConfig(null), "pw123");
+  assert.equal(hasEncryptedSecrets(defEncrypted), false, "Default ollama/lmstudio placeholders must not trigger PBKDF2");
+  await assert.rejects(() => decryptSecret("bf_aes_0123456789abcdef" + Buffer.alloc(60, 1).toString("base64"), "wrong"), /解密失败/);
+
+  // 11) testTranslationService disables fallbackService & custom provider systemPrompt reaches LLM
+  const savedFetch = globalThis.fetch;
+  try {
+    let seenSysPrompt = "";
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(init?.body || "{}");
+      seenSysPrompt = body?.messages?.[0]?.content || "";
+      return {
+        ok: true,
+        headers: { get: () => "application/json" },
+        json: async () => ({ choices: [{ message: { content: "定制译文" } }] }),
+      };
+    };
+    const customSysCfg = mergeConfig({
+      activeExpertId: "smart",
+      providers: {
+        openai: { apiKey: "sk-test", systemPrompt: "CUSTOM_SYSTEM_RULE {{to}}", stream: false },
+      },
+    });
+    await translateTextsWithMeta(["Hello"], customSysCfg, { providerId: "openai", to: "zh-CN" });
+    assert.ok(seenSysPrompt.includes("CUSTOM_SYSTEM_RULE"), "Custom provider systemPrompt must be used under default general expert");
+
+    globalThis.fetch = async () => ({ ok: false, status: 500, text: async () => "boom", headers: { get: () => null } });
+    const testRes = await testTranslationService("openai", mergeConfig({
+      providers: { openai: { apiKey: "sk-test", fallbackService: "mock", stream: false } },
+    }));
+    assert.equal(testRes.ok, false, "testTranslationService must not mask broken primary provider via fallbackService");
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+
+  // 12) Self-closing <span id="0" translate="no"/>, HTML entity decoding, lowercase <svg> exclusion
+  const miniDoc = {
+    createDocumentFragment: () => ({ children: [], appendChild(n) { this.children.push(n); } }),
+    createTextNode: (t) => ({ nodeType: 3, nodeValue: t }),
+    createElement: (tag) => ({ nodeType: 1, tagName: tag.toUpperCase(), attrs: {}, children: [], setAttribute(k, v) { this.attrs[k] = v; }, appendChild(n) { this.children.push(n); } }),
+  };
+  const stayClone = { nodeType: 1, tagName: "CODE", nodeValue: "x", removeAttribute() {}, cloneNode() { return { nodeType: 1, tagName: "CODE", text: "foo()", removeAttribute() {} }; } };
+  const frag = renderTranslatedIntoFragment(
+    'AT&amp;T &lt;1&gt; <span id="0" translate="no"/> trailing text',
+    [{ stayOriginal: true, originalEl: stayClone }],
+    miniDoc,
+  );
+  assert.equal(frag.children.length, 3, "Self-closing stayOriginal tag must not swallow trailing text");
+  assert.equal(frag.children[0].nodeValue, "AT&T <1> ");
+  assert.equal(frag.children[2].nodeValue, " trailing text");
+  assert.equal(decodeHtmlEntitiesText("a &lt; b &amp; c &#39;d&#39;"), "a < b & c 'd'");
+  assert.equal(
+    isExcludedElement({ nodeType: 1, tagName: "svg", namespaceURI: "http://www.w3.org/2000/svg" }),
+    true,
+    "Lowercase <svg> elements must be excluded",
+  );
+  console.log("   OK");
+}
+
+// 35. Modular zero-dependency node:test suites (tests/unit/*.test.mjs)
+console.log("35. Running modular node:test suites under tests/unit/...");
+{
+  const unitDir = path.join(ROOT, "tests", "unit");
+  const unitFiles = fs
+    .readdirSync(unitDir)
+    .filter((f) => f.endsWith(".test.mjs"))
+    .sort()
+    .map((f) => path.join(unitDir, f));
+  assert.ok(unitFiles.length >= 5, `Expected at least 5 modular unit suites, found ${unitFiles.length}`);
+  const run = spawnSync(process.execPath, ["--test", ...unitFiles], {
+    cwd: ROOT,
+    encoding: "utf8",
+  });
+  if (run.status !== 0) {
+    console.error(run.stdout || "");
+    console.error(run.stderr || "");
+    throw new Error(`node:test modular suites failed with exit code ${run.status}`);
+  }
+  console.log(`   OK (${unitFiles.length} node:test suites passed)`);
 }
 
 console.log("\nALL TESTS PASSED!");

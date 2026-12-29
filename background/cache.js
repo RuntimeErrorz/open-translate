@@ -14,8 +14,11 @@ const MAX_ENTRIES_PER_SHARD = 4000;
 const MAX_MEM_ENTRIES = 2000;
 
 let knownDbs = null;
+let knownDbsPromise = null;
 const dbPool = new Map(); // dbName -> Promise<IDBDatabase>
 const memCache = new Map(); // `${dbName}:${key}` -> { key, translatedText, detectedLanguage, updatedAt }
+const shardWriteCounters = new Map(); // dbName -> count since last quota check
+const pruningShards = new Set(); // dbName currently running enforceShardQuota
 
 function memGet(dbName, key) {
   const fullKey = `${dbName}:${key}`;
@@ -61,6 +64,7 @@ function openDbRaw(name, storeName, keyPath) {
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
+    req.onblocked = () => reject(new Error(`IndexedDB open blocked (${name})`));
   });
 }
 
@@ -99,15 +103,25 @@ async function closeAllPooledDbs() {
 
 async function getKnownDbs() {
   if (knownDbs) return knownDbs;
-  const db = await getPooledDb(LIST_DB_NAME, LIST_STORE, "key");
-  const names = await new Promise((resolve, reject) => {
-    const tx = db.transaction([LIST_STORE], "readonly");
-    const req = tx.objectStore(LIST_STORE).getAllKeys();
-    req.onsuccess = () => resolve(req.result || []);
-    req.onerror = () => reject(req.error);
-  });
-  knownDbs = new Set(names);
-  return knownDbs;
+  if (knownDbsPromise) return knownDbsPromise;
+  knownDbsPromise = (async () => {
+    const db = await getPooledDb(LIST_DB_NAME, LIST_STORE, "key");
+    const names = await new Promise((resolve, reject) => {
+      const tx = db.transaction([LIST_STORE], "readonly");
+      const req = tx.objectStore(LIST_STORE).getAllKeys();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+      tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
+    });
+    if (!knownDbs) knownDbs = new Set();
+    for (const n of names) knownDbs.add(n);
+    return knownDbs;
+  })();
+  try {
+    return await knownDbsPromise;
+  } finally {
+    knownDbsPromise = null;
+  }
 }
 
 async function registerDbName(name) {
@@ -119,6 +133,7 @@ async function registerDbName(name) {
     tx.objectStore(LIST_STORE).put({ key: name, createdAt: Date.now() });
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
   });
   set.add(name);
 }
@@ -127,13 +142,16 @@ async function buildCacheKey(text, variant = "") {
   return sha256Hex(variant ? `${variant}\u0000${text}` : String(text));
 }
 
-async function enforceShardQuota(db) {
+async function enforceShardQuota(db, dbName) {
+  if (pruningShards.has(dbName)) return;
+  pruningShards.add(dbName);
   try {
     const total = await new Promise((resolve) => {
       const tx = db.transaction([CACHE_STORE], "readonly");
       const req = tx.objectStore(CACHE_STORE).count();
       req.onsuccess = () => resolve(req.result || 0);
       req.onerror = () => resolve(0);
+      tx.onabort = () => resolve(0);
     });
     if (total <= MAX_ENTRIES_PER_SHARD) return;
     const toDelete = total - Math.floor(MAX_ENTRIES_PER_SHARD * 0.85);
@@ -149,6 +167,7 @@ async function enforceShardQuota(db) {
       };
       tx.oncomplete = () => resolve(rows);
       tx.onerror = () => resolve(rows);
+      tx.onabort = () => resolve(rows);
     });
     items.sort((a, b) => a.updatedAt - b.updatedAt);
     const victims = items.slice(0, toDelete);
@@ -159,9 +178,12 @@ async function enforceShardQuota(db) {
       for (const v of victims) store.delete(v.key);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     });
   } catch {
     // Non-fatal quota pruning failure
+  } finally {
+    pruningShards.delete(dbName);
   }
 }
 
@@ -191,6 +213,7 @@ export async function queryParagraphCacheBatch({ service, from, to, variant = ""
       });
       tx.oncomplete = () => resolve(results);
       tx.onerror = () => resolve(keys.map((k) => memGet(name, k)));
+      tx.onabort = () => resolve(keys.map((k) => memGet(name, k)));
     });
   } catch {
     return keys.map((k) => memGet(name, k));
@@ -222,9 +245,14 @@ export async function setParagraphCacheBatch({ service, from, to, variant = "", 
       for (const item of keyed) store.put(item);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error("IndexedDB write aborted"));
     });
-    if (keyed.length >= 4) {
-      enforceShardQuota(db).catch(() => {});
+    const writes = (shardWriteCounters.get(name) || 0) + keyed.length;
+    if (writes >= 32) {
+      shardWriteCounters.set(name, 0);
+      enforceShardQuota(db, name).catch(() => {});
+    } else {
+      shardWriteCounters.set(name, writes);
     }
     return true;
   } catch {
@@ -281,6 +309,7 @@ export async function pruneExpiredCache(maxAgeDays = 30) {
           };
           tx.oncomplete = () => resolve(count);
           tx.onerror = () => resolve(count);
+          tx.onabort = () => resolve(count);
         });
       } catch {
         // Ignore individual DB errors during background cleanup
@@ -305,6 +334,7 @@ export async function getCacheStats() {
           const req = tx.objectStore(CACHE_STORE).count();
           req.onsuccess = () => resolve(req.result || 0);
           req.onerror = () => resolve(0);
+          tx.onabort = () => resolve(0);
         });
       } catch {
         // Skip unavailable DB

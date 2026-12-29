@@ -290,9 +290,6 @@ export const DEFAULT_CONFIG = {
     enabled: false,
     url: "",
     refreshHours: 24,
-    lastUpdatedAt: 0,
-    cachedRules: [],
-    lastError: "",
   },
   glossary: [],
   debug: false,
@@ -660,21 +657,38 @@ export function resolveSceneProviderId(config, scene = "webpage") {
   return config?.activeProvider || "google-free";
 }
 
+function stripUnsafeValue(val) {
+  if (Array.isArray(val)) {
+    return val.map((item) => stripUnsafeValue(item));
+  }
+  if (val && typeof val === "object") {
+    const clean = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+      if (v === undefined) continue;
+      clean[k] = stripUnsafeValue(v);
+    }
+    return clean;
+  }
+  return val;
+}
+
 function stripUnsafeKeys(obj) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return {};
-  const clean = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
-    clean[k] = v;
-  }
-  return clean;
+  return stripUnsafeValue(obj);
 }
 
 export function mergeConfig(stored) {
   const base = structuredClone(DEFAULT_CONFIG);
   if (!stored || typeof stored !== "object" || Array.isArray(stored)) return base;
   const safeStored = stripUnsafeKeys(stored);
-  const merged = { ...base, ...safeStored };
+  const merged = { ...base };
+  for (const [k, v] of Object.entries(safeStored)) {
+    if (v === undefined) continue;
+    // Preserve array type for array defaults in DEFAULT_CONFIG
+    if (Array.isArray(base[k]) && !Array.isArray(v)) continue;
+    merged[k] = v;
+  }
 
   // Migrate legacy sidebar input toggle (which wrote enableTripleSpaceInput=false before enableInputTranslation existed)
   if (safeStored.enableInputTranslation === undefined && safeStored.enableTripleSpaceInput === false) {
@@ -685,7 +699,7 @@ export function mergeConfig(stored) {
   if (safeStored.selectionMode && !safeStored.selectionTriggerMode) {
     merged.selectionTriggerMode =
       safeStored.selectionMode === "icon" ? "icon-click" : safeStored.selectionMode;
-  } else if (safeStored.selectionTriggerMode && !safeStored.selectionMode) {
+  } else if (safeStored.selectionTriggerMode) {
     merged.selectionMode =
       safeStored.selectionTriggerMode === "icon-hover" || safeStored.selectionTriggerMode === "icon-click"
         ? "icon"
@@ -705,7 +719,14 @@ export function mergeConfig(stored) {
   const storedProviders = stripUnsafeKeys(safeStored.providers);
   merged.providers = {};
   for (const [id, def] of Object.entries(base.providers)) {
-    merged.providers[id] = { ...def, ...stripUnsafeKeys(storedProviders[id]) };
+    const cleanProv = stripUnsafeKeys(storedProviders[id]);
+    const nextProv = { ...def };
+    for (const [pk, pv] of Object.entries(cleanProv)) {
+      if (pv === undefined) continue;
+      if (Array.isArray(def[pk]) && !Array.isArray(pv)) continue;
+      nextProv[pk] = pv;
+    }
+    merged.providers[id] = nextProv;
   }
   for (const [id, customVal] of Object.entries(storedProviders)) {
     if (!merged.providers[id] && customVal && typeof customVal === "object" && !Array.isArray(customVal)) {

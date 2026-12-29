@@ -19,15 +19,16 @@ const WORKSPACE = path.resolve(__dirname, "..");
 
 function findBrowserExecutable() {
   const candidates = [
+    process.env.OPEN_TRANSLATE_BROWSER_BIN,
     process.env.CHROME_PATH,
-    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
     "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
     "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/usr/bin/google-chrome",
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
+    "/usr/bin/google-chrome",
   ].filter(Boolean);
   for (const p of candidates) {
     if (fs.existsSync(p)) return p;
@@ -361,8 +362,48 @@ try {
   const pageTarget = targets.find((t) => t.type === "page" && t.url.includes("fixture.html"));
   const swTargets = targets.filter((t) => t.type === "service_worker");
   assert.ok(pageTarget, "Fixture page target must exist");
-  if (swTargets.some((t) => t.url.includes("service-worker.js"))) {
-    console.log("  [OK] 0. Unpacked extension service worker loaded cleanly");
+  const swTarget = swTargets.find((t) => t.url.includes("service-worker.js"));
+  const isSwLoaded = Boolean(swTarget);
+  if (isSwLoaded) {
+    // Also verify the live unpacked MV3 service worker responds to CDP Runtime.evaluate cleanly
+    let swInfo = null;
+    if (swTarget.webSocketDebuggerUrl) {
+      const swWs = new WebSocket(swTarget.webSocketDebuggerUrl);
+      try {
+        await new Promise((res, rej) => {
+          const t = setTimeout(() => rej(new Error("SW WS timeout")), 5000);
+          swWs.onopen = () => { clearTimeout(t); res(); };
+          swWs.onerror = (e) => { clearTimeout(t); rej(e); };
+        });
+        swInfo = await new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error("SW eval timeout")), 5000);
+          swWs.onmessage = (ev) => {
+            const m = JSON.parse(ev.data);
+            if (m.id === 1) {
+              clearTimeout(t);
+              resolve(m.result?.result?.value || null);
+            }
+          };
+          swWs.send(
+            JSON.stringify({
+              id: 1,
+              method: "Runtime.evaluate",
+              params: {
+                expression: "({ mv: chrome?.runtime?.getManifest?.()?.manifest_version, hasOnMsg: typeof chrome?.runtime?.onMessage?.addListener === 'function', id: Boolean(chrome?.runtime?.id) })",
+                returnByValue: true,
+              },
+            }),
+          );
+        });
+      } finally {
+        try { swWs.close(); } catch {}
+      }
+    }
+    assert.equal(swInfo?.mv, 3, `Live unpacked SW must report MV3 (${JSON.stringify(swInfo)})`);
+    assert.equal(swInfo?.hasOnMsg, true, "Live unpacked SW must have runtime.onMessage active");
+    console.log("  [OK] 0. Unpacked extension MV3 service worker loaded and verified live via CDP");
+  } else if (process.env.OPEN_TRANSLATE_REQUIRE_EXT === "1" || /msedge|chromium/i.test(path.basename(browserBin))) {
+    throw new Error(`Expected unpacked extension service worker to load in ${browserBin}, but none was found`);
   } else {
     console.log("  [INFO] 0. Branded Chrome restricted --load-extension; continuing real-Chromium layout verification");
   }
@@ -443,7 +484,14 @@ try {
     const { PageTranslator } = await import('/content/translator.js');
     const { mergeConfig } = await import('/shared/constants.js');
 
-    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const waitFor = async (pred, timeoutMs = 3000) => {
+      const end = performance.now() + timeoutMs;
+      while (performance.now() < end) {
+        if (pred()) return true;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return pred();
+    };
 
     const measureArch1 = () => {
       const wrap = document.getElementById('arch1-wrap');
@@ -530,7 +578,12 @@ try {
     });
 
     await translator.start(cfg, { immediateToEnd: true });
-    await sleep(350);
+    await waitFor(() =>
+      translator.inFlightBatches === 0 &&
+      translator.pendingQueue.length === 0 &&
+      document.getElementById('arch4a-link')?.textContent === '官方指南' &&
+      document.getElementById('arch8-host')?.shadowRoot?.getElementById('shadow-p')?.textContent === 'Shadow DOM 段落译文内容。'
+    );
 
     // Trigger click on 4A's live link to verify original DOM element & JS click listener survived!
     document.getElementById('arch4a-link').click();
@@ -570,12 +623,12 @@ try {
 
     // Archetype 7: Simulate SPA reusing the SAME <p> element in place with fresh English text!
     document.getElementById('arch7-spa').textContent = 'Updated SPA route paragraph content replaced in place by framework.';
-    await sleep(550);
+    await waitFor(() => document.getElementById('arch7-spa')?.textContent === '更新后的 SPA 路由新内容。', 3000);
     const arch7AfterSpaReuse = document.getElementById('arch7-spa').textContent;
 
     // Switch to Dual Mode to verify Archetype 5 (flex-row vs flex-col) & Archetype 9 (clamp unlock)
     translator.setMode('dual');
-    await sleep(200);
+    await waitFor(() => document.getElementById('arch9-clamp')?.getAttribute('data-bf-clamp-unlocked') === '1', 2000);
     const arch5Row = document.getElementById('arch5-row');
     const arch5Col = document.getElementById('arch5-col');
     const arch9 = document.getElementById('arch9-clamp');
@@ -589,7 +642,7 @@ try {
 
     // Restore and verify 100% lossless recovery
     translator.restore();
-    await sleep(150);
+    await waitFor(() => document.getElementById('arch4a-p')?.textContent === 'Check out the official guide for details.', 1500);
     const restored = {
       arch1: measureArch1(),
       arch2Height: Math.round(document.getElementById('arch2-wrap').getBoundingClientRect().height),
@@ -692,7 +745,7 @@ try {
       (async () => {
         window.chrome = { runtime: { getURL: (p) => '/' + p.replace(/^\\/+/, '') } };
         const walker = await import('/content/dom-walker.js');
-        const { PageTranslator } = await import('/content/translator.js');
+        const { PageTranslator } = await import(location.origin + '/content/translator.js');
         const { mergeConfig } = await import('/shared/constants.js');
         const main = document.querySelector('main');
 
@@ -767,7 +820,7 @@ try {
     expression: `
       (async () => {
         window.chrome = { runtime: { getURL: (p) => '/' + p.replace(/^\\/+/, '') } };
-        const { PageTranslator } = await import('/content/translator.js');
+        const { PageTranslator } = await import(location.origin + '/content/translator.js');
         const { mergeConfig } = await import('/shared/constants.js');
         const pt = new PageTranslator(async (method, data) => {
           if (method === 'translateBatch') {
@@ -805,7 +858,10 @@ try {
         // Scroll to bottom to verify deferredRender mounts offscreen translations lazily
         const offscreenEl = document.getElementById('cv-p-20');
         offscreenEl.scrollIntoView();
-        await new Promise((r) => setTimeout(r, 250));
+        const scrollDeadline = performance.now() + 2500;
+        while (!offscreenEl.querySelector('.bf-translate-wrapper') && performance.now() < scrollDeadline) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
         const offscreenMountedAfterScroll = Boolean(offscreenEl.querySelector('.bf-translate-wrapper'));
         const statsAfterScroll = pt.getStats();
 
@@ -882,8 +938,18 @@ try {
           activeProvider: 'mock',
           enableRichInlineTags: true,
         });
+        const waitFor = async (pred, timeoutMs = 3000) => {
+          const end = performance.now() + timeoutMs;
+          while (performance.now() < end) {
+            if (pred()) return true;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          return pred();
+        };
         await pt.start(cfg, { immediateToEnd: true });
-        await new Promise((r) => setTimeout(r, 450));
+        await waitFor(() => [0, 1, 2, 3].every((i) => document.getElementById('card-' + i)?.hasAttribute('data-bf-height-unlocked')));
+        // Allow one rAF + ResizeObserver settle tick
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
         // 12a. Check both pre-overflowed (card-0) and non-overflowed (card-1) fixed-height cards stayed unlocked after rAF + ResizeObserver
         const cardChecks = [0, 1, 2, 3].map((i) => {
@@ -903,7 +969,7 @@ try {
         // 12b. CSS class-toggled Page 2 panel reveal
         const tab2Before = Boolean(document.getElementById('tab-p2').querySelector('.bf-translate-wrapper'));
         document.getElementById('tab-page-2').classList.remove('is-hidden');
-        await new Promise((r) => setTimeout(r, 450));
+        await waitFor(() => Boolean(document.getElementById('tab-p2')?.querySelector('.bf-translate-wrapper')));
         const tab2After = Boolean(document.getElementById('tab-p2').querySelector('.bf-translate-wrapper'));
 
         // 12c. 6 consecutive SPA in-place DOM reuses on the exact same <p> element (must NOT stall at page 4)
@@ -911,7 +977,7 @@ try {
         let reuseTranslatedPages = 0;
         for (let page = 2; page <= 6; page++) {
           reuseP.firstChild.nodeValue = 'Reusable pagination slot page ' + page + ' fresh content.';
-          await new Promise((r) => setTimeout(r, 450));
+          await waitFor(() => Boolean(reuseP.querySelector('.bf-translate-wrapper')?.textContent?.includes('page ' + page)), 2000);
           const w = reuseP.querySelector('.bf-translate-wrapper');
           if (w && w.textContent.includes('page ' + page)) reuseTranslatedPages += 1;
         }
@@ -946,7 +1012,7 @@ try {
           }),
           { immediateToEnd: true },
         );
-        await new Promise((r) => setTimeout(r, 350));
+        await waitFor(() => Boolean(document.getElementById('quoted-body')?.closest('[data-bf-translated]')?.querySelector('.bf-translate-wrapper')));
         const xRes = {
           quotedAuthor1Translated: Boolean(document.getElementById('quoted-author-1')?.closest('[data-bf-walked], [data-bf-translated]') || document.getElementById('quoted-author-1')?.querySelector('.bf-translate-wrapper')),
           quotedAuthor2Translated: Boolean(document.getElementById('quoted-author-2')?.closest('[data-bf-walked], [data-bf-translated]') || document.getElementById('quoted-author-2')?.querySelector('.bf-translate-wrapper')),
@@ -973,7 +1039,7 @@ try {
           }),
           { immediateToEnd: true },
         );
-        await new Promise((r) => setTimeout(r, 350));
+        await waitFor(() => xPtAll.inFlightBatches === 0 && xPtAll.pendingQueue.length === 0);
         const xAllAuthorTranslated = Boolean(
           document.getElementById('quoted-author-1')?.closest('[data-bf-walked], [data-bf-translated]') ||
             document.getElementById('quoted-author-1')?.textContent.includes('【译】'),
@@ -988,14 +1054,14 @@ try {
 
         // 12d. Full document.body replacement (Turbo / HTMX / PJAX)
         await pt.start(cfg, { immediateToEnd: true });
-        await new Promise((r) => setTimeout(r, 200));
+        await waitFor(() => pt.active);
         const newBody = document.createElement('body');
         const np = document.createElement('p');
         np.id = 'swapped-body-p';
         np.textContent = 'Brand new document body paragraph injected by Turbo navigation.';
         newBody.appendChild(np);
         document.documentElement.replaceChild(newBody, document.body);
-        await new Promise((r) => setTimeout(r, 450));
+        await waitFor(() => Boolean(document.getElementById('swapped-body-p')?.querySelector('.bf-translate-wrapper')));
         const swappedBodyTranslated = Boolean(document.getElementById('swapped-body-p')?.querySelector('.bf-translate-wrapper'));
 
         pt.restore();
@@ -1039,7 +1105,841 @@ try {
   assert.equal(gd.leftovers, 0, "restore() must leave 0 wrappers or height-unlock attributes");
   console.log(`  [OK] 12. Gallery, pagination & x.com main-area gate: cards unclipped (${gd.cardChecks.map(c => c.height + 'px').join(',')}), CSS-class tab reveal, 6-page DOM reuse, x.com quoted-author/count guard, body-swap`);
 
-  console.log("\nALL 12 REAL-BROWSER CHROMIUM E2E LAYOUT, STRESS & MODERN ENGINE TESTS PASSED!");
+  // 13. Proposal #1 & Phase 2 Real-Chromium Gate:
+  //     Shadow-scoped injectedCss/immediatelyInjectedCss, Host Polarity (light vs dark),
+  //     wrapperPrefix/wrapperSuffix, detectParagraphLanguage:false, & rich Escape restore
+  const loadModern2 = waitForCdpEvent("Page.loadEventFired");
+  await cdp("Page.navigate", { url: `http://127.0.0.1:${port}/modern.html` });
+  await loadModern2;
+  const phase2Eval = await cdp("Runtime.evaluate", {
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `
+      (async () => {
+        globalThis.chrome = {
+          runtime: { getURL: (p) => location.origin + '/' + p },
+        };
+        const { PageTranslator } = await import(location.origin + '/content/translator.js');
+        const { mergeConfig } = await import(location.origin + '/shared/constants.js');
+        const waitFor = async (pred, timeoutMs = 3000) => {
+          const end = performance.now() + timeoutMs;
+          while (performance.now() < end) {
+            if (pred()) return true;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          return pred();
+        };
+
+        // Light surface check (white background -> data-bf-color-scheme="light")
+        document.body.style.backgroundColor = 'rgb(255, 255, 255)';
+        document.body.style.color = 'rgb(20, 20, 20)';
+
+        // Add inline span, Chinese paragraph, and rich link paragraph
+        const extraWrap = document.createElement('div');
+        extraWrap.innerHTML =
+          '<span id="inline-pfx-span">Inline short label</span>' +
+          '<p id="zh-same-p">这是一段简体中文段落用于测试跳过同语种过滤。</p>' +
+          '<p id="rich-edit-p">Read the <a id="rich-edit-a" href="#doc">official docs</a> carefully.</p>';
+        document.querySelector('main').appendChild(extraWrap);
+
+        const pt = new PageTranslator(async (method, data) => {
+          if (method === 'translateBatch') {
+            return {
+              providerId: 'mock',
+              translations: data.texts.map((t) => {
+                if (t.includes('official docs')) return '请仔细阅读 <span id="0">官方文档</span>。';
+                return '【译】' + t;
+              }),
+            };
+          }
+          return true;
+        });
+
+        const cfg = mergeConfig({
+          translationMode: 'dual',
+          translationArea: 'all',
+          targetLanguage: 'zh-CN',
+          activeProvider: 'mock',
+          enableEditTranslation: true,
+          customGlobalCss: '.custom-shadow-probe { letter-spacing: 2px; }',
+          customSiteRules: [
+            {
+              id: 'phase2-probe',
+              matches: ['*'],
+              immediatelyInjectedCss: ['#modern-shadow-p { border-left: 3px solid rgb(220, 38, 38); }'],
+              injectedCss: ['#modern-shadow-p { padding-left: 7px; }'],
+              wrapperPrefix: ' [',
+              wrapperSuffix: ']',
+              detectParagraphLanguage: false,
+            },
+          ],
+        });
+
+        await pt.start(cfg, { immediateToEnd: true });
+        await waitFor(() =>
+          Boolean(document.getElementById('inline-pfx-span')?.querySelector('.bf-translate-wrapper')) &&
+          Boolean(document.getElementById('zh-same-p')?.querySelector('.bf-translate-wrapper')) &&
+          Boolean(document.getElementById('rich-edit-p')?.querySelector('.bf-translate-wrapper'))
+        );
+
+        const sr = document.getElementById('modern-shadow-host').shadowRoot;
+        const shadowP = sr.getElementById('modern-shadow-p');
+        const shadowStyle = getComputedStyle(shadowP);
+        // Capture computed style strings BEFORE pt.restore() because getComputedStyle() returns a live object
+        const shadowBorderLeft = shadowStyle.borderLeftWidth + ' ' + shadowStyle.borderLeftColor;
+        const shadowPaddingLeft = shadowStyle.paddingLeft;
+        const lightScheme = document.documentElement.getAttribute('data-bf-color-scheme');
+
+        // Verify dark polarity detection when host switches to dark background
+        document.body.style.backgroundColor = 'rgb(16, 18, 22)';
+        pt.styleManager.applyDocumentPolarity(document);
+        const darkScheme = document.documentElement.getAttribute('data-bf-color-scheme');
+
+        const inlineWrapText = document.getElementById('inline-pfx-span').querySelector('.bf-translate-inline-wrapper')?.textContent || '';
+        const zhTranslated = Boolean(document.getElementById('zh-same-p').querySelector('.bf-translate-wrapper'));
+
+        // Verify double-click edit + Escape preserves rich <a> inside translated inner
+        const richInner = document.getElementById('rich-edit-p').querySelector('.bf-translate-inner');
+        richInner.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+        richInner.textContent = 'corrupted temporary edit';
+        richInner.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        const richLinkPreservedAfterEsc = Boolean(richInner.querySelector('a[href="#doc"]'));
+        const richEditingAttrAfterEsc = richInner.getAttribute('data-bf-editing');
+
+        pt.restore();
+        const shadowStyleAfterRestore = getComputedStyle(shadowP);
+        const schemeAfterRestore = document.documentElement.getAttribute('data-bf-color-scheme');
+
+        return {
+          shadowBorderLeft,
+          shadowPaddingLeft,
+          shadowPaddingAfterRestore: shadowStyleAfterRestore.paddingLeft,
+          lightScheme,
+          darkScheme,
+          schemeAfterRestore,
+          inlineWrapText,
+          zhTranslated,
+          richLinkPreservedAfterEsc,
+          richEditingAttrAfterEsc,
+        };
+      })()
+    `,
+  });
+  if (phase2Eval.exceptionDetails) {
+    throw new Error("Phase 2 Chromium gate failed: " + JSON.stringify(phase2Eval.exceptionDetails, null, 2));
+  }
+  const p2 = phase2Eval.result.value;
+  assert.equal(p2.shadowBorderLeft, "3px rgb(220, 38, 38)", `ShadowRoot must adopt immediatelyInjectedCss (${JSON.stringify(p2)})`);
+  assert.equal(p2.shadowPaddingLeft, "7px", "ShadowRoot must adopt injectedCss");
+  assert.equal(p2.shadowPaddingAfterRestore, "0px", "restore() must cleanly detach ShadowRoot site CSS");
+  assert.equal(p2.lightScheme, "light", "White page must get data-bf-color-scheme=light");
+  assert.equal(p2.darkScheme, "dark", "Dark page must get data-bf-color-scheme=dark");
+  assert.equal(p2.schemeAfterRestore, null, "restore() must remove data-bf-color-scheme");
+  assert.ok(p2.inlineWrapText.startsWith(" [") && p2.inlineWrapText.endsWith("]"), `wrapperPrefix/Suffix must wrap inline translation, got ${JSON.stringify(p2.inlineWrapText)}`);
+  assert.equal(p2.zhTranslated, true, "detectParagraphLanguage:false must allow translating same-script paragraph");
+  assert.equal(p2.richLinkPreservedAfterEsc, true, "Escape during double-click edit must restore rich <a> markup");
+  assert.equal(p2.richEditingAttrAfterEsc, null, "Escape must clear data-bf-editing");
+  console.log("  [OK] 13. SiteRule closure & Phase 2 gate: Shadow-scoped CSS, host polarity (light/dark), wrapperPrefix/Suffix, detectParagraphLanguage:false, rich Escape restore");
+
+  // 14. Proposal #2 Real-Chromium Gate: Zero-Code Visual Rule Inspector & Picker
+  const pickerEval = await cdp("Runtime.evaluate", {
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `
+      (async () => {
+        const { RulePicker, RULE_PICKER_HOST_ID } = await import(location.origin + '/content/rule-picker.js');
+        const { diagnoseElement, generateRuleSelector } = await import(location.origin + '/content/dom-walker.js');
+        const { resolveMergedSiteRule } = await import(location.origin + '/shared/site-rules-core.js');
+        const { mergeConfig } = await import(location.origin + '/shared/constants.js');
+
+        const box = document.createElement('div');
+        box.className = 'picker-demo-wrap';
+        box.innerHTML =
+          '<p class="promo-tip" id="rp-demo-1">First promotional banner message for Rule Picker test.</p>' +
+          '<p class="promo-tip" id="rp-demo-2">Second promotional banner message matching same class.</p>' +
+          '<p class="notranslate" id="rp-demo-nt">Untranslated brand slogan marked notranslate.</p>';
+        document.querySelector('main').appendChild(box);
+
+        let customRules = [];
+        const rpcEvents = [];
+        const cfg = mergeConfig({ targetLanguage: 'zh-CN' });
+        const getRule = () => resolveMergedSiteRule(location.href, { customRules, doc: document });
+
+        const ntDiag = diagnoseElement(document.getElementById('rp-demo-nt'), getRule(), cfg, { translationArea: 'all' });
+
+        const picker = new RulePicker({
+          getConfig: () => ({ ...cfg, customSiteRules: customRules }),
+          getSiteRule: getRule,
+          getEffectiveArea: () => 'all',
+          rpcCall: async (method, data) => {
+            rpcEvents.push({ method, data });
+            if (method === 'upsertCustomSiteRule') {
+              if (data.remove) {
+                customRules = [];
+              } else {
+                customRules = [{ id: 'picker-local', matches: ['*'], [data.field]: [data.selector] }];
+              }
+              return { saved: true };
+            }
+            return {};
+          },
+          onRuleChanged: async () => {},
+          onToast: () => {},
+        });
+
+        picker.start();
+        const hostMounted = Boolean(document.getElementById(RULE_PICKER_HOST_ID));
+
+        // Lock target element & verify live selector, match count, and parent/child traversal
+        const target = document.getElementById('rp-demo-1');
+        picker.lockElement(target);
+        const sr = document.getElementById(RULE_PICKER_HOST_ID).shadowRoot;
+        const initialSelector = sr.getElementById('rpSelectorInput')?.value || '';
+        const initialDiagStatus = picker.currentDiagnosis?.status;
+
+        // Change selector to class selector matching both promo tips
+        const selInput = sr.getElementById('rpSelectorInput');
+        selInput.value = 'p.promo-tip';
+        selInput.dispatchEvent(new Event('input'));
+        const matchTextAfterEdit = sr.getElementById('rpMatchCount')?.textContent || '';
+        const outlineCount = sr.querySelectorAll('.match-outline').length;
+
+        // Click Exclude button -> persists rule and updates live diagnosis to excluded_by_rule
+        sr.getElementById('rpExcludeBtn').click();
+        await new Promise((r) => setTimeout(r, 40));
+        const diagAfterExclude = picker.currentDiagnosis?.status;
+
+        // Click Undo button -> removes rule and restores eligible diagnosis
+        sr.getElementById('rpUndoBtn').click();
+        await new Promise((r) => setTimeout(r, 40));
+        const diagAfterUndo = picker.currentDiagnosis?.status;
+
+        // Test parent traversal button
+        sr.getElementById('rpParentBtn').click();
+        const lockedParentClass = picker.lockedEl?.className || '';
+
+        // Press Escape to exit and verify 0 leftovers
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        const hostAfterEsc = Boolean(document.getElementById(RULE_PICKER_HOST_ID));
+
+        return {
+          ntDiagStatus: ntDiag.status,
+          hostMounted,
+          initialSelector,
+          initialDiagStatus,
+          matchTextAfterEdit,
+          outlineCount,
+          diagAfterExclude,
+          diagAfterUndo,
+          lockedParentClass,
+          hostAfterEsc,
+          rpcCount: rpcEvents.length,
+          firstRpcField: rpcEvents[0]?.data?.field,
+          firstRpcSelector: rpcEvents[0]?.data?.selector,
+          secondRpcRemove: rpcEvents[1]?.data?.remove,
+          generatedSel: generateRuleSelector(target),
+        };
+      })()
+    `,
+  });
+  if (pickerEval.exceptionDetails) {
+    throw new Error("Rule Picker Chromium gate failed: " + JSON.stringify(pickerEval.exceptionDetails, null, 2));
+  }
+  const rp = pickerEval.result.value;
+  assert.equal(rp.ntDiagStatus, "excluded_notranslate");
+  assert.equal(rp.hostMounted, true, "Rule Picker Shadow DOM host must mount");
+  assert.equal(rp.initialDiagStatus, "eligible");
+  assert.equal(rp.matchTextAfterEdit, "匹配 2 个元素");
+  assert.equal(rp.outlineCount, 1, "Second matching promo element should render a live dashed match outline");
+  assert.equal(rp.firstRpcField, "additionalExcludeSelectors");
+  assert.equal(rp.firstRpcSelector, "p.promo-tip");
+  assert.equal(rp.diagAfterExclude, "excluded_by_rule", "Re-diagnosis after saving Exclude must immediately reflect excluded_by_rule");
+  assert.equal(rp.secondRpcRemove, true, "Undo must dispatch remove:true RPC");
+  assert.equal(rp.diagAfterUndo, "eligible", "Re-diagnosis after Undo must return to eligible");
+  assert.equal(rp.lockedParentClass, "picker-demo-wrap", "Parent traversal button must move lock to parent container");
+  assert.equal(rp.hostAfterEsc, false, "Pressing Escape must cleanly unmount Rule Picker host");
+  console.log("  [OK] 14. Rule Inspector & Picker gate: live diagnosis, multi-match outline, Exclude -> excluded_by_rule, Undo -> eligible, parent traversal, Esc cleanup");
+
+  // 15. Zero-flicker loading, idempotent site CSS, microtask unlock & error retry gate
+  const flickerEval = await cdp("Runtime.evaluate", {
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `
+      (async () => {
+        const { PageTranslator } = await import(location.origin + '/content/translator.js');
+        const host = document.createElement('div');
+        host.id = 'flicker-gate-host';
+        host.style.cssText = 'width: 420px; padding: 12px; background: #fff; color: #111;';
+        host.innerHTML = \`
+          <style>
+            #fg-header-wrap { display: flex; justify-content: center; width: 400px; }
+            #fg-header { margin: 0; font: 600 18px/1.4 system-ui; white-space: nowrap; }
+            #fg-flex-divider { display: flex; align-items: center; gap: 12px; width: 300px; }
+            #fg-flex-divider::before, #fg-flex-divider::after { content: ""; flex: 1; height: 1px; background: #ccc; }
+            #fg-quote .line-clamp-5 {
+              width: 300px;
+              font: 14px/20px system-ui;
+              display: -webkit-box;
+              -webkit-line-clamp: 5;
+              -webkit-box-orient: vertical;
+              overflow: hidden;
+            }
+          </style>
+          <div id="fg-header-wrap"><h2 id="fg-header">Timeline</h2></div>
+          <div id="fg-flex-divider">or</div>
+          <div id="fg-quote" data-slot="embedded-tweet-frame">
+            <div id="fg-quote-body" class="line-clamp-5">
+              Line one of a long embedded quoted post that exceeds five visible lines in a narrow container so line clamping clips it before translation starts.
+              Line two adds more words to ensure the box overflows five lines and stays clamped during loading until translated content actually arrives.
+              Line three finishes the long quoted text cleanly.
+            </div>
+          </div>
+          <p id="fg-fail-p">This sentence intentionally fails to verify retry button visibility.</p>
+        \`;
+        document.body.appendChild(host);
+
+        const headMuts = [];
+        const headMo = new MutationObserver((muts) => {
+          for (const m of muts) {
+            for (const n of m.addedNodes) {
+              if (n.nodeType === 1 && n.tagName === 'STYLE' && n.id === 'bf-site-rule-css') headMuts.push('add');
+            }
+            for (const n of m.removedNodes) {
+              if (n.nodeType === 1 && n.tagName === 'STYLE' && n.id === 'bf-site-rule-css') headMuts.push('remove');
+            }
+          }
+        });
+        headMo.observe(document.head, { childList: true });
+
+        const unlockEvents = [];
+        const unlockMo = new MutationObserver((muts) => {
+          for (const m of muts) {
+            if (m.attributeName === 'data-bf-clamp-unlocked') {
+              unlockEvents.push(m.target.getAttribute('data-bf-clamp-unlocked'));
+            }
+          }
+        });
+        unlockMo.observe(host, { attributes: true, subtree: true, attributeFilter: ['data-bf-clamp-unlocked'] });
+
+        const headerEl = document.getElementById('fg-header');
+        const dividerEl = document.getElementById('fg-flex-divider');
+        const quoteBodyEl = document.getElementById('fg-quote-body');
+        const failP = document.getElementById('fg-fail-p');
+
+        const baseHeaderX = Math.round(headerEl.getBoundingClientRect().x);
+        const baseDividerH = Math.round(dividerEl.getBoundingClientRect().height);
+        const baseQuoteH = Math.round(quoteBodyEl.getBoundingClientRect().height);
+
+        let releaseBatch;
+        const batchGate = new Promise((r) => { releaseBatch = r; });
+        const rpc = async (action, data) => {
+          if (action === 'translateBatch') {
+            await batchGate;
+            const texts = data.texts || [];
+            if (texts.some((t) => t.includes('intentionally fails'))) {
+              throw new Error('Simulated provider error');
+            }
+            return {
+              translations: texts.map((t) => '【译】' + t),
+              providerId: 'mock',
+            };
+          }
+          return null;
+        };
+
+        const tr = new PageTranslator(rpc);
+        tr.siteRule = {
+          id: 'flicker-test',
+          injectedCss: [
+            "[data-slot='embedded-tweet-frame'] .line-clamp-5:has(.bf-translate-wrapper:not(.bf-loading-wrapper)) { -webkit-line-clamp: unset !important; line-clamp: unset !important; }",
+          ],
+        };
+        const cfg = {
+          enabled: true,
+          activeProvider: 'mock',
+          targetLanguage: 'zh-CN',
+          translationMode: 'dual',
+          translationArea: 'all',
+          theme: 'default',
+          translationPosition: 'after',
+          batchSize: 1,
+          maxCharsPerBatch: 2000,
+          enableCache: false,
+        };
+
+        // Start translation (only against our isolated fixture elements via start + direct enqueue)
+        tr.config = cfg;
+        tr.active = true;
+        await tr.ensureStylesAsync();
+        tr.applyDocumentState(cfg);
+        tr.applyDocumentState(cfg); // second call must be idempotent (0 remove/re-add)
+        tr._setupResizeObserver();
+        tr._enqueueElementsBatch([headerEl, dividerEl, quoteBodyEl, failP], { immediate: true });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+        const loadingHeaderX = Math.round(headerEl.getBoundingClientRect().x);
+        const loadingDividerH = Math.round(dividerEl.getBoundingClientRect().height);
+        const loadingDividerChildren = dividerEl.querySelectorAll('.bf-loading-wrapper').length;
+        const loadingQuoteH = Math.round(quoteBodyEl.getBoundingClientRect().height);
+        const headerHasZeroBoxSpinner = Boolean(headerEl.querySelector('.bf-loading-wrapper'));
+
+        // Release batch and check that unlock completes via microtask BEFORE next rAF paint
+        releaseBatch();
+        await new Promise((r) => setTimeout(r, 80));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+        const finalQuoteH = Math.round(quoteBodyEl.getBoundingClientRect().height);
+        const retryBtn = failP.querySelector('.bf-translate-retry');
+        const retryRect = retryBtn ? retryBtn.getBoundingClientRect() : null;
+        const retryPointerEvents = retryBtn ? getComputedStyle(retryBtn).pointerEvents : null;
+        const failWrapperHasLoadingCls = Boolean(failP.querySelector('.bf-loading-wrapper'));
+
+        tr.restore();
+        const rootAttrsAfterRestore = ['data-bf-state', 'data-bf-theme', 'data-bf-position', 'data-bf-mask']
+          .map((a) => document.documentElement.getAttribute(a));
+        const styleAfterRestore = Boolean(document.getElementById('bf-site-rule-css'));
+
+        headMo.disconnect();
+        unlockMo.disconnect();
+        host.remove();
+
+        return {
+          headMuts,
+          baseHeaderX,
+          loadingHeaderX,
+          headerHasZeroBoxSpinner,
+          baseDividerH,
+          loadingDividerH,
+          loadingDividerChildren,
+          baseQuoteH,
+          loadingQuoteH,
+          finalQuoteH,
+          unlockEvents,
+          retryWidth: retryRect ? Math.round(retryRect.width) : 0,
+          retryPointerEvents,
+          failWrapperHasLoadingCls,
+          rootAttrsAfterRestore,
+          styleAfterRestore,
+        };
+      })()
+    `,
+  });
+  if (flickerEval.exceptionDetails) {
+    throw new Error("Zero-flicker Chromium gate failed: " + JSON.stringify(flickerEval.exceptionDetails, null, 2));
+  }
+  const fg = flickerEval.result.value;
+  assert.deepEqual(fg.headMuts, ["add"], "bf-site-rule-css must be added once with zero remove/re-insert churn");
+  assert.equal(fg.headerHasZeroBoxSpinner, true, "Centered header should display zero-box loading spinner");
+  assert.equal(fg.loadingHeaderX, fg.baseHeaderX, "Zero-box loading spinner must cause 0px horizontal shift on centered header");
+  assert.equal(fg.loadingDividerChildren, 0, "Flex container must not receive a flex-child loading spinner");
+  assert.equal(fg.loadingDividerH, fg.baseDividerH, "Flex divider height must not bounce during loading");
+  assert.equal(fg.loadingQuoteH, fg.baseQuoteH, "Clamped quote must not jump before translation arrives");
+  assert.ok(fg.finalQuoteH > fg.baseQuoteH + 40, "Clamped quote must expand once translated content renders");
+  assert.ok(!fg.unlockEvents.includes(null), "ResizeObserver must not trigger relock/unlock flash after initial unlock");
+  assert.ok(fg.retryWidth > 0, "Retry button after error must have visible non-zero width");
+  assert.notEqual(fg.retryPointerEvents, "none", "Retry button after error must remain clickable");
+  assert.equal(fg.failWrapperHasLoadingCls, false, "Error fallback must remove bf-loading-wrapper class");
+  assert.deepEqual(fg.rootAttrsAfterRestore, [null, null, null, null], "restore() must clear all root data-bf-* state/theme/position/mask attributes");
+  assert.equal(fg.styleAfterRestore, false, "restore() must remove bf-site-rule-css");
+  console.log("  [OK] 15. Zero-flicker gate: 1-shot site CSS, 0px spinner shift, flex guard, deferred quote unclamp, microtask unlock, clickable retry, spotless restore");
+
+  // 16. Zero-flash SPA route transition gate (reproduces X.com pushState/popstate Chinese -> English -> Chinese flash)
+  const spaFlashEval = await cdp("Runtime.evaluate", {
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `
+      (async () => {
+        const { PageTranslator } = await import(location.origin + '/content/translator.js');
+        const spaHost = document.createElement('div');
+        spaHost.id = 'spa-flash-host';
+        spaHost.innerHTML =
+          '<div id="spa-sidebar"><p id="spa-side-p">Persistent sidebar recommendation that stays mounted across SPA routes.</p></div>' +
+          '<div id="spa-feed"><article id="spa-post-1"><p id="spa-post-1-p">Original thread post one discussing browser layout stability.</p></article></div>';
+        document.body.appendChild(spaHost);
+
+        const origHref = location.href;
+        let urlChangeCount = 0;
+        let rpcBatchCalls = 0;
+        const rpc = async (action, data) => {
+          if (action === 'translateBatch') {
+            rpcBatchCalls += 1;
+            return {
+              translations: (data.texts || []).map((t) => '【中译】' + t),
+              providerId: 'mock',
+            };
+          }
+          return null;
+        };
+
+        const tr = new PageTranslator(rpc, {
+          onUrlChange: () => { urlChangeCount += 1; },
+        });
+        const cfg = {
+          enabled: true,
+          activeProvider: 'mock',
+          targetLanguage: 'zh-CN',
+          translationMode: 'translation',
+          translationArea: 'all',
+          theme: 'default',
+          translationPosition: 'after',
+          batchSize: 4,
+          maxCharsPerBatch: 2000,
+          enableCache: true,
+          userBlockUrls: ['*/blocked-settings*'],
+        };
+
+        await tr.start(cfg, { immediateToEnd: true });
+        await new Promise((r) => setTimeout(r, 120));
+        const genBeforeNav = tr.generation;
+        const sidebarTranslatedBefore = document.getElementById('spa-side-p').textContent.startsWith('【中译】');
+
+        // Track ANY revert back to English after a Chinese translation has been rendered
+        let sidebarFlashedToEnglish = false;
+        let post2FlashedToEnglish = false;
+        let post2SawChinese = false;
+
+        // Simulate X.com SPA click into a reply (/status/2):
+        // 1. pushState changes URL
+        // 2. Old article unmounts & new article mounts
+        // 3. Streaming DOM mutations continue every 55ms for 450ms
+        history.pushState({}, '', '/status/2');
+        const feed = document.getElementById('spa-feed');
+        feed.innerHTML = '<article id="spa-post-2"><p id="spa-post-2-p">They do this because they understand that power enforces belief across every thread.</p></article>';
+
+        const post2P = document.getElementById('spa-post-2-p');
+        const sideP = document.getElementById('spa-side-p');
+        const textMo = new MutationObserver(() => {
+          const sTxt = sideP.textContent || '';
+          if (!sTxt.startsWith('【中译】')) sidebarFlashedToEnglish = true;
+          const p2Txt = post2P.textContent || '';
+          if (p2Txt.startsWith('【中译】')) post2SawChinese = true;
+          else if (post2SawChinese) post2FlashedToEnglish = true;
+        });
+        textMo.observe(spaHost, { childList: true, subtree: true, characterData: true });
+
+        // Stream unrelated sibling DOM mutations for 450ms (like X.com loading "Related people")
+        for (let i = 0; i < 8; i++) {
+          await new Promise((r) => setTimeout(r, 55));
+          const badge = document.createElement('span');
+          badge.className = 'notranslate';
+          badge.textContent = String(i);
+          spaHost.appendChild(badge);
+        }
+        // Wait past _scheduleSpaRescan window too
+        await new Promise((r) => setTimeout(r, 450));
+
+        const genAfterPush = tr.generation;
+        const detachedPruned = !Array.from(tr.records).some((r) => !r.el?.isConnected);
+        const post2FinalText = post2P.textContent || '';
+
+        // Simulate X.com TweetDetail GraphQL arriving +400ms later and UNMOUNTING/REMOUNTING the exact same tweet,
+        // AND simulate Browser Back remounting post 1!
+        // Must hydrate synchronously inside the MutationObserver microtask BEFORE a single rAF paints (0 frames of English, 0 RPC calls)!
+        const rpcBeforeRemount = rpcBatchCalls;
+        feed.innerHTML = '<article id="spa-post-2-remount"><p id="spa-post-2-remount-p">They do this because they understand that power enforces belief across every thread.</p></article>';
+        await Promise.resolve();
+        await Promise.resolve();
+        const remountedBeforePaint = document.getElementById('spa-post-2-remount-p').textContent || '';
+
+        // Simulate React overwriting an existing in-place translation-only text node back to English
+        const remountP = document.getElementById('spa-post-2-remount-p');
+        if (remountP.firstChild?.nodeType === 3) {
+          remountP.firstChild.nodeValue = 'They do this because they understand that power enforces belief across every thread.';
+        }
+        await Promise.resolve();
+        await Promise.resolve();
+        const overwrittenRepairedBeforePaint = remountP.textContent || '';
+
+        // Simulate Browser Back remounting post 1 (already cached in this tab)
+        history.pushState({}, '', '/status/1');
+        feed.innerHTML = '<article id="spa-post-1-back"><p id="spa-post-1-back-p">Original thread post one discussing browser layout stability.</p></article>';
+        await Promise.resolve();
+        await Promise.resolve();
+        const backRemountBeforePaint = document.getElementById('spa-post-1-back-p').textContent || '';
+        const rpcAfterRemount = rpcBatchCalls;
+
+        // Hash-only navigation must NEVER restore or increment generation
+        history.pushState({}, '', '/status/1#replies');
+        await new Promise((r) => setTimeout(r, 150));
+        const genAfterHash = tr.generation;
+
+        // Disconnect flash monitor BEFORE intentionally navigating to a blocked URL (which SHOULD restore!)
+        textMo.disconnect();
+
+        // Navigating to a userBlockUrls route MUST cleanly restore and turn off translation
+        history.pushState({}, '', '/blocked-settings');
+        await new Promise((r) => setTimeout(r, 180));
+        const activeOnBlocked = tr.active;
+        const sideTextOnBlocked = sideP.textContent || '';
+
+        tr.restore();
+        tr.urlUnsub?.();
+        history.replaceState({}, '', origHref);
+        spaHost.remove();
+
+        return {
+          sidebarTranslatedBefore,
+          genBeforeNav,
+          genAfterPush,
+          genAfterHash,
+          urlChangeCount,
+          post2SawChinese,
+          post2FinalText,
+          sidebarFlashedToEnglish,
+          post2FlashedToEnglish,
+          detachedPruned,
+          remountedBeforePaint,
+          overwrittenRepairedBeforePaint,
+          backRemountBeforePaint,
+          extraRpcsOnRemount: rpcAfterRemount - rpcBeforeRemount,
+          activeOnBlocked,
+          sideTextOnBlocked,
+        };
+      })()
+    `,
+  });
+  if (spaFlashEval.exceptionDetails) {
+    throw new Error("Zero-flash SPA route transition gate failed: " + JSON.stringify(spaFlashEval.exceptionDetails, null, 2));
+  }
+  const sf = spaFlashEval.result.value;
+  assert.equal(sf.sidebarTranslatedBefore, true, "Sidebar should be translated before SPA navigation");
+  assert.equal(sf.post2SawChinese, true, "New SPA route post must translate cleanly");
+  assert.ok(sf.post2FinalText.startsWith("【中译】"), "New SPA route post must remain translated");
+  assert.equal(sf.sidebarFlashedToEnglish, false, "Persistent sidebar must NEVER flash back to English on same-rule SPA navigation");
+  assert.equal(sf.post2FlashedToEnglish, false, "Newly translated SPA post must NEVER flash Chinese -> English -> Chinese");
+  assert.equal(sf.genAfterPush, sf.genBeforeNav, "Same-rule SPA navigation must NOT call restore()+start() (generation stays stable)");
+  assert.equal(sf.genAfterHash, sf.genBeforeNav, "Hash-only navigation must NOT trigger restore()+start()");
+  assert.equal(sf.detachedPruned, true, "Detached old-route records must be pruned on SPA transition");
+  assert.ok(sf.remountedBeforePaint.startsWith("【中译】"), "React TweetDetail remount must hydrate synchronously BEFORE paint (0 frames of English)");
+  assert.ok(sf.overwrittenRepairedBeforePaint.startsWith("【中译】"), "React in-place English overwrite must repair synchronously BEFORE paint (0 frames of English)");
+  assert.ok(sf.backRemountBeforePaint.startsWith("【中译】"), "Browser Back remount of cached thread must hydrate synchronously BEFORE paint (0 frames of English)");
+  assert.equal(sf.extraRpcsOnRemount, 0, "Pre-paint textCache hydration must issue 0 extra translateBatch RPCs");
+  assert.ok(sf.urlChangeCount >= 2, "onUrlChange callback must still fire without timer starvation");
+  assert.equal(sf.activeOnBlocked, false, "Navigating onto userBlockUrls must cleanly restore & deactivate");
+  assert.ok(!sf.sideTextOnBlocked.startsWith("【中译】"), "Blocked URL must restore original text");
+  console.log("  [OK] 16. Zero-flash SPA route transition gate: 0-frame pre-paint textCache hydration (remount/overwrite/Back), 0 RPCs, detached pruned, hash no-op, blockUrl restores");
+
+  // 17. Heavy X.com 25-tweet (~2500-node) Back-navigation 0-frame / 0px vertical shift & recycled-node gate
+  const heavyBackEval = await cdp("Runtime.evaluate", {
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `
+      (async () => {
+        const { PageTranslator } = await import(location.origin + '/content/translator.js');
+        const { findSiteRule } = await import(location.origin + '/shared/site-rules.js');
+
+        const twitterRule = findSiteRule('https://x.com/TaylorEggCheese/status/2137583586102436148');
+
+        const root = document.createElement('main');
+        root.setAttribute('role', 'main');
+        root.id = 'x-heavy-back-main';
+        root.style.cssText = 'width: 600px; margin: 0 auto; font: 15px/20px system-ui; background: #fff; color: #111;';
+        document.body.appendChild(root);
+
+        const tweetTemplates = Array.from({ length: 25 }, (_, i) => ({
+          id: i,
+          en:
+            i % 5 === 0
+              ? \`Reply number \${i + 1}: First paragraph of a multi-line tweet.\nSecond paragraph explaining why pre-paint hydration matters.\`
+              : \`Reply number \${i + 1}: Weird that the community that is vulnerable to social contagions caught a massive social contagion across every thread today.\`,
+          zh:
+            i % 5 === 0
+              ? \`回复\${i + 1}：多行推文第一段。\n第二段解释渲染前水合的意义。\`
+              : \`回复\${i + 1}：易受传染社区感染了。\`,
+        }));
+
+        const buildTimelineHtml = () => {
+          const cells = tweetTemplates.map((t) => \`
+            <div data-testid="cellInnerDiv" class="css-175oi2r" style="overflow: hidden; border-bottom: 1px solid #eee; padding: 12px 16px;">
+              <article data-testid="tweet" class="css-175oi2r" style="display: flex; gap: 10px; overflow: hidden;">
+                <div class="css-175oi2r" style="width: 40px; flex-shrink: 0;">
+                  <div data-testid="Tweet-User-Avatar" class="css-175oi2r" style="width: 40px; height: 40px;">
+                    <div data-testid="UserAvatar-Container-user\${t.id}"><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="40" height="40" /></div>
+                  </div>
+                </div>
+                <div class="css-175oi2r" style="flex: 1; min-width: 0; overflow: hidden;">
+                  <div data-testid="User-Name" class="css-175oi2r"><span>User \${t.id}</span><span>@handle\${t.id}</span><time datetime="2026-12-29T12:00:00Z">6小时</time></div>
+                  <div class="css-175oi2r" style="overflow: hidden;">
+                    <div data-testid="tweetText" dir="auto" lang="en" class="css-146c3p1" style="white-space: pre-wrap;"><span class="css-1jxf684">\${t.en}</span></div>
+                  </div>
+                  <div role="group" class="css-175oi2r" style="display: flex; gap: 24px; margin-top: 8px;">
+                    <div data-testid="reply"><span data-testid="app-text-transition-container"><span>\${t.id + 1}</span></span></div>
+                    <div data-testid="retweet"><span data-testid="app-text-transition-container"><span>\${t.id + 2}</span></span></div>
+                    <div data-testid="like"><span data-testid="app-text-transition-container"><span>\${t.id * 3}</span></span></div>
+                    <div data-testid="bookmark"><span></span></div>
+                  </div>
+                  <div class="css-175oi2r"><span></span><span></span><span></span><span></span><span></span><span></span></div>
+                </div>
+              </article>
+            </div>
+          \`).join('');
+          return '<div data-testid="primaryColumn"><section aria-label="Timeline: Conversation"><div>' + cells + '</div></section></div>';
+        };
+
+        root.innerHTML = buildTimelineHtml();
+        const totalDomNodes = root.getElementsByTagName('*').length;
+
+        const zhByEn = new Map();
+        for (const t of tweetTemplates) {
+          zhByEn.set(t.en, t.zh);
+          zhByEn.set(t.en.replace(/\\s+/g, ' ').trim(), t.zh.replace(/\\s+/g, ' ').trim());
+          const enLines = t.en.split('\\n');
+          const zhLines = t.zh.split('\\n');
+          if (enLines.length === zhLines.length) {
+            enLines.forEach((line, idx) => zhByEn.set(line, zhLines[idx]));
+          }
+        }
+        let rpcCalls = 0;
+        const rpc = async (action, data) => {
+          if (action === 'translateBatch') {
+            rpcCalls += 1;
+            return {
+              translations: (data.texts || []).map((txt) => {
+                if (zhByEn.has(txt)) return zhByEn.get(txt);
+                const stripped = txt.replace(/<[^>]+>/g, '').trim();
+                if (zhByEn.has(stripped)) return txt.replace(stripped, zhByEn.get(stripped));
+                return '【中译】' + txt;
+              }),
+              providerId: 'mock',
+            };
+          }
+          return null;
+        };
+
+        const origHref = location.href;
+        const tr = new PageTranslator(rpc);
+        // Pin the real merged 36-selector + 46-excludeSelector twitter-x rule regardless of localhost URL
+        tr._resolveRule = () => twitterRule;
+        const cfg = {
+          enabled: true,
+          activeProvider: 'mock',
+          targetLanguage: 'zh-CN',
+          translationMode: 'translation',
+          translationArea: 'all',
+          theme: 'default',
+          translationPosition: 'after',
+          batchSize: 8,
+          maxCharsPerBatch: 4000,
+          enableCache: true,
+        };
+
+        await tr.start(cfg, { immediateToEnd: true });
+        await new Promise((r) => setTimeout(r, 150));
+
+        const initialTranslatedCount = Array.from(root.querySelectorAll('[data-testid="tweetText"]'))
+          .filter((el) => (el.textContent || '').startsWith('回复')).length;
+
+        // Forward click into reply #15 (1-tweet detail page)
+        history.pushState({}, '', '/pdt2211/status/2019783109781091526');
+        root.innerHTML = \`
+          <div data-testid="primaryColumn"><article data-testid="tweet">
+            <div data-testid="tweetText" dir="auto" lang="en"><span class="css-1jxf684">\${tweetTemplates[14].en}</span></div>
+          </article></div>
+        \`;
+        await Promise.resolve();
+        await Promise.resolve();
+        const detailHydratedBeforePaint = (root.querySelector('[data-testid="tweetText"]')?.textContent || '').startsWith('回复15');
+        await new Promise((r) => setTimeout(r, 80));
+
+        // Press Back -> React unmounts detail page and mounts ALL 25 tweets (~2500 DOM nodes) in fresh English DOM!
+        const rpcBeforeBack = rpcCalls;
+        history.pushState({}, '', '/TaylorEggCheese/status/2137583586102436148');
+        const t0 = performance.now();
+        root.innerHTML = buildTimelineHtml();
+        // Flush only microtasks (BEFORE a single browser paint / rAF!)
+        await Promise.resolve();
+        await Promise.resolve();
+        const backHydrateMs = Math.round((performance.now() - t0) * 100) / 100;
+
+        const tweetElsAfterBack = Array.from(root.querySelectorAll('[data-testid="tweetText"]'));
+        const backTranslatedBeforePaint = tweetElsAfterBack
+          .filter((el) => (el.textContent || '').startsWith('回复')).length;
+        const frame1Tops = tweetElsAfterBack.slice(0, 12).map((el) => Math.round(el.getBoundingClientRect().top));
+
+        // Wait past MO debounce (120ms) + IO + spaRescan to confirm ZERO late layout shift!
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        await new Promise((r) => setTimeout(r, 220));
+        const frameLaterTops = tweetElsAfterBack.slice(0, 12).map((el) => Math.round(el.getBoundingClientRect().top));
+        const maxVerticalShiftPx = frame1Tops.reduce((mx, top, i) => Math.max(mx, Math.abs(top - frameLaterTops[i])), 0);
+        const extraRpcOnBack = rpcCalls - rpcBeforeBack;
+
+        // Recycled DOM node test: React swaps an existing translated tweetText node to a DIFFERENT cached tweet (#20 -> #3)
+        const recycledEl = tweetElsAfterBack[19];
+        const spanInside = recycledEl.querySelector('span');
+        spanInside.textContent = tweetTemplates[2].en;
+        await Promise.resolve();
+        await Promise.resolve();
+        const recycledBeforePaint = (recycledEl.textContent || '').startsWith('回复3');
+
+        // Generic large-DOM site test (NO siteRule.selectors, > 600 DOM nodes, whole-page mode)
+        tr._resolveRule = () => ({ id: 'generic-test', matches: ['*'] });
+        tr.siteRule = { id: 'generic-test', matches: ['*'] };
+        tr.config.translationArea = 'all';
+        const genericBox = document.createElement('div');
+        genericBox.id = 'generic-back-box';
+        const buildGenericHtml = () =>
+          tweetTemplates.slice(0, 20).map((t) =>
+            '<div class="card"><div><div><p>' + t.en + '</p></div></div><div><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span><span>7</span><span>8</span></div></div>'
+          ).join('');
+        root.innerHTML = '';
+        genericBox.innerHTML = buildGenericHtml();
+        const genericDomNodes = genericBox.getElementsByTagName('*').length;
+        root.appendChild(genericBox);
+        // Wait until all 20 generic paragraphs complete initial translation
+        const genDeadline = performance.now() + 2000;
+        while (performance.now() < genDeadline) {
+          const done = Array.from(genericBox.querySelectorAll('p')).filter((p) => (p.textContent || '').startsWith('回复')).length;
+          if (done === 20) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        // Now remount all 20 cards (> 260 DOM nodes!) on Back navigation
+        genericBox.innerHTML = buildGenericHtml();
+        await Promise.resolve();
+        await Promise.resolve();
+        const genericTranslatedBeforePaint = Array.from(genericBox.querySelectorAll('p'))
+          .filter((p) => (p.textContent || '').startsWith('回复')).length;
+
+        tr.restore();
+        tr.urlUnsub?.();
+        history.replaceState({}, '', origHref);
+        root.remove();
+
+        return {
+          totalDomNodes,
+          initialTranslatedCount,
+          detailHydratedBeforePaint,
+          backHydrateMs,
+          backTranslatedBeforePaint,
+          maxVerticalShiftPx,
+          extraRpcOnBack,
+          recycledBeforePaint,
+          genericDomNodes,
+          genericTranslatedBeforePaint,
+        };
+      })()
+    `,
+  });
+  if (heavyBackEval.exceptionDetails) {
+    throw new Error("Heavy X.com Back-navigation gate failed: " + JSON.stringify(heavyBackEval.exceptionDetails, null, 2));
+  }
+  const hb = heavyBackEval.result.value;
+  assert.equal(hb.initialTranslatedCount, 25, "All 25 initial tweets should translate");
+  assert.equal(hb.detailHydratedBeforePaint, true, "Forward detail tweet must hydrate before paint");
+  assert.equal(
+    hb.backTranslatedBeforePaint,
+    25,
+    `All 25 remounted tweets (${hb.totalDomNodes} DOM nodes) must hydrate synchronously BEFORE Frame 1 paint, got ${hb.backTranslatedBeforePaint}/25 in ${hb.backHydrateMs}ms`,
+  );
+  assert.equal(hb.maxVerticalShiftPx, 0, `Back navigation must have 0px vertical bounce/shift between Frame 1 and +220ms, got ${hb.maxVerticalShiftPx}px`);
+  assert.equal(hb.extraRpcOnBack, 0, "Cached Back navigation must trigger 0 extra RPCs");
+  assert.equal(hb.recycledBeforePaint, true, "Virtualized recycled DOM node swapped to another cached tweet must hydrate before paint");
+  assert.ok(hb.genericDomNodes > 240, `Generic fixture should exceed 240 DOM nodes, got ${hb.genericDomNodes}`);
+  assert.equal(hb.genericTranslatedBeforePaint, 20, `Large generic site (${hb.genericDomNodes} nodes, no selectors) Back remount must hydrate all 20 cached paragraphs before paint`);
+  console.log(
+    `  [OK] 17. Heavy X.com Back-navigation gate (${hb.totalDomNodes} DOM nodes, 25 tweets): 25/25 hydrated pre-paint in ${hb.backHydrateMs}ms, 0px vertical shift, 0 RPCs, recycled-node=OK, generic(${hb.genericDomNodes} nodes)=20/20`,
+  );
+
+  console.log("\nALL 17 REAL-BROWSER CHROMIUM E2E LAYOUT, STRESS, MODERN ENGINE, PICKER & ZERO-FLICKER TESTS PASSED!");
 } finally {
   try { ws?.close(); } catch {}
   try { chromeProc.kill(); } catch {}

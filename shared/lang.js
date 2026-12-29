@@ -124,11 +124,9 @@ export function normalizeLang(value) {
   const exact = LANGUAGE_ALIASES[normalized];
   if (exact) return exact;
 
-  if (normalized.startsWith("zh-hant") || normalized.startsWith("zh-tw") || normalized.startsWith("zh-hk") || normalized.startsWith("zh-mo")) {
-    return "zh-TW";
-  }
-  if (normalized.startsWith("zh-hans") || normalized.startsWith("zh-cn") || normalized.startsWith("zh-sg")) {
-    return "zh-CN";
+  if (normalized.startsWith("zh")) {
+    if (/(?:^|-)(?:hant|tw|hk|mo)(?:-|$)/.test(normalized)) return "zh-TW";
+    if (/(?:^|-)(?:hans|cn|sg)(?:-|$)/.test(normalized)) return "zh-CN";
   }
 
   const base = normalized.split("-")[0];
@@ -144,6 +142,7 @@ export function isSameLang(left, right, configuredPairs = []) {
   const from = normalizeLang(left);
   const to = normalizeLang(right);
 
+  if (from === "auto" || to === "auto") return false;
   if (from === to) return true;
 
   const isChinesePair =
@@ -220,7 +219,7 @@ export function detectLang(text) {
 
   let viBonus = 0;
   if (VIETNAMESE_CHAR_RE.test(trimmed)) {
-    const viChars = trimmed.match(/[ăâđêôơưĂÂĐÊÔƠƯ]/gu)?.length ?? 0;
+    const viChars = trimmed.match(new RegExp(VIETNAMESE_CHAR_RE.source, "gu"))?.length ?? 0;
     if (viChars >= 2) viBonus = 2;
   }
 

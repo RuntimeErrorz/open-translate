@@ -74,6 +74,7 @@ export class InputBoxTranslator {
     this.barShadow = null;
     this.activeTargetEl = null;
     this.pendingConfirmResolve = null;
+    this._restoreBusyVisual = null;
   }
 
   isEnabled(cfg = this.getConfig()) {
@@ -104,8 +105,9 @@ export class InputBoxTranslator {
     }
   }
 
-  bind() {
+  bind(signal = null) {
     this._mountTargetBar();
+    const listenerOpts = signal ? { signal } : undefined;
 
     document.addEventListener("focusin", (ev) => {
       if (!this.isEnabled()) {
@@ -113,22 +115,36 @@ export class InputBoxTranslator {
         return;
       }
       const pathTarget = ev.composedPath?.()?.[0];
-      const el = pathTarget instanceof Element ? pathTarget : ev.target;
-      if (el instanceof Element && this._isEditable(el)) {
+      if (pathTarget && (pathTarget === this.barHost || this.barHost?.contains?.(pathTarget) || this.barShadow?.contains?.(pathTarget))) {
+        return;
+      }
+      const rawEl = pathTarget instanceof Element ? pathTarget : ev.target;
+      const el = this._normalizeEditable(rawEl);
+      if (el) {
+        this._mountTargetBar();
+        this.spaceTimestamps = [];
         this._positionBar(el);
       }
-    });
+    }, listenerOpts);
 
     document.addEventListener("focusout", () => {
       setTimeout(() => {
         const ae = this._getDeepActiveElement();
+        if (
+          document.activeElement === this.barHost ||
+          this.barHost?.contains?.(ae) ||
+          this.barShadow?.contains?.(ae)
+        ) {
+          return;
+        }
         if (!ae || !this._isEditable(ae)) {
-          if (this.barHost && !this.pendingConfirmResolve) {
+          if (this.pendingConfirmResolve) this._resolveConfirm(false);
+          if (this.barHost) {
             this.barHost.style.display = "none";
           }
         }
       }, 150);
-    });
+    }, listenerOpts);
 
     document.addEventListener("keydown", (ev) => {
       if (ev.isComposing || ev.keyCode === 229) return;
@@ -138,16 +154,19 @@ export class InputBoxTranslator {
       if (ev.key === "Escape" && (this.busy || this.pendingConfirmResolve)) {
         this.activeReqId += 1;
         this.busy = false;
+        this._restoreBusyVisual?.();
         this._resolveConfirm(false);
         return;
       }
 
       const pathEl = ev.composedPath?.()?.[0];
-      const el = pathEl instanceof Element && this._isEditable(pathEl) ? pathEl : this._getDeepActiveElement();
-      if (!this._isEditable(el)) return;
+      const el =
+        this._normalizeEditable(pathEl instanceof Element ? pathEl : null) ||
+        this._normalizeEditable(this._getDeepActiveElement());
+      if (!el) return;
       const inputMode = cfg?.inputMode || "both";
 
-      // Prefix // + Enter trigger
+      // Prefix `// content` OR `/alias content` + Enter trigger
       if (
         (inputMode === "prefix" || inputMode === "both") &&
         ev.key === "Enter" &&
@@ -158,7 +177,21 @@ export class InputBoxTranslator {
       ) {
         const raw = this._readValue(el).trim();
         const startKey = cfg?.inputStartingKey || "//";
-        if (startKey && raw.startsWith(startKey) && raw.length > startKey.length) {
+        const aliasTrigger = cfg?.inputStartingTriggerKey || "/";
+        const inCodeEditor = Boolean(el.closest?.(".cm-content, .monaco-editor, pre, code"));
+        const isStartPrefix = !inCodeEditor && Boolean(startKey && raw.startsWith(startKey) && raw.length > startKey.length);
+        let isAliasPrefix = false;
+        if (!isStartPrefix && aliasTrigger && raw.startsWith(aliasTrigger)) {
+          const rest = raw.slice(aliasTrigger.length);
+          const sp = rest.search(/\s+/);
+          if (sp > 0 && rest.slice(sp).trim()) {
+            const tok = rest.slice(0, sp).trim().toLowerCase();
+            isAliasPrefix = Object.entries(INPUT_LANGUAGE_ALIASES).some(
+              ([code, aliases]) => code.toLowerCase() === tok || aliases.some((a) => a.toLowerCase() === tok),
+            );
+          }
+        }
+        if (isStartPrefix || isAliasPrefix) {
           ev.preventDefault();
           ev.stopPropagation();
           this.translateActiveInput(el);
@@ -166,8 +199,9 @@ export class InputBoxTranslator {
         }
       }
 
-      // Trailing triple-space trigger (with typing-gap guard to prevent accidental rapid-typing misfires)
+      // Trailing triple-space trigger
       if (!cfg?.enableTripleSpaceInput || (inputMode !== "trailing" && inputMode !== "both")) return;
+      if (ev.repeat || ev.ctrlKey || ev.altKey || ev.metaKey) return;
       if (ev.key !== " ") {
         this.spaceTimestamps = [];
         this.lastNonSpaceAt = Date.now();
@@ -176,9 +210,6 @@ export class InputBoxTranslator {
 
       const times = Math.max(2, Number(cfg.inputTrailingTriggerTimes) || 3);
       const now = Date.now();
-      if (this.spaceTimestamps.length === 0 && now - this.lastNonSpaceAt < 60) {
-        // First space immediately after typing a word; record as baseline without prematurely firing on 2-tap
-      }
       this.spaceTimestamps = this.spaceTimestamps.filter((ts) => now - ts < 380);
       this.spaceTimestamps.push(now);
       if (this.spaceTimestamps.length >= times) {
@@ -186,7 +217,20 @@ export class InputBoxTranslator {
         ev.preventDefault();
         this.translateActiveInput(el);
       }
-    });
+    }, listenerOpts);
+  }
+
+  destroy() {
+    this.activeReqId += 1;
+    this.busy = false;
+    this._restoreBusyVisual?.();
+    this._resolveConfirm(false);
+    if (this.barHost) {
+      this.barHost.remove();
+      this.barHost = null;
+    }
+    this.barShadow = null;
+    this.activeTargetEl = null;
   }
 
   _mountTargetBar() {
@@ -259,8 +303,13 @@ export class InputBoxTranslator {
     this.barHost.style.display = "block";
   }
 
-  _askConfirmLong(count) {
+  _askConfirmLong(count, targetEl = null) {
     if (!this.barShadow || !this.barHost) return Promise.resolve(true);
+    if (targetEl?.getBoundingClientRect) {
+      const rect = targetEl.getBoundingClientRect();
+      this.barHost.style.left = `${Math.max(8, Math.min(window.innerWidth - 260, rect.right - 220))}px`;
+      this.barHost.style.top = `${Math.max(6, rect.top - 34)}px`;
+    }
     this.barHost.style.display = "block";
     const wrap = this.barShadow.getElementById("inConfirmWrap");
     const msg = this.barShadow.getElementById("inConfirmMsg");
@@ -270,6 +319,9 @@ export class InputBoxTranslator {
       this.pendingConfirmResolve = (ok) => {
         wrap.style.display = "none";
         this.pendingConfirmResolve = null;
+        if (this.getConfig()?.inputShowTargetBar === false && this.barHost) {
+          this.barHost.style.display = "none";
+        }
         resolve(ok);
       };
     });
@@ -279,13 +331,26 @@ export class InputBoxTranslator {
     if (this.pendingConfirmResolve) this.pendingConfirmResolve(ok);
   }
 
+  _normalizeEditable(el) {
+    if (!this._isEditable(el)) return null;
+    let cur = el;
+    // Walk up to the contenteditable host root so nested <span>/<p> children aren't corrupted individually
+    if (cur.isContentEditable) {
+      while (cur.parentElement?.isContentEditable) {
+        cur = cur.parentElement;
+      }
+    }
+    return cur;
+  }
+
   _isEditable(el) {
-    if (!el) return false;
+    if (!el || el.nodeType !== 1) return false;
+    if (el.disabled || el.readOnly) return false;
     if (el.isContentEditable) return true;
     if (el.tagName === "TEXTAREA") return true;
     if (el.tagName === "INPUT") {
       const tp = (el.type || "text").toLowerCase();
-      return ["text", "search", "email", "url", ""].includes(tp);
+      return ["text", "search", ""].includes(tp);
     }
     return false;
   }
@@ -293,6 +358,19 @@ export class InputBoxTranslator {
   _readValue(el) {
     const isInput = el.tagName === "INPUT" || el.tagName === "TEXTAREA";
     return isInput ? el.value || "" : el.innerText || "";
+  }
+
+  _setNativeInputValue(el, finalValue) {
+    const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+    if (setter) setter.call(el, finalValue);
+    else el.value = finalValue;
+    try {
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertReplacementText", data: finalValue }));
+    } catch {
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    el.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
   _writeValue(el, finalValue) {
@@ -304,13 +382,12 @@ export class InputBoxTranslator {
         if (document.execCommand?.("insertText", false, finalValue)) {
           return;
         }
-        el.value = finalValue;
-        el.dispatchEvent(new Event("input", { bubbles: true }));
-        el.dispatchEvent(new Event("change", { bubbles: true }));
+        this._setNativeInputValue(el, finalValue);
       } else {
         const range = document.createRange();
         range.selectNodeContents(el);
-        const sel = window.getSelection();
+        const rootNode = el.getRootNode?.();
+        const sel = rootNode?.getSelection?.() || window.getSelection();
         sel.removeAllRanges();
         sel.addRange(range);
         if (!document.execCommand?.("insertText", false, finalValue)) {
@@ -320,8 +397,7 @@ export class InputBoxTranslator {
       }
     } catch {
       if (isInput) {
-        el.value = finalValue;
-        el.dispatchEvent(new Event("input", { bubbles: true }));
+        this._setNativeInputValue(el, finalValue);
       } else {
         el.innerText = finalValue;
         el.dispatchEvent(new Event("input", { bubbles: true }));
@@ -333,8 +409,8 @@ export class InputBoxTranslator {
     if (this.busy || this.pendingConfirmResolve) return;
     const cfg = this.getConfig();
     if (!this.isEnabled(cfg)) return;
-    const el = targetEl || this._getDeepActiveElement();
-    if (!this._isEditable(el)) return;
+    const el = this._normalizeEditable(targetEl || this._getDeepActiveElement());
+    if (!el) return;
 
     const raw = this._readValue(el).trim();
     if (!raw) return;
@@ -345,7 +421,7 @@ export class InputBoxTranslator {
     const rawLimit = Number(cfg?.inputConfirmLength);
     const limit = Number.isFinite(rawLimit) ? rawLimit : 200;
     if (limit > 0 && cleanText.length > limit && typeof document !== "undefined") {
-      const confirmed = await this._askConfirmLong(cleanText.length);
+      const confirmed = await this._askConfirmLong(cleanText.length, el);
       if (!confirmed) return;
     }
 
@@ -353,6 +429,16 @@ export class InputBoxTranslator {
     this.busy = true;
     const prevAriaBusy = el.getAttribute?.("aria-busy");
     const prevOpacity = el.style?.opacity || "";
+    let restoredVisual = false;
+    const restoreVisual = () => {
+      if (restoredVisual) return;
+      restoredVisual = true;
+      if (prevAriaBusy === null || prevAriaBusy === undefined) el.removeAttribute?.("aria-busy");
+      else el.setAttribute?.("aria-busy", prevAriaBusy);
+      if (el.style) el.style.opacity = prevOpacity;
+      if (this._restoreBusyVisual === restoreVisual) this._restoreBusyVisual = null;
+    };
+    this._restoreBusyVisual = restoreVisual;
     try {
       el.setAttribute?.("aria-busy", "true");
       if (el.style) el.style.opacity = "0.65";
@@ -374,9 +460,7 @@ export class InputBoxTranslator {
         this.onError(`输入框翻译失败：${err.message}`);
       }
     } finally {
-      if (prevAriaBusy === null || prevAriaBusy === undefined) el.removeAttribute?.("aria-busy");
-      else el.setAttribute?.("aria-busy", prevAriaBusy);
-      if (el.style) el.style.opacity = prevOpacity;
+      restoreVisual();
       if (reqId === this.activeReqId) {
         this.busy = false;
       }

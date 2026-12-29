@@ -44,6 +44,9 @@ async function deriveAesKey(password, salt) {
 export async function encryptSecret(plaintext, password) {
   if (!plaintext) return plaintext;
   if (plaintext.startsWith(PREFIX)) return plaintext;
+  if (typeof password !== "string" || !password) {
+    throw new Error("加密口令不能为空");
+  }
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const aadStr = randomAad();
@@ -72,9 +75,17 @@ export async function encryptSecret(plaintext, password) {
 
 export async function decryptSecret(encoded, password) {
   if (!encoded || !encoded.startsWith(PREFIX)) return encoded;
+  if (typeof password !== "string" || !password) {
+    throw new Error("解密失败：请先输入加密口令");
+  }
   const rest = encoded.slice(PREFIX.length);
   const aadStr = rest.slice(0, 16);
-  const packed = fromBase64(rest.slice(16));
+  let packed;
+  try {
+    packed = fromBase64(rest.slice(16));
+  } catch {
+    throw new Error("解密失败：密文格式损坏");
+  }
   if (packed[0] !== 1 || packed.length < 1 + 16 + 12 + 16) {
     throw new Error("Unsupported encrypted payload format");
   }
@@ -83,17 +94,21 @@ export async function decryptSecret(encoded, password) {
   const cipher = packed.slice(29);
   const key = await deriveAesKey(password, salt);
 
-  const plainBuf = await crypto.subtle.decrypt(
-    {
-      name: "AES-GCM",
-      iv,
-      additionalData: new TextEncoder().encode(aadStr),
-      tagLength: 128,
-    },
-    key,
-    cipher
-  );
-  return new TextDecoder().decode(plainBuf);
+  try {
+    const plainBuf = await crypto.subtle.decrypt(
+      {
+        name: "AES-GCM",
+        iv,
+        additionalData: new TextEncoder().encode(aadStr),
+        tagLength: 128,
+      },
+      key,
+      cipher
+    );
+    return new TextDecoder().decode(plainBuf);
+  } catch {
+    throw new Error("解密失败：口令错误或备份密文已损坏");
+  }
 }
 
 export const PROVIDER_SECRET_FIELDS = Object.freeze([
@@ -105,11 +120,17 @@ export const PROVIDER_SECRET_FIELDS = Object.freeze([
   "headersJson",
 ]);
 
-function isNonDefaultSecret(field, val) {
+const DEFAULT_LOCAL_PLACEHOLDER_KEYS = Object.freeze({
+  ollama: "ollama",
+  lmstudio: "lm-studio",
+});
+
+function isNonDefaultSecret(field, val, providerId = "") {
   if (typeof val !== "string") return false;
   const trimmed = val.trim();
   if (!trimmed) return false;
   if (field === "headersJson" && trimmed === "{}") return false;
+  if (field === "apiKey" && DEFAULT_LOCAL_PLACEHOLDER_KEYS[providerId] === trimmed) return false;
   return true;
 }
 
@@ -127,10 +148,10 @@ export function hasEncryptedSecrets(config) {
 
 export async function encryptConfigSecrets(config, password) {
   const clone = structuredClone(config);
-  for (const provider of Object.values(clone.providers || {})) {
+  for (const [providerId, provider] of Object.entries(clone.providers || {})) {
     if (!provider || typeof provider !== "object") continue;
     for (const field of PROVIDER_SECRET_FIELDS) {
-      if (isNonDefaultSecret(field, provider[field])) {
+      if (isNonDefaultSecret(field, provider[field], providerId)) {
         provider[field] = await encryptSecret(provider[field], password);
       }
     }

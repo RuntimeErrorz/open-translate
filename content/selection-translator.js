@@ -26,13 +26,21 @@ export class SelectionTranslator {
     this.currentAnchor = { x: 0, y: 0 };
     this.selTimer = null;
     this.hoverOpenTimer = null;
-    this.lastDictData = null;
+    this.ttsTimer = null;
+    this.eventsBound = false;
     this.reqGen = 0;
   }
 
-  mount() {
-    if (this.host) return;
-    if (window.innerWidth < 120 || window.innerHeight < 80) return;
+  mount(signal = null) {
+    this._bindEvents(signal);
+    if (window.innerWidth >= 120 && window.innerHeight >= 80) {
+      this._ensureDomMounted();
+    }
+  }
+
+  _ensureDomMounted() {
+    if (this.host) return true;
+    if (window.innerWidth < 120 || window.innerHeight < 80) return false;
     this.host = document.createElement("div");
     this.host.id = "bf-selection-shadow-host";
     this.host.setAttribute("translate", "no");
@@ -176,10 +184,18 @@ export class SelectionTranslator {
           display: block;
         }
         @media (prefers-color-scheme: dark) {
+          .sel-icon { background: #1e293b; color: #93c5fd; border-color: rgba(147, 197, 253, 0.35); }
+          .sel-icon:hover { background: #334155; }
           .sel-card { background: #1e293b; color: #f8fafc; border-color: #334155; }
           .card-head { background: #0f172a; border-color: #334155; }
+          .card-title { color: #93c5fd; }
+          .icon-btn { color: #94a3b8; }
+          .icon-btn:hover { background: #334155; color: #f8fafc; }
+          .src-preview { color: #94a3b8; border-left-color: #475569; }
           .out-text { color: #f8fafc; }
           .dict-parts { border-color: #334155; color: #cbd5e1; }
+          .dict-pos { background: rgba(99, 102, 241, 0.25); color: #c7d2fe; }
+          .dict-ex { color: #94a3b8; }
           select { background: #1e293b; color: #e2e8f0; border-color: #475569; }
         }
       </style>
@@ -216,7 +232,10 @@ export class SelectionTranslator {
     this.metaEl = this.shadow.getElementById("selMeta");
     this.langSel = this.shadow.getElementById("selLang");
 
-    this.iconBtn.addEventListener("mousedown", (e) => e.stopPropagation());
+    this.iconBtn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
     this.iconBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       clearTimeout(this.hoverOpenTimer);
@@ -225,7 +244,7 @@ export class SelectionTranslator {
     });
     this.iconBtn.addEventListener("mouseenter", () => {
       const cfg = this.getConfig();
-      const mode = cfg?.selectionTriggerMode || cfg?.selectionMode || "icon-click";
+      const mode = this._resolveMode(cfg);
       if (mode !== "icon-hover") return;
       clearTimeout(this.hoverOpenTimer);
       this.hoverOpenTimer = setTimeout(() => {
@@ -250,7 +269,7 @@ export class SelectionTranslator {
     this.langSel.addEventListener("change", () => this._runTranslate(false));
 
     document.documentElement.appendChild(this.host);
-    this._bindEvents();
+    return true;
   }
 
   _resolveMode(cfg) {
@@ -260,9 +279,13 @@ export class SelectionTranslator {
     return cfg?.enableSelectionPopup ? "direct" : "icon-click";
   }
 
-  _bindEvents() {
+  _bindEvents(signal = null) {
+    if (this.eventsBound) return;
+    this.eventsBound = true;
+    const listenerOpts = signal ? { signal } : undefined;
+
     document.addEventListener("mouseup", (ev) => {
-      if (ev.composedPath?.().some((n) => n === this.host)) return;
+      if (this.host && ev.composedPath?.().some((n) => n === this.host)) return;
       const cfg = this.getConfig();
       const mode = this._resolveMode(cfg);
       if (mode === "off") return;
@@ -276,9 +299,10 @@ export class SelectionTranslator {
         const sel = window.getSelection();
         const text = sel?.toString().trim() || "";
         if (!text || text.length < 1 || text.length > 2000) {
-          this.iconBtn.style.display = "none";
+          if (this.iconBtn) this.iconBtn.style.display = "none";
           return;
         }
+        if (!this._ensureDomMounted()) return;
         this.currentText = text;
         let anchorX = ev.clientX;
         let anchorY = ev.clientY;
@@ -302,23 +326,26 @@ export class SelectionTranslator {
           this.iconBtn.style.display = "flex";
         }
       }, 120);
-    });
+    }, listenerOpts);
 
     document.addEventListener("mousedown", (ev) => {
-      if (ev.composedPath?.().some((n) => n === this.host)) return;
+      if (this.host && ev.composedPath?.().some((n) => n === this.host)) return;
       this.hideAll();
-    });
+    }, listenerOpts);
 
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") this.hideAll();
-    });
+    }, listenerOpts);
   }
 
-  speakCurrentText() {
+  speakCurrentText({ autoTriggered = false } = {}) {
     if (!this.currentText || typeof speechSynthesis === "undefined") return;
+    if (autoTriggered && this.currentText.length > 400) return;
     try {
+      clearTimeout(this.ttsTimer);
       speechSynthesis.cancel();
-      const utter = new SpeechSynthesisUtterance(this.currentText);
+      try { speechSynthesis.resume(); } catch {}
+      const utter = new SpeechSynthesisUtterance(this.currentText.slice(0, 1200));
       const cfg = this.getConfig();
       const preferredMap = cfg?.selectionVoices || {};
       const detected = isSingleLookupWord(this.currentText) ? "en" : detectLang(this.currentText);
@@ -329,14 +356,35 @@ export class SelectionTranslator {
         const match = speechSynthesis.getVoices().find((v) => v.name === desiredVoiceName);
         if (match) utter.voice = match;
       }
-      speechSynthesis.speak(utter);
+      utter.onerror = () => {};
+      // Small delay prevents Chromium's cancel()->speak() silent drop race
+      this.ttsTimer = setTimeout(() => {
+        try { speechSynthesis.speak(utter); } catch {}
+      }, 30);
     } catch {}
   }
 
+  _clampCardPosition(anchorX = this.currentAnchor.x, anchorY = this.currentAnchor.y) {
+    if (!this.card || this.card.style.display === "none") return;
+    const rect = this.card.getBoundingClientRect();
+    const w = rect.width || 360;
+    const h = rect.height || 240;
+    const left = Math.max(12, Math.min(window.innerWidth - w - 12, anchorX));
+    let top = anchorY + 14;
+    if (top + h > window.innerHeight - 12) {
+      top = Math.max(12, anchorY - h - 14);
+    }
+    top = Math.max(12, Math.min(window.innerHeight - h - 12, top));
+    this.card.style.left = `${left}px`;
+    this.card.style.top = `${top}px`;
+  }
+
   async openCard(text, x, y) {
-    if (!this.card || !text) return;
+    if (!text) return;
+    if (!this._ensureDomMounted() || !this.card) return;
     const cfg = this.getConfig();
     this.currentText = text;
+    this.currentAnchor = { x, y };
     this.langSel.value = cfg?.targetLanguage || "zh-CN";
     this.srcEl.textContent = text;
     this.phoneticEl.style.display = "none";
@@ -344,7 +392,8 @@ export class SelectionTranslator {
     this.card.style.left = `${Math.max(12, Math.min(window.innerWidth - 376, x))}px`;
     this.card.style.top = `${Math.max(12, Math.min(window.innerHeight - 280, y + 14))}px`;
     this.card.style.display = "block";
-    if (cfg?.selectionAutoRead) this.speakCurrentText();
+    this._clampCardPosition(x, y);
+    if (cfg?.selectionAutoRead) this.speakCurrentText({ autoTriggered: true });
     await this._runTranslate(false);
   }
 
@@ -361,41 +410,50 @@ export class SelectionTranslator {
         const dict = await this.rpcCall("lookupDictionary", {
           word: this.currentText,
           to: this.langSel.value,
+          skipCache,
         });
         if (myGen !== this.reqGen) return;
-        this.outEl.textContent = dict?.translation || this.currentText;
-        if (dict?.phonetic) {
-          this.phoneticEl.textContent = dict.phonetic;
-          this.phoneticEl.style.display = "block";
-        }
-        if (Array.isArray(dict?.parts) && dict.parts.length > 0) {
-          this.dictEl.textContent = "";
-          for (const part of dict.parts) {
-            const wrap = document.createElement("div");
-            if (part.partOfSpeech) {
-              const badge = document.createElement("span");
-              badge.className = "dict-pos";
-              badge.textContent = part.partOfSpeech;
-              wrap.appendChild(badge);
-            }
-            for (const def of part.definitions || []) {
-              const p = document.createElement("div");
-              p.className = "dict-def";
-              p.textContent = `• ${def.definition}`;
-              wrap.appendChild(p);
-              if (def.example) {
-                const ex = document.createElement("div");
-                ex.className = "dict-ex";
-                ex.textContent = `"${def.example}"`;
-                wrap.appendChild(ex);
-              }
-            }
-            this.dictEl.appendChild(wrap);
+        const hasDictData = Boolean(
+          (dict?.translation && dict.translation !== this.currentText) ||
+            dict?.phonetic ||
+            (Array.isArray(dict?.parts) && dict.parts.length > 0),
+        );
+        if (hasDictData) {
+          this.outEl.textContent = dict?.translation || this.currentText;
+          if (dict?.phonetic) {
+            this.phoneticEl.textContent = dict.phonetic;
+            this.phoneticEl.style.display = "block";
           }
-          this.dictEl.style.display = "block";
+          if (Array.isArray(dict?.parts) && dict.parts.length > 0) {
+            this.dictEl.textContent = "";
+            for (const part of dict.parts) {
+              const wrap = document.createElement("div");
+              if (part.partOfSpeech) {
+                const badge = document.createElement("span");
+                badge.className = "dict-pos";
+                badge.textContent = part.partOfSpeech;
+                wrap.appendChild(badge);
+              }
+              for (const def of part.definitions || []) {
+                const p = document.createElement("div");
+                p.className = "dict-def";
+                p.textContent = `• ${def.definition}`;
+                wrap.appendChild(p);
+                if (def.example) {
+                  const ex = document.createElement("div");
+                  ex.className = "dict-ex";
+                  ex.textContent = `"${def.example}"`;
+                  wrap.appendChild(ex);
+                }
+              }
+              this.dictEl.appendChild(wrap);
+            }
+            this.dictEl.style.display = "block";
+          }
+          this.metaEl.textContent = t("selection.definition");
+          this._clampCardPosition();
+          return;
         }
-        this.metaEl.textContent = t("selection.definition");
-        return;
       }
 
       const res = await this.rpcCall("translateBatch", {
@@ -408,16 +466,37 @@ export class SelectionTranslator {
       if (myGen !== this.reqGen) return;
       this.outEl.textContent = res?.translations?.[0] || this.currentText;
       this.metaEl.textContent = res?.providerId || "";
+      this._clampCardPosition();
     } catch (err) {
       if (myGen !== this.reqGen) return;
       this.outEl.textContent = `${t("selection.failed")}：${err.message}`;
+      this._clampCardPosition();
     }
   }
 
   hideAll() {
     this.reqGen += 1;
+    clearTimeout(this.selTimer);
     clearTimeout(this.hoverOpenTimer);
+    clearTimeout(this.ttsTimer);
+    try {
+      if (typeof speechSynthesis !== "undefined" && (speechSynthesis.speaking || speechSynthesis.pending)) {
+        speechSynthesis.cancel();
+      }
+    } catch {}
     if (this.iconBtn) this.iconBtn.style.display = "none";
     if (this.card) this.card.style.display = "none";
+  }
+
+  destroy() {
+    this.hideAll();
+    if (this.host) {
+      this.host.remove();
+      this.host = null;
+    }
+    this.shadow = null;
+    this.iconBtn = null;
+    this.card = null;
+    this.eventsBound = false;
   }
 }

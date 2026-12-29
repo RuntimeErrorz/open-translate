@@ -3,6 +3,36 @@
  */
 
 import { rpc } from "../shared/rpc.js";
+import { downloadBlob } from "../shared/ui-utils.js";
+
+const SECRET_FIELDS = ["apiKey", "accessKeySecret", "secretKey", "clientSecret", "token"];
+
+function backupHasAnySecret(parsed) {
+  for (const p of Object.values(parsed?.providers || {})) {
+    if (!p || typeof p !== "object") continue;
+    for (const f of SECRET_FIELDS) {
+      const v = p[f];
+      if (v && (typeof v === "object" ? v.__enc : String(v).trim() && v !== "ollama" && v !== "lm-studio")) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function summarizeImportRisks(parsed) {
+  const notes = [];
+  if (typeof parsed?.customGlobalCss === "string" && parsed.customGlobalCss.trim()) {
+    notes.push("包含自定义全局 CSS");
+  }
+  if (parsed?.remoteRules?.enabled && parsed?.remoteRules?.url) {
+    notes.push(`远程规则订阅：${parsed.remoteRules.url}`);
+  }
+  if (Array.isArray(parsed?.customSiteRules) && parsed.customSiteRules.length > 0) {
+    notes.push(`包含 ${parsed.customSiteRules.length} 条自定义站点规则`);
+  }
+  return notes;
+}
 
 export function createBackupController({ saveAll, flashStatus }) {
   async function refreshDiagnostics() {
@@ -15,8 +45,14 @@ export function createBackupController({ saveAll, flashStatus }) {
 
   function bindEvents() {
     document.getElementById("refreshRemoteRulesBtn").addEventListener("click", async () => {
-      await saveAll();
+      const enabled = document.getElementById("remoteRulesEnabled")?.checked;
+      const urlVal = document.getElementById("remoteRulesUrl")?.value.trim();
       const st = document.getElementById("remoteRulesStatus");
+      if (!enabled || !urlVal) {
+        st.textContent = "请先开启远程规则订阅并填写 HTTPS 订阅链接";
+        return;
+      }
+      await saveAll();
       st.textContent = "同步中…";
       const res = await rpc("refreshRemoteRules").catch((e) => ({ error: e.message }));
       st.textContent = res?.error
@@ -28,6 +64,7 @@ export function createBackupController({ saveAll, flashStatus }) {
       const raw = document.getElementById("customSiteRules").value.trim();
       const out = document.getElementById("rulesValidationMsg");
       if (!raw) {
+        out.style.color = "";
         out.textContent = "当前为空，无需校验";
         await saveAll();
         return;
@@ -58,13 +95,16 @@ export function createBackupController({ saveAll, flashStatus }) {
         const includeTerms = document.getElementById("exportIncludeTerms").checked;
         const includeSecrets = document.getElementById("exportIncludeSecrets").checked;
         const password = document.getElementById("cryptoPass").value;
+        if (includeSecrets && !password.trim()) {
+          const ok = confirm("未填写加密口令，导出的 JSON 将以明文包含 API Key / Secret 等凭据。确认继续明文导出吗？");
+          if (!ok) return;
+        }
         const data = await rpc("exportConfig", { includeTerms, includeSecrets, password });
-        const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `open-translate-backup-${new Date().toISOString().slice(0, 10)}.json`;
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        downloadBlob(
+          JSON.stringify(data, null, 2),
+          `open-translate-backup-${new Date().toISOString().slice(0, 10)}.json`,
+          "application/json",
+        );
         flashStatus("✓ 配置备份已导出");
       } catch (err) {
         flashStatus(`导出失败：${err.message}`, true);
@@ -78,8 +118,17 @@ export function createBackupController({ saveAll, flashStatus }) {
       if (!f) return;
       try {
         const parsed = JSON.parse(await f.text());
+        const riskNotes = summarizeImportRisks(parsed);
+        if (riskNotes.length > 0) {
+          const proceed = confirm(`即将导入配置备份，请注意以下项目：\n- ${riskNotes.join("\n- ")}\n\n确认覆盖当前配置吗？`);
+          if (!proceed) return;
+        }
+        let preserveLocalSecrets = false;
+        if (!backupHasAnySecret(parsed)) {
+          preserveLocalSecrets = confirm("该备份未包含服务密钥（已脱敏）。点击“确定”保留本机现有的 API Key / 密钥，点击“取消”清空现有密钥。");
+        }
         const password = document.getElementById("cryptoPass").value;
-        await rpc("importEncryptedConfig", { config: parsed, password });
+        await rpc("importEncryptedConfig", { config: parsed, password, preserveLocalSecrets });
         location.reload();
       } catch (err) {
         flashStatus(`导入失败：${err.message}`, true);

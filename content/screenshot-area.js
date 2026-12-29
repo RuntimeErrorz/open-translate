@@ -13,10 +13,12 @@ export class ScreenshotAreaTranslator {
     this.activeOverlay = null;
     this.holdKeyDown = false;
     this.resultHost = null;
+    this.reqGen = 0;
   }
 
-  bindHoldKey() {
+  bindHoldKey(signal = null) {
     if (window !== window.top) return;
+    const listenerOpts = signal ? { signal } : undefined;
 
     document.addEventListener("keydown", (ev) => {
       if (ev.isComposing || ev.keyCode === 229 || typeof ev?.key !== "string") return;
@@ -29,7 +31,7 @@ export class ScreenshotAreaTranslator {
       if (ev.key.toLowerCase() === holdKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
         this.holdKeyDown = true;
       }
-    });
+    }, listenerOpts);
 
     document.addEventListener("keyup", (ev) => {
       if (typeof ev?.key !== "string") return;
@@ -37,17 +39,30 @@ export class ScreenshotAreaTranslator {
       if (ev.key.toLowerCase() === holdKey) {
         this.holdKeyDown = false;
       }
-    });
+    }, listenerOpts);
 
     window.addEventListener("blur", () => {
       this.holdKeyDown = false;
-    });
+    }, listenerOpts);
 
     document.addEventListener("mousedown", (ev) => {
       if (!this.holdKeyDown || ev.button !== 0 || this.activeOverlay) return;
       ev.preventDefault();
       this.startSelection({ startX: ev.clientX, startY: ev.clientY, immediateDrag: true });
-    });
+    }, listenerOpts);
+  }
+
+  destroy() {
+    this.reqGen += 1;
+    this.holdKeyDown = false;
+    if (this.activeOverlay) {
+      this.activeOverlay.remove();
+      this.activeOverlay = null;
+    }
+    if (this.resultHost) {
+      this.resultHost.remove();
+      this.resultHost = null;
+    }
   }
 
   startSelection({ startX = null, startY = null, immediateDrag = false } = {}) {
@@ -86,16 +101,28 @@ export class ScreenshotAreaTranslator {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
       window.removeEventListener("keydown", onEsc);
+      window.removeEventListener("blur", cleanup);
+      window.removeEventListener("contextmenu", onCancel);
       canvas.remove();
       this.activeOverlay = null;
     };
 
     const onEsc = (ev) => {
-      if (ev.key === "Escape") cleanup();
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        cleanup();
+      }
+    };
+
+    const onCancel = (ev) => {
+      ev.preventDefault();
+      cleanup();
     };
 
     const onDown = (ev) => {
       if (ev.button !== 0) return;
+      ev.preventDefault();
       dragging = true;
       x0 = x1 = ev.clientX;
       y0 = y1 = ev.clientY;
@@ -111,11 +138,15 @@ export class ScreenshotAreaTranslator {
 
     const onUp = async () => {
       if (!dragging) return;
+      const cx0 = Math.max(0, Math.min(window.innerWidth, x0));
+      const cx1 = Math.max(0, Math.min(window.innerWidth, x1));
+      const cy0 = Math.max(0, Math.min(window.innerHeight, y0));
+      const cy1 = Math.max(0, Math.min(window.innerHeight, y1));
       const bounds = {
-        left: Math.min(x0, x1),
-        top: Math.min(y0, y1),
-        width: Math.abs(x1 - x0),
-        height: Math.abs(y1 - y0),
+        left: Math.min(cx0, cx1),
+        top: Math.min(cy0, cy1),
+        width: Math.abs(cx1 - cx0),
+        height: Math.abs(cy1 - cy0),
       };
       cleanup();
       if (bounds.width < 12 || bounds.height < 12) return;
@@ -126,9 +157,12 @@ export class ScreenshotAreaTranslator {
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
     window.addEventListener("keydown", onEsc);
+    window.addEventListener("blur", cleanup);
+    window.addEventListener("contextmenu", onCancel);
   }
 
   async _captureAndTranslate(bounds) {
+    const myGen = ++this.reqGen;
     try {
       // Wait 2 frames so the translucent overlay is completely gone before captureVisibleTab
       // (and NEVER render the loading card before captureVisibleTab, or it would cover the screenshot!)
@@ -137,13 +171,16 @@ export class ScreenshotAreaTranslator {
         this.resultHost = null;
       }
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      if (myGen !== this.reqGen) return;
       const fullDataUrl = await this.rpcCall("captureVisibleTab");
+      if (myGen !== this.reqGen) return;
       this._showResultCard(bounds.left, bounds.top + bounds.height + 10, "正在识别并翻译选中区域...");
       const croppedUrl = await cropScreenshotDataUrl(fullDataUrl, bounds);
       const { boxes } = await this.rpcCall("translateImage", {
         dataUrl: croppedUrl,
         scene: "screenshotArea",
       });
+      if (myGen !== this.reqGen) return;
       if (!boxes?.length) {
         this._showResultCard(bounds.left, bounds.top + bounds.height + 10, "未在选区内识别到文字。");
         return;
@@ -154,6 +191,7 @@ export class ScreenshotAreaTranslator {
         .join("\n\n");
       this._showResultCard(bounds.left, bounds.top + bounds.height + 10, combined);
     } catch (err) {
+      if (myGen !== this.reqGen) return;
       this._showResultCard(bounds.left, bounds.top + bounds.height + 10, `圈选翻译失败：${err.message}`);
     }
   }
@@ -161,6 +199,7 @@ export class ScreenshotAreaTranslator {
   _showResultCard(x, y, text) {
     if (this.resultHost) this.resultHost.remove();
     const host = document.createElement("div");
+    host.id = "bf-translate-area-root";
     host.setAttribute("translate", "no");
     host.style.cssText = "all: initial; position: fixed; z-index: 2147483647;";
     const shadow = host.attachShadow({ mode: "open" });
@@ -250,29 +289,50 @@ export class ScreenshotAreaTranslator {
 
 export function cropScreenshotDataUrl(dataUrl, bounds) {
   return new Promise((resolve, reject) => {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    if (!vw || !vh) {
+      reject(new Error("无效的视口尺寸"));
+      return;
+    }
     const img = new Image();
     img.onload = () => {
+      let c = null;
       try {
-        const scaleX = img.naturalWidth / window.innerWidth;
-        const scaleY = img.naturalHeight / window.innerHeight;
+        const scaleX = img.naturalWidth / vw;
+        const scaleY = img.naturalHeight / vh;
         const sx = Math.max(0, Math.round(bounds.left * scaleX));
         const sy = Math.max(0, Math.round(bounds.top * scaleY));
-        const sw = Math.min(img.naturalWidth - sx, Math.round(bounds.width * scaleX));
-        const sh = Math.min(img.naturalHeight - sy, Math.round(bounds.height * scaleY));
+        const ex = Math.min(img.naturalWidth, Math.round((bounds.left + bounds.width) * scaleX));
+        const ey = Math.min(img.naturalHeight, Math.round((bounds.top + bounds.height) * scaleY));
+        const sw = ex - sx;
+        const sh = ey - sy;
         if (sw <= 0 || sh <= 0) {
           reject(new Error("无效的圈选区域尺寸"));
           return;
         }
-        const c = document.createElement("canvas");
+        c = document.createElement("canvas");
         c.width = sw;
         c.height = sh;
         c.getContext("2d").drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
         resolve(c.toDataURL("image/jpeg", 0.92));
       } catch (e) {
         reject(e);
+      } finally {
+        if (c) {
+          c.width = 0;
+          c.height = 0;
+        }
+        img.onload = null;
+        img.onerror = null;
+        img.src = "";
       }
     };
-    img.onerror = () => reject(new Error("截图解码失败"));
+    img.onerror = () => {
+      img.onload = null;
+      img.onerror = null;
+      reject(new Error("截图解码失败"));
+    };
     img.src = dataUrl;
   });
 }

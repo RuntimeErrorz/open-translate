@@ -6,8 +6,9 @@
  */
 
 import { CONFIG_STORAGE_KEY, LANGUAGES, SITE_RULES, THEMES, mergeConfig } from "../shared/constants.js";
-import { applyI18nToDom, setUiLocaleOverride } from "../shared/i18n.js";
+import { applyI18nToDom, setUiLocaleOverride, t } from "../shared/i18n.js";
 import { rpc } from "../shared/rpc.js";
+import { csvToArray, linesToArray, populateSelect } from "../shared/ui-utils.js";
 import { createProvidersController } from "./providers-ui.js";
 import { createExpertsController } from "./experts-ui.js";
 import { createBackupController } from "./backup-ui.js";
@@ -17,20 +18,6 @@ let autoSaveTimer = null;
 let statusTimer = null;
 let saveInFlight = Promise.resolve();
 let isSavingLocally = false;
-
-function linesToArray(text) {
-  return String(text || "")
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-
-function csvToArray(text) {
-  return String(text || "")
-    .split(/[,，\n]/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
 
 function parsePairsInput(text) {
   return csvToArray(text)
@@ -70,13 +57,20 @@ function flashStatus(msg, isErr = false) {
   }, isErr ? 4500 : 1800);
 }
 
+const INVALID_SHORTCUT_KEYS = new Set([
+  "Control", "Alt", "Shift", "Meta", "AltGraph",
+  "CapsLock", "NumLock", "ScrollLock", "Dead", "Process", "Unidentified",
+]);
+
 function formatKeyCombo(ev) {
   const mods = [];
   if (ev.ctrlKey) mods.push("Ctrl");
   if (ev.altKey) mods.push("Alt");
   if (ev.shiftKey) mods.push("Shift");
   if (ev.metaKey) mods.push("Meta");
-  if (typeof ev?.key !== "string" || ["Control", "Alt", "Shift", "Meta"].includes(ev.key)) return null;
+  if (typeof ev?.key !== "string" || INVALID_SHORTCUT_KEYS.has(ev.key)) return null;
+  // Require at least one of Ctrl/Alt/Meta so Shift+Letter never hijacks typing uppercase letters in inputs
+  if (!ev.ctrlKey && !ev.altKey && !ev.metaKey) return null;
   let key = ev.key;
   if (/^Key([A-Z])$/.test(ev.code)) key = ev.code.slice(3);
   else if (/^Digit(\d)$/.test(ev.code)) key = ev.code.slice(5);
@@ -87,19 +81,6 @@ function formatKeyCombo(ev) {
   return [...mods, key].join("+");
 }
 
-function populateSelect(selId, options, value) {
-  const sel = document.getElementById(selId);
-  if (!sel) return;
-  sel.textContent = "";
-  for (const { value: v, label } of options) {
-    const opt = document.createElement("option");
-    opt.value = v;
-    opt.textContent = label;
-    sel.appendChild(opt);
-  }
-  if (value !== undefined) sel.value = value;
-}
-
 function setupNavigation() {
   const navItems = Array.from(document.querySelectorAll(".nav-item"));
   const sections = Array.from(document.querySelectorAll(".section"));
@@ -107,7 +88,12 @@ function setupNavigation() {
   const searchInput = document.getElementById("navSearch");
 
   function activate(secId) {
-    navItems.forEach((b) => b.classList.toggle("active", b.dataset.sec === secId));
+    navItems.forEach((b) => {
+      const isActive = b.dataset.sec === secId;
+      b.classList.toggle("active", isActive);
+      const row = b.closest(".nav-row");
+      if (row) row.classList.toggle("active", isActive);
+    });
     sections.forEach((s) => s.classList.toggle("active", s.id === `sec-${secId}`));
     const activeBtn = navItems.find((b) => b.dataset.sec === secId);
     if (activeBtn) {
@@ -116,21 +102,9 @@ function setupNavigation() {
   }
 
   navItems.forEach((btn) => {
-    btn.addEventListener("click", (ev) => {
-      if (ev.target.closest(".nav-switch")) return;
+    btn.addEventListener("click", () => {
       activate(btn.dataset.sec);
     });
-    btn.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" || ev.key === " ") {
-        if (ev.target.closest(".nav-switch")) return;
-        ev.preventDefault();
-        activate(btn.dataset.sec);
-      }
-    });
-  });
-
-  document.querySelectorAll(".nav-switch").forEach((sw) => {
-    sw.addEventListener("click", (ev) => ev.stopPropagation());
   });
 
   document.addEventListener("keydown", (ev) => {
@@ -145,7 +119,10 @@ function setupNavigation() {
     const q = searchInput.value.trim().toLowerCase();
     const groups = Array.from(document.querySelectorAll(".nav-group"));
     if (!q) {
-      navItems.forEach((b) => (b.style.display = "flex"));
+      navItems.forEach((b) => {
+        const container = b.closest(".nav-row") || b;
+        container.style.display = "flex";
+      });
       groups.forEach((g) => (g.style.display = ""));
       return;
     }
@@ -154,11 +131,15 @@ function setupNavigation() {
       const sec = document.getElementById(`sec-${btn.dataset.sec}`);
       const hay = `${btn.textContent} ${sec?.dataset.keywords || ""}`.toLowerCase();
       const matched = hay.includes(q);
-      btn.style.display = matched ? "flex" : "none";
+      const container = btn.closest(".nav-row") || btn;
+      container.style.display = matched ? "flex" : "none";
       if (matched && !firstMatch) firstMatch = btn.dataset.sec;
     }
     for (const g of groups) {
-      const hasVisible = Array.from(g.querySelectorAll(".nav-item")).some((item) => item.style.display !== "none");
+      const hasVisible = Array.from(g.querySelectorAll(".nav-item")).some((item) => {
+        const container = item.closest(".nav-row") || item;
+        return container.style.display !== "none";
+      });
       g.style.display = hasVisible ? "" : "none";
     }
     if (firstMatch) activate(firstMatch);
@@ -177,7 +158,7 @@ function setupNavigation() {
 function setupShortcutRecorders(scheduleAutoSave) {
   const recorders = Array.from(document.querySelectorAll(".recorder"));
   recorders.forEach((input) => {
-    input.addEventListener("click", () => {
+    const startRecording = () => {
       if (input.classList.contains("recording")) return;
       input.classList.add("recording");
       const prev = input.value;
@@ -203,8 +184,7 @@ function setupShortcutRecorders(scheduleAutoSave) {
           const dup = recorders.find((other) => other !== input && other.value.trim().toLowerCase() === combo.toLowerCase());
           input.value = combo;
           cleanup();
-          if (dup) flashStatus(`注意：快捷键 ${combo} 与其他功能冲突`, true);
-          scheduleAutoSave(true);
+          scheduleAutoSave(true, dup ? `注意：快捷键 ${combo} 与其他功能冲突` : "");
         }
       };
 
@@ -221,6 +201,14 @@ function setupShortcutRecorders(scheduleAutoSave) {
 
       window.addEventListener("keydown", onKey, true);
       input.addEventListener("blur", onBlur);
+    };
+
+    input.addEventListener("click", startRecording);
+    input.addEventListener("keydown", (ev) => {
+      if (!input.classList.contains("recording") && (ev.key === "Enter" || ev.key === " ")) {
+        ev.preventDefault();
+        startRecording();
+      }
     });
   });
 }
@@ -360,6 +348,8 @@ function hydrateSimpleFieldsFromConfig(cfg) {
   document.getElementById("autoDomains").value = (cfg.autoTranslateDomains || []).join("\n");
   document.getElementById("blockUrls").value = (cfg.userBlockUrls || []).join("\n");
   document.getElementById("floatBallBlockUrls").value = (cfg.floatBallBlockUrls || []).join("\n");
+  const inputTargetSel = document.getElementById("inputTargetLangSel");
+  if (inputTargetSel && cfg.inputTargetLanguage) inputTargetSel.value = cfg.inputTargetLanguage;
   syncAllSegmentedControls();
   updateThemePreview();
 }
@@ -369,6 +359,7 @@ async function init() {
   config = await rpc("getConfig");
   setUiLocaleOverride(config.uiLanguage);
   applyI18nToDom(document);
+  document.title = t("options.title");
   nav.refreshActiveHeading();
 
   // Populate dynamic extension version from manifest.json
@@ -381,24 +372,27 @@ async function init() {
   let providersCtrl;
   let expertsCtrl;
 
-  function scheduleAutoSave(immediate = false) {
+  let lastLocalSaveCompletedAt = 0;
+
+  function scheduleAutoSave(immediate = false, warningMsg = "") {
     clearTimeout(autoSaveTimer);
     if (immediate) {
       autoSaveTimer = null;
-      saveAll();
+      saveAll(warningMsg);
       return;
     }
     autoSaveTimer = setTimeout(() => {
       autoSaveTimer = null;
-      saveAll();
+      saveAll(warningMsg);
     }, 300);
   }
 
-  function saveAll() {
+  function saveAll(extraWarning = "") {
     const run = async () => {
       providersCtrl.captureProviderForm();
 
       const jsonWarnings = [];
+      if (extraWarning) jsonWarnings.push(extraWarning);
       const rawCustomRules = document.getElementById("customSiteRules").value.trim();
       let customSiteRules = config.customSiteRules || [];
       if (!rawCustomRules) {
@@ -424,6 +418,7 @@ async function init() {
       const uiLang = document.getElementById("uiLanguageSel").value || "auto";
       setUiLocaleOverride(uiLang);
       applyI18nToDom(document);
+      document.title = t("options.title");
       nav.refreshActiveHeading();
 
       const selEnabled = document.getElementById("enableSelectionTranslate").checked;
@@ -546,6 +541,7 @@ async function init() {
       } catch (err) {
         flashStatus(`保存失败：${err.message}`, true);
       } finally {
+        lastLocalSaveCompletedAt = Date.now();
         isSavingLocally = false;
       }
     };
@@ -773,9 +769,23 @@ async function init() {
   expertsCtrl.bindEvents();
   backupCtrl.bindEvents();
 
+  // Flush any pending debounced edits when leaving or closing the Options tab
+  const flushPendingSave = () => {
+    if (autoSaveTimer !== null) {
+      clearTimeout(autoSaveTimer);
+      autoSaveTimer = null;
+      saveAll();
+    }
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") flushPendingSave();
+  });
+  window.addEventListener("pagehide", flushPendingSave);
+
   // Live cross-page sync when Popup, SidePanel, or Content Script updates config
   chrome.storage?.onChanged?.addListener((changes, area) => {
-    if (area !== "local" || !changes[CONFIG_STORAGE_KEY] || isSavingLocally) return;
+    if (area !== "local" || !changes[CONFIG_STORAGE_KEY]) return;
+    if (isSavingLocally || Date.now() - lastLocalSaveCompletedAt < 400) return;
     config = mergeConfig(changes[CONFIG_STORAGE_KEY].newValue);
     setUiLocaleOverride(config.uiLanguage);
     applyI18nToDom(document);

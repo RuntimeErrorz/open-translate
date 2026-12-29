@@ -4,63 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Open Translate</title>
+  <link rel="stylesheet" href="../shared/ui-base.css" />
   <style>
-    :root {
-      color-scheme: light dark;
-      --bg: #f6f6f3;
-      --surface: #ffffff;
-      --surface-muted: #efefeb;
-      --surface-hover: #f3f3ef;
-      --border: #e5e4de;
-      --control-border: #d7d6cf;
-      --text: #18181b;
-      --text-secondary: #3f3f46;
-      --muted: #64646d;
-      --primary: #2558d4;
-      --primary-hover: #1d48b3;
-      --primary-active: #173a91;
-      --primary-soft: #edf2fc;
-      --primary-border: rgba(37, 88, 212, 0.32);
-      --focus-ring: rgba(37, 88, 212, 0.18);
-      --cta-bg: linear-gradient(180deg, #3d6bd3 0%, #325dc2 100%);
-      --cta-bg-hover: linear-gradient(180deg, #3462cc 0%, #2a54b8 100%);
-      --cta-bg-active: #274eab;
-      --cta-border: rgba(37, 88, 212, 0.22);
-      --danger: #dc2626;
-      --danger-soft: #fef2f2;
-      --shadow-xs: 0 1px 2px rgba(24, 24, 27, 0.04);
-      --shadow-sm: 0 1px 3px rgba(24, 24, 27, 0.08);
-      --font-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
-    }
-
-    @media (prefers-color-scheme: dark) {
-      :root {
-        --bg: #111215;
-        --surface: #1a1c21;
-        --surface-muted: #24272f;
-        --surface-hover: #252831;
-        --border: #2a2d36;
-        --control-border: #363a45;
-        --text: #f4f4f6;
-        --text-secondary: #d4d4dc;
-        --muted: #989ca8;
-        --primary: #5e8ef7;
-        --primary-hover: #749ef9;
-        --primary-active: #4b7ce8;
-        --primary-soft: rgba(94, 142, 247, 0.16);
-        --primary-border: rgba(94, 142, 247, 0.42);
-        --focus-ring: rgba(94, 142, 247, 0.28);
-        --cta-bg: linear-gradient(180deg, #4b78dc 0%, #3f6aca 100%);
-        --cta-bg-hover: linear-gradient(180deg, #5683e3 0%, #4874d4 100%);
-        --cta-bg-active: #3962bf;
-        --cta-border: rgba(120, 162, 255, 0.22);
-        --danger: #f87171;
-        --danger-soft: rgba(248, 113, 113, 0.14);
-        --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.24);
-        --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.36);
-      }
-    }
-
     * {
       box-sizing: border-box;
       margin: 0;
@@ -661,16 +606,16 @@
       </div>
       <div class="row">
         <span class="row-label" data-i18n="popup.mode">显示模式</span>
-        <div class="mode-switch" role="group">
-          <button id="modeDual" type="button" data-i18n="mode.dual">双语对照</button>
-          <button id="modeOnly" type="button" data-i18n="mode.translation">仅译文</button>
+        <div class="mode-switch" role="group" aria-label="显示模式">
+          <button id="modeDual" type="button" aria-pressed="true" data-i18n="mode.dual">双语对照</button>
+          <button id="modeOnly" type="button" aria-pressed="false" data-i18n="mode.translation">仅译文</button>
         </div>
       </div>
       <div class="row">
         <span class="row-label">翻译范围</span>
-        <div class="mode-switch" role="group">
-          <button id="areaAll" type="button">全网页</button>
-          <button id="areaMain" type="button">仅正文</button>
+        <div class="mode-switch" role="group" aria-label="翻译范围">
+          <button id="areaAll" type="button" aria-pressed="true">全网页</button>
+          <button id="areaMain" type="button" aria-pressed="false">仅正文</button>
         </div>
       </div>
     </div>
@@ -680,7 +625,7 @@
         <span class="row-label" data-i18n="popup.currentSite">当前站点</span>
         <span id="siteHost" class="site-host">—</span>
       </div>
-      <div class="site-checks" id="siteChecks">
+      <div class="site-checks">
         <label class="site-toggle" id="alwaysSiteWrap">
           <span data-i18n="popup.alwaysTranslate">自动翻译此站点</span>
           <input type="checkbox" id="alwaysSiteCb" class="mini-switch" />
@@ -693,7 +638,7 @@
     </div>
 
     <div class="tools-grid">
-      <button id="maskBtn" class="tool-btn" type="button">
+      <button id="maskBtn" class="tool-btn" type="button" aria-pressed="false">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
           <path d="M9.88 9.88a3 3 0 1 0 4.24 4.24" />
           <path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68" />
@@ -722,9 +667,16 @@
         </svg>
         <span data-i18n="popup.openSidePanel">AI 侧边栏</span>
       </button>
+      <button id="rulePickerBtn" class="tool-btn" type="button" style="grid-column: 1 / -1;">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="3" />
+          <path d="M12 2v4M12 18v4M2 12h4M18 12h4" />
+        </svg>
+        <span data-i18n="popup.rulePicker">规则拾取器</span>
+      </button>
     </div>
 
-    <div id="statsText" class="stats" hidden></div>
+    <div id="statsText" class="stats" role="status" aria-live="polite" hidden></div>
   </div>
 
   <footer class="footer">

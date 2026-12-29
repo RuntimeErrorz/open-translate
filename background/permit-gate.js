@@ -36,7 +36,7 @@ export class PermitGate {
     this.nextOwnerSeq = 1;
   }
 
-  _getBucket(key, limit = 4, minIntervalMs = 0) {
+  _getBucket(key, limit = undefined, minIntervalMs = undefined) {
     const id = key || "default";
     let bucket = this.buckets.get(id);
     if (!bucket) {
@@ -57,7 +57,7 @@ export class PermitGate {
       };
       this.buckets.set(id, bucket);
     } else {
-      if (Number.isFinite(limit) && limit >= 1) {
+      if (limit !== undefined && Number.isFinite(limit) && limit >= 1) {
         const nextMax = Math.floor(limit);
         bucket.limit = nextMax;
         if (bucket.effectiveLimit > nextMax || bucket.rateLimitHits === 0) {
@@ -65,7 +65,9 @@ export class PermitGate {
           if (bucket.rateLimitHits === 0) bucket.effectiveLimit = nextMax;
         }
       }
-      if (Number.isFinite(minIntervalMs) && minIntervalMs >= 0) bucket.minIntervalMs = minIntervalMs;
+      if (minIntervalMs !== undefined && Number.isFinite(minIntervalMs) && minIntervalMs >= 0) {
+        bucket.minIntervalMs = minIntervalMs;
+      }
     }
     return bucket;
   }
@@ -129,15 +131,22 @@ export class PermitGate {
       bucket.activeOwners.set(resolvedOwner, { tabId, acquiredAt: Date.now() });
     }
 
-    // Respect both per-service minimum dispatch interval and shared 429 cooldown
-    const now = Date.now();
-    const intervalWait = bucket.minIntervalMs > 0 ? Math.max(0, bucket.lastDispatchAt + bucket.minIntervalMs - now) : 0;
-    const cooldownWait = Math.max(0, bucket.cooldownUntil - now);
-    const waitMs = Math.max(intervalWait, cooldownWait);
-    if (bucket.minIntervalMs > 0 || cooldownWait > 0) {
-      bucket.lastDispatchAt = now + waitMs;
-    }
-    if (waitMs > 0) {
+    // Respect both per-service minimum dispatch interval and shared 429 cooldown.
+    // Loop so any new 429 cooldown triggered while sleeping is also honored before dispatch.
+    while (true) {
+      if (signal?.aborted || !bucket.activeOwners.has(resolvedOwner)) {
+        this.release(key, resolvedOwner);
+        throw createAbortError(signal);
+      }
+      const now = Date.now();
+      const intervalWait =
+        bucket.minIntervalMs > 0 ? Math.max(0, bucket.lastDispatchAt + bucket.minIntervalMs - now) : 0;
+      const cooldownWait = Math.max(0, bucket.cooldownUntil - now);
+      const waitMs = Math.max(intervalWait, cooldownWait);
+      if (waitMs <= 0) {
+        if (bucket.minIntervalMs > 0) bucket.lastDispatchAt = now;
+        break;
+      }
       try {
         await abortableWait(waitMs, signal);
       } catch (err) {
@@ -146,7 +155,7 @@ export class PermitGate {
       }
     }
 
-    if (signal?.aborted) {
+    if (signal?.aborted || !bucket.activeOwners.has(resolvedOwner)) {
       this.release(key, resolvedOwner);
       throw createAbortError(signal);
     }

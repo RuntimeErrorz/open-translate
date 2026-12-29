@@ -51,7 +51,7 @@ export const GENERAL_DEFAULTS_OVERLAY = Object.freeze({
     "(^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,})",
     "(<canvas>)",
   ],
-  mutationExcludeSelectors: [
+  additionalMutationExcludeSelectors: [
     "span.highlighter--highlighted",
     "span.highlighter-ext",
     "mark",
@@ -60,6 +60,7 @@ export const GENERAL_DEFAULTS_OVERLAY = Object.freeze({
     "web-highlight",
     "font.bf-translate-wrapper *",
     "span.bf-inline-run",
+    "#bf-rule-picker-host",
     "pre",
     "pre code",
     ".uacc-clickable",
@@ -283,9 +284,9 @@ export const CURATED_HAND_TUNED_RULES = [
       "[data-testid='longformRichTextComponent'] .longform-unstyled span[data-text]",
       "article div[dir='auto'].whitespace-pre-wrap.letterforms-chirp",
     ],
-    additionalGlobalStyles: {
-      "[data-slot='embedded-tweet-frame'] .line-clamp-5": "-webkit-line-clamp: unset;",
-    },
+    additionalInjectedCss: [
+      "[data-slot='embedded-tweet-frame'] .line-clamp-5:has(.bf-translate-wrapper:not(.bf-loading-wrapper)) { -webkit-line-clamp: unset !important; line-clamp: unset !important; }",
+    ],
     isTransformPreTagNewLine: true,
     advanceTransformPreTagNewLine: true,
   },
@@ -293,7 +294,7 @@ export const CURATED_HAND_TUNED_RULES = [
     id: "youtube-web",
     matches: ["youtube.com", "*.youtube.com"],
     mainFrameSelector: "#content, #primary, ytd-watch-flexy, ytd-browse",
-    selectors: [
+    additionalSelectors: [
       "h1.ytd-watch-metadata",
       "#title h1 yt-formatted-string",
       "#video-title",
@@ -321,7 +322,7 @@ export const CURATED_HAND_TUNED_RULES = [
       "code",
     ],
     additionalStayOriginalSelectors: ["#author-text", "ytd-channel-name"],
-    likePreSelectors: [
+    additionalLikePreSelectors: [
       "#description-inline-expander .yt-core-attributed-string span",
       "#description-inline-expander yt-attributed-string",
       "#content-text span",
@@ -702,8 +703,11 @@ export const GENERAL_RULE = mergeSiteRules(
     mutationExcludeSelectors: [
       "[data-bf-translated]",
       ".bf-translate-wrapper",
+      "#bilingual-flow-shadow-host",
       "#bf-translate-overlay",
       "#bf-translate-selection",
+      "#bf-selection-shadow-host",
+      "#bf-input-bar-host",
       "#bf-translate-area-root",
     ],
     injectedCss: [],
@@ -722,7 +726,9 @@ function escapeRegExp(value) {
 }
 
 function compileStars(value, replacement) {
-  return value.split("*").map(escapeRegExp).join(replacement);
+  // Collapse consecutive wildcards (e.g. "***") to prevent ReDoS catastrophic backtracking
+  const normalized = String(value || "").replace(/\*{2,}/g, "*");
+  return normalized.split("*").map(escapeRegExp).join(replacement);
 }
 
 function compileAuthority(authority) {
@@ -739,26 +745,37 @@ function compileAuthority(authority) {
   return hasPort ? compiled : `${compiled}(?::\\d+)?`;
 }
 
-export function globToRegExp(glob) {
-  if (glob === "<all_urls>" || glob === "*" || glob === "*://*/*") {
-    return /^(?:(?:https?|ftp):\/\/|file:\/\/\/).*$/i;
-  }
-  const schemeEnd = glob.indexOf("://");
-  if (schemeEnd < 0) {
-    return new RegExp(`^${compileStars(glob, ".*")}$`, "i");
-  }
-  const scheme = glob.slice(0, schemeEnd);
-  const remainder = glob.slice(schemeEnd + 3);
-  const suffixStart = remainder.search(/[/?#]/);
-  const authority = suffixStart < 0 ? remainder : remainder.slice(0, suffixStart);
-  const suffix = suffixStart < 0 ? "" : remainder.slice(suffixStart);
-  const compiledScheme =
-    scheme === "*" ? "[a-z][a-z\\d+.-]*" : compileStars(scheme, "[a-z][a-z\\d+.-]*");
+const GLOB_CACHE = new Map();
+const MAX_GLOB_CACHE = 2048;
 
-  return new RegExp(
-    `^${compiledScheme}:\\/\\/${compileAuthority(authority)}${compileStars(suffix, ".*")}$`,
-    "i",
-  );
+export function globToRegExp(glob) {
+  const key = String(glob || "");
+  if (GLOB_CACHE.has(key)) return GLOB_CACHE.get(key);
+  let re;
+  if (key === "<all_urls>" || key === "*" || key === "*://*/*") {
+    re = /^(?:(?:https?|ftp):\/\/|file:\/\/\/).*$/i;
+  } else {
+    const schemeEnd = key.indexOf("://");
+    if (schemeEnd < 0) {
+      re = new RegExp(`^${compileStars(key, ".*")}$`, "i");
+    } else {
+      const scheme = key.slice(0, schemeEnd);
+      const remainder = key.slice(schemeEnd + 3);
+      const suffixStart = remainder.search(/[/?#]/);
+      const authority = suffixStart < 0 ? remainder : remainder.slice(0, suffixStart);
+      const suffix = suffixStart < 0 ? "" : remainder.slice(suffixStart);
+      const compiledScheme =
+        scheme === "*" ? "[a-z][a-z\\d+.-]*" : compileStars(scheme, "[a-z][a-z\\d+.-]*");
+      const compiledSuffix = suffix === "" ? "(?:[/?#].*)?" : compileStars(suffix, ".*");
+      re = new RegExp(
+        `^${compiledScheme}:\\/\\/${compileAuthority(authority)}${compiledSuffix}$`,
+        "i",
+      );
+    }
+  }
+  if (GLOB_CACHE.size >= MAX_GLOB_CACHE) GLOB_CACHE.clear();
+  GLOB_CACHE.set(key, re);
+  return re;
 }
 
 const MULTI_PART_PUBLIC_SUFFIXES = new Set([
@@ -834,8 +851,9 @@ export function matchUrlPattern(url, patterns) {
           const patUrl = new URL(lp);
           const curUrl = new URL(lowerHref);
           if (patUrl.origin !== curUrl.origin) return false;
+          if (patUrl.search && curUrl.search !== patUrl.search) return false;
           if (patUrl.pathname === "/") {
-            return lp.endsWith("/") ? curUrl.pathname === "/" : true;
+            return lp.endsWith("/") && !patUrl.search ? curUrl.pathname === "/" : true;
           }
           const patPath = patUrl.pathname.replace(/\/+$/, "");
           return curUrl.pathname === patPath || curUrl.pathname.startsWith(`${patPath}/`);
@@ -846,17 +864,31 @@ export function matchUrlPattern(url, patterns) {
     const cleanBare = lp.replace(/\/+$/, "");
     if (!cleanBare) return false;
     if (cleanBare.startsWith("*.")) {
-      const base = cleanBare.slice(2).split("/")[0];
+      const slashIdx = cleanBare.indexOf("/");
+      const base = (slashIdx < 0 ? cleanBare.slice(2) : cleanBare.slice(2, slashIdx)).split(":")[0];
       const matchesHost = host === base || host.endsWith(`.${base}`);
-      if (!cleanBare.includes("/")) return matchesHost;
-      return globToRegExp(`*://${lp}`).test(href);
+      if (slashIdx < 0) return matchesHost;
+      if (!matchesHost) return false;
+      const tail = cleanBare.slice(slashIdx);
+      if (tail.includes("*")) return globToRegExp(`*://${lp}`).test(href);
+      try {
+        const patUrl = new URL(`https://example.com${lp.slice(slashIdx)}`);
+        const curUrl = new URL(lowerHref);
+        if (patUrl.search && curUrl.search !== patUrl.search) return false;
+        const patPath = patUrl.pathname.replace(/\/+$/, "");
+        if (!patPath) return lp.endsWith("/") ? curUrl.pathname === "/" : true;
+        return curUrl.pathname === patPath || curUrl.pathname.startsWith(`${patPath}/`);
+      } catch {
+        return globToRegExp(`*://${lp}`).test(href);
+      }
     }
     if (cleanBare.includes("*")) {
       if (cleanBare.includes("/")) {
         return globToRegExp(`*://${lp}`).test(href);
       }
-      const escaped = cleanBare.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
-      return new RegExp(`^${escaped}$`, "i").test(lowerHref) || (host && new RegExp(`^${escaped}$`, "i").test(host));
+      const normalized = cleanBare.replace(/\*{2,}/g, "*");
+      const re = globToRegExp(normalized);
+      return re.test(lowerHref) || (host && re.test(host));
     }
     if (cleanBare.includes("/")) {
       try {
@@ -864,13 +896,14 @@ export function matchUrlPattern(url, patterns) {
         const curUrl = new URL(lowerHref);
         const patHost = patUrl.hostname.toLowerCase();
         if (curUrl.hostname !== patHost && !curUrl.hostname.endsWith(`.${patHost}`)) return false;
+        if (patUrl.search && curUrl.search !== patUrl.search) return false;
         const patPath = patUrl.pathname.replace(/\/+$/, "");
         if (!patPath) return lp.endsWith("/") ? curUrl.pathname === "/" : true;
         return curUrl.pathname === patPath || curUrl.pathname.startsWith(`${patPath}/`);
       } catch {}
     }
     if (host && (host === cleanBare || host.endsWith(`.${cleanBare}`))) return true;
-    return lowerHref.startsWith(cleanBare);
+    return cleanBare.includes(":") && lowerHref.startsWith(cleanBare);
   });
 }
 
@@ -1001,7 +1034,7 @@ const KNOWN_RULE_KEYS = new Set([
   "observeUrlChange", "urlChangeDelay", "domCheckTimeout", "mutationChangeDelay",
   "paragraphStableWindow", "paragraphStableWindowMs",
   "useIframePostMessage", "enableDeepFrameTranslatePage", "enableDeferredRender",
-  "enableBatchPatternDetection", "detectParagraphLanguage",
+  "enableBatchPatternDetection", "detectParagraphLanguage", "sameLangCheck",
   "paragraphMinTextCount", "paragraphMinWordCount", "blockMinTextCount",
   "lineBreakMaxTextCount", "mainFrameMinTextCount", "waitForSelectorsTimeout",
   "targetWrapperTag", "wrapperPrefix", "wrapperSuffix",
@@ -1009,6 +1042,37 @@ const KNOWN_RULE_KEYS = new Set([
   "additionalInitialGlobalAttributes", "globalAttributes", "mixedMode",
   "searchEnhancement", "coreExcludeSelectors", "excludeSelectorRegexes",
   "noTranslateSelector", "blockSelectors", "inlineSelectors", "style",
+]);
+
+const SAFE_RULE_ATTR_ALLOWLIST = new Set([
+  "style", "class", "translate", "dir", "lang", "hidden", "scrolling", "label",
+  "role", "tabindex", "title", "align", "valign", "nowrap", "width", "height",
+  "colspan", "rowspan", "spellcheck", "autocapitalize", "inputmode",
+]);
+const DANGEROUS_ATTR_VALUE_RE = /(?:javascript|vbscript)\s*:|data\s*:\s*text\/html|expression\s*\(|@import\b/i;
+
+/**
+ * Shared security gate for `globalAttributes` / `initialGlobalAttributes` in site rules.
+ * Blocks event handlers (`on*`), URL-bearing sinks (`href`, `src`, `srcdoc`, etc.),
+ * and CSS/JS injection payloads so remote or third-party rules cannot trigger UXSS.
+ */
+export function isSafeRuleAttribute(attrName, attrValue = "") {
+  const name = String(attrName || "").trim().toLowerCase();
+  if (!name || name.startsWith("on")) return false;
+  const allowed =
+    SAFE_RULE_ATTR_ALLOWLIST.has(name) ||
+    /^(?:data|aria)-[a-z0-9_-]+$/.test(name);
+  if (!allowed) return false;
+  const val = String(attrValue ?? "");
+  if (DANGEROUS_ATTR_VALUE_RE.test(val)) return false;
+  if (name === "style" && /\burl\s*\(\s*['"]?\s*(?:https?:|\/\/)/i.test(val)) return false;
+  return true;
+}
+
+const OBJECT_OR_ARRAY_REGEX_FIELDS = new Set([
+  "excludeSelectorsRegexes",
+  "additionalExcludeSelectorsRegexes",
+  "excludeSelectorRegexes",
 ]);
 
 /**
@@ -1052,13 +1116,50 @@ export function validateSiteRules(input, { strict = false } = {}) {
     }
     for (const field of KNOWN_VALID_RULE_ARRAY_FIELDS) {
       if (rule[field] === undefined) continue;
+      if (field === "glossaries" || field === "additionalGlossaries") {
+        const validGloss =
+          Array.isArray(rule[field]) &&
+          rule[field].every(
+            (v) =>
+              (typeof v === "string" && v.trim()) ||
+              (isPlainObject(v) && typeof v.source === "string" && typeof v.target === "string"),
+          );
+        if (!validGloss) {
+          errors.push(`${prefix}.${field}: must be an array of { source, target } objects or strings.`);
+        }
+        continue;
+      }
+      if (OBJECT_OR_ARRAY_REGEX_FIELDS.has(field)) {
+        if (Array.isArray(rule[field])) {
+          if (rule[field].some((v) => typeof v !== "string")) {
+            errors.push(`${prefix}.${field}: must be an array of strings or selector->regex[] map.`);
+          }
+        } else if (isPlainObject(rule[field])) {
+          for (const [sel, pats] of Object.entries(rule[field])) {
+            const list = Array.isArray(pats) ? pats : [pats];
+            if (list.some((v) => typeof v !== "string")) {
+              errors.push(`${prefix}.${field}["${sel}"]: must be a string or array of regex strings.`);
+            }
+          }
+        } else {
+          errors.push(`${prefix}.${field}: must be an array of strings or selector->regex[] map.`);
+        }
+        continue;
+      }
       if (!Array.isArray(rule[field]) || rule[field].some((v) => typeof v !== "string")) {
         errors.push(`${prefix}.${field}: must be an array of strings.`);
       }
     }
-    for (const regexField of ["excludeSelectorsRegexes", "additionalExcludeSelectorsRegexes", "excludeRegexps", "noTranslateRegexp"]) {
-      if (!Array.isArray(rule[regexField])) continue;
-      for (const pat of rule[regexField]) {
+    for (const regexField of ["excludeSelectorsRegexes", "additionalExcludeSelectorsRegexes", "excludeSelectorRegexes", "excludeRegexps", "noTranslateRegexp"]) {
+      const val = rule[regexField];
+      if (!val) continue;
+      const patterns = Array.isArray(val)
+        ? val
+        : isPlainObject(val)
+          ? Object.values(val).flat()
+          : [];
+      for (const pat of patterns) {
+        if (typeof pat !== "string") continue;
         try {
           new RegExp(pat);
         } catch (err) {
@@ -1069,6 +1170,20 @@ export function validateSiteRules(input, { strict = false } = {}) {
     for (const objField of ["globalStyles", "additionalGlobalStyles", "initialGlobalAttributes", "additionalInitialGlobalAttributes", "globalAttributes", "mixedMode", "searchEnhancement"]) {
       if (rule[objField] !== undefined && !isPlainObject(rule[objField])) {
         errors.push(`${prefix}.${objField}: must be a plain object.`);
+      }
+    }
+    for (const attrField of ["initialGlobalAttributes", "additionalInitialGlobalAttributes", "globalAttributes"]) {
+      if (!isPlainObject(rule[attrField])) continue;
+      for (const [sel, attrMap] of Object.entries(rule[attrField])) {
+        if (!isPlainObject(attrMap)) {
+          errors.push(`${prefix}.${attrField}["${sel}"]: must be an object of attribute pairs.`);
+          continue;
+        }
+        for (const [attrName, attrVal] of Object.entries(attrMap)) {
+          if (!isSafeRuleAttribute(attrName, attrVal)) {
+            errors.push(`${prefix}.${attrField}["${sel}"].${attrName}: unsafe or disallowed DOM attribute.`);
+          }
+        }
       }
     }
     if (rule.translationMode !== undefined && rule.translationMode !== "dual" && rule.translationMode !== "translation") {
@@ -1086,6 +1201,8 @@ export function validateSiteRules(input, { strict = false } = {}) {
       "waitForSelectorsTimeout",
       "domCheckTimeout",
       "mutationChangeDelay",
+      "urlChangeDelay",
+      "paragraphStableWindow",
       "paragraphStableWindowMs",
     ]) {
       if (rule[numField] === undefined) continue;

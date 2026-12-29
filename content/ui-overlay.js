@@ -5,6 +5,8 @@
  * - Clean toast notifications
  */
 
+import { t } from "../shared/i18n.js";
+
 const POS_STORAGE_KEY = "bf_float_ball_top_pct";
 
 export class UiOverlay {
@@ -42,9 +44,12 @@ export class UiOverlay {
 
   mount(showBall = true, transparencyPct = 30, position = "right") {
     if (this.host || window !== window.top) return;
-    const idleOpacity = Math.max(0.2, Math.min(1, 1 - (Number(transparencyPct) || 30) / 100));
+    const parsedT = Number(transparencyPct);
+    const pctVal = Number.isFinite(parsedT) ? parsedT : 30;
+    const idleOpacity = Math.max(0.2, Math.min(1, 1 - pctVal / 100));
 
     let savedTop = 68;
+    let userDragged = false;
     try {
       const v = Number(localStorage.getItem(POS_STORAGE_KEY));
       if (Number.isFinite(v) && v >= 10 && v <= 90) savedTop = v;
@@ -52,9 +57,11 @@ export class UiOverlay {
     // Cross-origin synced position from chrome.storage.local
     if (typeof chrome !== "undefined" && chrome.storage?.local) {
       chrome.storage.local.get(POS_STORAGE_KEY).then((data) => {
+        if (userDragged) return;
         const synced = Number(data?.[POS_STORAGE_KEY]);
         if (Number.isFinite(synced) && synced >= 10 && synced <= 90 && this.ballWrap) {
-          this.ballWrap.style.top = `${synced}%`;
+          this.ballWrap.style.top = `clamp(24px, ${synced}%, calc(100vh - 24px))`;
+          this.ballWrap.classList.toggle("open-down", synced < 45);
         }
       }).catch(() => {});
     }
@@ -71,12 +78,11 @@ export class UiOverlay {
         .dock {
           position: fixed;
           right: 0;
-          top: ${savedTop}%;
+          top: clamp(24px, ${savedTop}%, calc(100vh - 24px));
           transform: translateY(-50%);
           display: ${showBall ? "flex" : "none"};
           flex-direction: column;
           align-items: flex-end;
-          gap: 6px;
           pointer-events: auto;
           user-select: none;
         }
@@ -141,13 +147,25 @@ export class UiOverlay {
         .pill.loading .pill-spinner { display: block; }
         @keyframes spin { to { transform: rotate(360deg); } }
         .mini-actions {
+          position: absolute;
+          bottom: 100%;
+          right: 0;
           display: none;
           flex-direction: column;
           align-items: flex-end;
           gap: 5px;
           padding-right: 4px;
+          padding-bottom: 6px;
+        }
+        .dock.open-down .mini-actions {
+          bottom: auto;
+          top: 100%;
+          padding-bottom: 0;
+          padding-top: 6px;
         }
         .dock.left .mini-actions {
+          right: auto;
+          left: 0;
           align-items: flex-start;
           padding-right: 0;
           padding-left: 4px;
@@ -216,17 +234,17 @@ export class UiOverlay {
           }
         }
       </style>
-      <div class="dock ${position === "left" ? "left" : ""}" id="ballWrap">
+      <div class="dock ${position === "left" ? "left" : ""} ${savedTop < 45 ? "open-down" : ""}" id="ballWrap">
         <div class="mini-actions">
-          <button class="mini-btn" id="modeBtn" title="切换双语 / 仅译文 (Alt+T)">双语</button>
+          <button class="mini-btn" id="modeBtn" title="${t("overlay.modeDual")} (Alt+T)">双语</button>
           <button class="mini-btn" id="areaBtn" title="切换全网页 / 仅正文 (Alt+W)">全页</button>
-          <button class="mini-btn" id="maskBtn" title="切换译文模糊遮罩 (Alt+M)">遮罩</button>
-          <button class="mini-btn" id="immediateEndBtn" title="立即翻译整页到底 (Alt+Shift+Q)">全速</button>
-          <button class="mini-btn" id="areaShotBtn" title="圈选截图翻译 (Alt+X)">圈选</button>
-          <button class="mini-btn" id="panelBtn" title="打开翻译侧边栏 (Alt+E)">侧栏</button>
-          <button class="mini-btn" id="hideSiteBtn" title="在此网站隐藏悬浮球">隐藏</button>
+          <button class="mini-btn" id="maskBtn" title="${t("overlay.toggleMask")} (Alt+M)">遮罩</button>
+          <button class="mini-btn" id="immediateEndBtn" title="${t("overlay.immediateEnd")} (Alt+Shift+Q)">全速</button>
+          <button class="mini-btn" id="areaShotBtn" title="${t("overlay.areaTranslate")} (Alt+X)">圈选</button>
+          <button class="mini-btn" id="panelBtn" title="${t("overlay.openSidePanel")} (Alt+E)">侧栏</button>
+          <button class="mini-btn" id="hideSiteBtn" title="${t("common.hide")}">隐藏</button>
         </div>
-        <button class="pill" id="ballBtn" title="双语翻译 / 恢复原文 (Alt+Q，可上下拖动)">
+        <button class="pill" id="ballBtn" title="${t("overlay.translatePage")} (Alt+Q)">
           <span class="glyph" id="glyph">译</span>
           <span class="pill-spinner"></span>
         </button>
@@ -262,12 +280,18 @@ export class UiOverlay {
       try { this.ballBtn.setPointerCapture(ev.pointerId); } catch {}
     });
 
+    let lastTopPct = savedTop;
+    let suppressTimer = null;
+
     this.ballBtn.addEventListener("pointermove", (ev) => {
-      if (!dragging) return;
+      if (!dragging || !window.innerHeight) return;
       if (Math.abs(ev.clientY - startY) > 4) moved = true;
       if (!moved) return;
+      userDragged = true;
       const pct = Math.max(10, Math.min(90, (ev.clientY / window.innerHeight) * 100));
-      this.ballWrap.style.top = `${pct}%`;
+      lastTopPct = pct;
+      this.ballWrap.style.top = `clamp(24px, ${pct}%, calc(100vh - 24px))`;
+      this.ballWrap.classList.toggle("open-down", pct < 45);
     });
 
     const endDrag = (ev) => {
@@ -275,14 +299,18 @@ export class UiOverlay {
       dragging = false;
       try { this.ballBtn.releasePointerCapture(ev.pointerId); } catch {}
       if (moved) {
-        suppressNextClick = true;
         moved = false;
-        const pct = parseFloat(this.ballWrap.style.top);
-        if (Number.isFinite(pct)) persistTopPct(pct);
+        if (ev.type === "pointerup") {
+          suppressNextClick = true;
+          clearTimeout(suppressTimer);
+          suppressTimer = setTimeout(() => { suppressNextClick = false; }, 120);
+        }
+        if (Number.isFinite(lastTopPct)) persistTopPct(lastTopPct);
       }
     };
     this.ballBtn.addEventListener("pointerup", endDrag);
     this.ballBtn.addEventListener("pointercancel", endDrag);
+    this.ballBtn.addEventListener("lostpointercapture", () => { dragging = false; });
 
     this.ballBtn.addEventListener("click", () => {
       if (suppressNextClick) {
@@ -308,7 +336,9 @@ export class UiOverlay {
       if (position) this.ballWrap.classList.toggle("left", position === "left");
     }
     if (this.ballBtn && transparencyPct !== undefined) {
-      const idleOpacity = Math.max(0.2, Math.min(1, 1 - (Number(transparencyPct) || 30) / 100));
+      const parsedT = Number(transparencyPct);
+      const pctVal = Number.isFinite(parsedT) ? parsedT : 30;
+      const idleOpacity = Math.max(0.2, Math.min(1, 1 - pctVal / 100));
       this.ballBtn.style.setProperty("--bf-ball-idle-opacity", String(idleOpacity));
     }
   }
@@ -333,5 +363,22 @@ export class UiOverlay {
     this.toastTimer = setTimeout(() => {
       if (this.toastEl) this.toastEl.style.display = "none";
     }, durationMs);
+  }
+
+  destroy() {
+    clearTimeout(this.toastTimer);
+    this.toastTimer = null;
+    if (this.host) {
+      this.host.remove();
+      this.host = null;
+    }
+    this.shadow = null;
+    this.ballWrap = null;
+    this.ballBtn = null;
+    this.glyphEl = null;
+    this.modeBtn = null;
+    this.areaBtn = null;
+    this.maskBtn = null;
+    this.toastEl = null;
   }
 }

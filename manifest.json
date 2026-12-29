@@ -46,7 +46,7 @@
     "rule_resources": [
       {
         "id": "local_llm_cors",
-        "enabled": true,
+        "enabled": false,
         "path": "rules/local_llm_cors.json"
       }
     ]
@@ -67,8 +67,14 @@
       "resources": [
         "content/main.js",
         "content/dom-walker.js",
+        "content/inline-serializer.js",
+        "content/layout-unlocker.js",
+        "content/readability.js",
+        "content/style-manager.js",
+        "content/edit-store.js",
         "content/inplace-mapper.js",
         "content/translator.js",
+        "content/rule-picker.js",
         "content/ui-overlay.js",
         "content/selection-translator.js",
         "content/screenshot-area.js",
@@ -76,11 +82,11 @@
         "content/search-enhancement.js",
         "content/styles.css",
         "shared/constants.js",
+        "shared/debug.js",
         "shared/rpc.js",
         "shared/site-rules-core.js",
         "shared/lang.js",
         "shared/i18n.js",
-        "shared/ai-experts.js",
         "shared/pii-guard.js"
       ]
     }
