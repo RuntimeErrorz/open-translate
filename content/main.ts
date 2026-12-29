@@ -750,7 +750,7 @@ export async function runContentMain(): Promise<() => void> {
       const leaf = extractPointerLeaf(ev);
       if (!leaf || leaf === lastHoverLeaf) return;
       lastHoverLeaf = leaf;
-      if (!directHoverActive || !isExtensionEnabledOnPage(config)) return;
+      if (!config.enableHoverTranslate || !directHoverActive || !isExtensionEnabledOnPage(config)) return;
       const block = resolveHoverBlock(leaf);
       if (!block) {
         clearTimeout(directHoverTimer);
@@ -761,7 +761,7 @@ export async function runContentMain(): Promise<() => void> {
       lastDirectBlock = block;
       clearTimeout(directHoverTimer);
       directHoverTimer = setTimeout(() => {
-        if (!signal.aborted && directHoverActive && isExtensionEnabledOnPage(config) && block.isConnected && !block.hasAttribute("data-bf-walked")) {
+        if (!signal.aborted && config.enableHoverTranslate && directHoverActive && isExtensionEnabledOnPage(config) && block.isConnected && !block.hasAttribute("data-bf-walked")) {
           translator.translateSingleElement(block, config, "mouseHover");
         }
       }, 220);
@@ -845,6 +845,16 @@ export async function runContentMain(): Promise<() => void> {
       typeof config.floatBallTransparency === "number" ? config.floatBallTransparency : 30,
       typeof config.floatBallPosition === "string" && config.floatBallPosition ? config.floatBallPosition : "right",
     );
+    if (!config.enableHoverTranslate) {
+      clearTimeout(directHoverTimer);
+      lastDirectBlock = null;
+    }
+    if (config.selectionTriggerMode === "off" || config.selectionMode === "off") {
+      selectionTool.hideAll();
+    }
+    if (config.enableScreenshotArea === false) {
+      screenshotTool.hideAll();
+    }
     inputTool.syncConfig();
     searchTool.syncConfig();
 

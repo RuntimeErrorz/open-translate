@@ -135,6 +135,18 @@ describe("background/service-worker.ts", async () => {
 
   const privilegedSender = {
     id: "ext-test-id",
+    url: "chrome-extension://ext-test-id/popup/popup.html",
+  };
+  const optionsTabSender = {
+    id: "ext-test-id",
+    tab: { id: 99, windowId: 1, url: "chrome-extension://ext-test-id/options/options.html" },
+    frameId: 0,
+    url: "chrome-extension://ext-test-id/options/options.html",
+  };
+  const embeddedExtIframeSender = {
+    id: "ext-test-id",
+    tab: { id: 42, windowId: 1, url: "https://evil.example/page" },
+    frameId: 7,
     url: "chrome-extension://ext-test-id/options/options.html",
   };
   const contentSender = {
@@ -225,6 +237,56 @@ describe("background/service-worker.ts", async () => {
     // Sender without matching extension id must be rejected
     const foreignRes = await mock.invokeRpc("getConfig", {}, { url: "https://evil.test/" });
     assert.equal(foreignRes.ok, false);
+  });
+
+  it("allows top-level options_page tab senders (sender.tab on extension origin) while rejecting embedded subframes", async () => {
+    const saveToggleRes = await mock.invokeRpc(
+      "saveConfig",
+      {
+        showFloatingBall: false,
+        enableHoverTranslate: false,
+        selectionTriggerMode: "off",
+        selectionMode: "off",
+        enableScreenshotArea: false,
+        enableInputTranslation: false,
+      },
+      optionsTabSender,
+    );
+    assert.equal(saveToggleRes.ok, true);
+    assert.equal(saveToggleRes.value.showFloatingBall, false);
+    assert.equal(saveToggleRes.value.enableHoverTranslate, false);
+    assert.equal(saveToggleRes.value.selectionTriggerMode, "off");
+    assert.equal(saveToggleRes.value.enableScreenshotArea, false);
+    assert.equal(saveToggleRes.value.enableInputTranslation, false);
+
+    // Options tab must also receive unsanitized secrets and access privileged admin RPCs
+    const optCfg = await mock.invokeRpc("getConfig", {}, optionsTabSender);
+    assert.equal(optCfg.ok, true);
+    assert.equal(optCfg.value.providers.openai.apiKey, "sk-super-secret-123");
+    assert.equal(optCfg.value.showFloatingBall, false);
+
+    const rulesSummary = await mock.invokeRpc("getBuiltinRulesSummary", {}, optionsTabSender);
+    assert.equal(rulesSummary.ok, true);
+    assert.ok(rulesSummary.value.total >= 580);
+
+    // Hypothetical extension-origin iframe embedded inside a web tab must still be rejected
+    const embeddedDenied = await mock.invokeRpc("getBuiltinRulesSummary", {}, embeddedExtIframeSender);
+    assert.equal(embeddedDenied.ok, false);
+    assert.match(embeddedDenied.error, /Permission denied/);
+
+    // Restore defaults for downstream tests
+    await mock.invokeRpc(
+      "saveConfig",
+      {
+        showFloatingBall: true,
+        enableHoverTranslate: true,
+        selectionTriggerMode: "icon-click",
+        selectionMode: "icon",
+        enableScreenshotArea: true,
+        enableInputTranslation: true,
+      },
+      optionsTabSender,
+    );
   });
 
   it("supports preserveLocalSecrets on importEncryptedConfig and clears edit overrides on clearCache", async () => {

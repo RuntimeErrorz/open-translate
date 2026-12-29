@@ -373,6 +373,11 @@ function hydrateSimpleFieldsFromConfig(cfg: OpenTranslateConfig): void {
   setChecked("masterEnabled", cfg.enabled !== false);
   setChecked("translationMask", cfg.translationMask);
   setChecked("showFloatingBall", cfg.showFloatingBall !== false);
+  setChecked("enableHoverTranslate", cfg.enableHoverTranslate !== false);
+  const syncedSelMode = String(cfg.selectionTriggerMode || cfg.selectionMode || "icon-click");
+  setChecked("enableSelectionTranslate", syncedSelMode !== "off");
+  setChecked("enableScreenshotArea", cfg.enableScreenshotArea !== false);
+  setChecked("enableInputTranslation", cfg.enableInputTranslation !== false);
   setVal("autoDomains", ((cfg.autoTranslateDomains as string[] | undefined) || []).join("\n"));
   setVal("blockUrls", ((cfg.userBlockUrls as string[] | undefined) || []).join("\n"));
   setVal("dualDomains", ((cfg.dualModeDomains as string[] | undefined) || []).join("\n"));

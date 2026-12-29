@@ -64,9 +64,17 @@ const SENSITIVE_QUERY_KEYS = /^(?:key|api[_-]?key|token|access[_-]?token|auth|se
 
 export function isPrivilegedExtensionSender(sender: chrome.runtime.MessageSender | null | undefined): boolean {
   if (!sender || sender.id !== chrome.runtime.id) return false;
-  if (sender.tab) return false;
   const extOrigin = chrome.runtime.getURL("");
-  return typeof sender.url === "string" && sender.url.startsWith(extOrigin);
+  if (typeof sender.url !== "string" || !sender.url.startsWith(extOrigin)) return false;
+  if (sender.tab) {
+    // Top-level extension pages opened in a browser tab (e.g. options_page) include sender.tab.
+    // Only allow the top frame of a tab whose URL belongs to this extension's own origin.
+    if (sender.frameId !== undefined && sender.frameId !== 0) return false;
+    if (typeof sender.tab.url === "string" && sender.tab.url && !sender.tab.url.startsWith(extOrigin)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function assertPrivilegedSender(sender: chrome.runtime.MessageSender | null | undefined, method: string): void {

@@ -417,6 +417,150 @@ try {
     assert.equal(swInfo?.mv, 3, `Live unpacked SW must report MV3 (${JSON.stringify(swInfo)})`);
     assert.equal(swInfo?.hasOnMsg, true, "Live unpacked SW must have runtime.onMessage active");
     console.log("  [OK] 0. Unpacked extension MV3 service worker loaded and verified live via CDP");
+
+    // 0b. Real Chrome tab test for options/options.html sidebar switches (verifies sender.tab privilege & live ball toggle)
+    const extId = new URL(swTarget.url).hostname;
+    const optionsUrl = `chrome-extension://${extId}/options/options.html`;
+    const newTabResp = await fetch(`http://127.0.0.1:${dbgPort}/json/new?${encodeURIComponent(optionsUrl)}`, { method: "PUT" })
+      .catch(() => null);
+    let optTarget = newTabResp && newTabResp.ok ? await newTabResp.json() : null;
+    if (!optTarget?.webSocketDebuggerUrl) {
+      const getResp = await fetch(`http://127.0.0.1:${dbgPort}/json/new?${encodeURIComponent(optionsUrl)}`).catch(() => null);
+      if (getResp && getResp.ok) optTarget = await getResp.json();
+    }
+    assert.ok(optTarget?.webSocketDebuggerUrl, "Options page tab target must open via CDP");
+    const optWs = new WebSocket(optTarget.webSocketDebuggerUrl);
+    try {
+      await new Promise((res, rej) => {
+        const t = setTimeout(() => rej(new Error("Options WS timeout")), 5000);
+        optWs.onopen = () => { clearTimeout(t); res(); };
+        optWs.onerror = (e) => { clearTimeout(t); rej(e); };
+      });
+      let optMsgId = 0;
+      const optEval = (expression) =>
+        new Promise((resolve, reject) => {
+          const id = ++optMsgId;
+          const timer = setTimeout(() => reject(new Error("Options eval timeout")), 8000);
+          const onMsg = (ev) => {
+            const m = JSON.parse(ev.data);
+            if (m.id === id) {
+              clearTimeout(timer);
+              optWs.removeEventListener("message", onMsg);
+              if (m.error) reject(new Error(JSON.stringify(m.error)));
+              else resolve(m.result);
+            }
+          };
+          optWs.addEventListener("message", onMsg);
+          optWs.send(JSON.stringify({ id, method: "Runtime.evaluate", params: { expression, awaitPromise: true, returnByValue: true } }));
+        });
+
+      // Wait for the new tab to finish navigating from about:blank to chrome-extension://.../options/options.html
+      const navDeadline = Date.now() + 5000;
+      while (Date.now() < navDeadline) {
+        try {
+          const check = await optEval(`({ href: location.href, ready: document.readyState, hasCb: Boolean(document.getElementById("showFloatingBall")) })`);
+          const v = check?.result?.value;
+          if (v?.href === optionsUrl && v?.ready === "complete" && v?.hasCb) break;
+        } catch {}
+        await new Promise((r) => setTimeout(r, 120));
+      }
+
+      const toggleRes = await optEval(`
+        (async () => {
+          const deadline = Date.now() + 5000;
+          while (Date.now() < deadline) {
+            const el = document.getElementById("showFloatingBall");
+            const summary = document.getElementById("builtinRulesSummary")?.textContent || "";
+            if (el && el.checked && summary.includes("已内置")) break;
+            await new Promise((r) => setTimeout(r, 80));
+          }
+          const ids = ["showFloatingBall", "enableHoverTranslate", "enableSelectionTranslate", "enableScreenshotArea", "enableInputTranslation"];
+          const before = Object.fromEntries(ids.map((id) => [id, document.getElementById(id)?.checked]));
+          for (const id of ids) {
+            const cb = document.getElementById(id);
+            cb.click();
+          }
+          await new Promise((r) => setTimeout(r, 350));
+          const stored = (await chrome.storage.local.get("bilingualFlowConfig"))?.bilingualFlowConfig || {};
+          const saveMsg = document.getElementById("saveMsg")?.textContent || "";
+          return {
+            before,
+            saveMsg,
+            stored: {
+              showFloatingBall: stored.showFloatingBall,
+              enableHoverTranslate: stored.enableHoverTranslate,
+              selectionTriggerMode: stored.selectionTriggerMode,
+              enableScreenshotArea: stored.enableScreenshotArea,
+              enableInputTranslation: stored.enableInputTranslation,
+            },
+          };
+        })()
+      `);
+      assert.equal(toggleRes.exceptionDetails, undefined, `Options toggle eval failed: ${JSON.stringify(toggleRes.exceptionDetails)}`);
+      const tv = toggleRes.result.value;
+      assert.equal(tv.before.showFloatingBall, true, "showFloatingBall should start enabled");
+      assert.equal(tv.stored.showFloatingBall, false, "showFloatingBall must persist as false from options tab");
+      assert.equal(tv.stored.enableHoverTranslate, false, "enableHoverTranslate must persist as false from options tab");
+      assert.equal(tv.stored.selectionTriggerMode, "off", "selectionTriggerMode must persist as off from options tab");
+      assert.equal(tv.stored.enableScreenshotArea, false, "enableScreenshotArea must persist as false from options tab");
+      assert.equal(tv.stored.enableInputTranslation, false, "enableInputTranslation must persist as false from options tab");
+
+      // Also verify the live fixture tab hid its floating ball via chrome.storage.onChanged
+      const fixtureWs = new WebSocket(pageTarget.webSocketDebuggerUrl);
+      try {
+        await new Promise((res, rej) => {
+          const t = setTimeout(() => rej(new Error("Fixture check WS timeout")), 5000);
+          fixtureWs.onopen = () => { clearTimeout(t); res(); };
+          fixtureWs.onerror = (e) => { clearTimeout(t); rej(e); };
+        });
+        const ballDisplay = await new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error("Fixture ball eval timeout")), 5000);
+          fixtureWs.onmessage = (ev) => {
+            const m = JSON.parse(ev.data);
+            if (m.id === 1) { clearTimeout(t); resolve(m.result?.result?.value); }
+          };
+          fixtureWs.send(JSON.stringify({
+            id: 1,
+            method: "Runtime.evaluate",
+            params: {
+              expression: `(async () => {
+                const deadline = Date.now() + 2500;
+                while (Date.now() < deadline) {
+                  const host = document.getElementById("bilingual-flow-shadow-host");
+                  const wrap = host?.shadowRoot?.getElementById("ballWrap");
+                  if (wrap && getComputedStyle(wrap).display === "none") return "none";
+                  await new Promise((r) => setTimeout(r, 80));
+                }
+                const host = document.getElementById("bilingual-flow-shadow-host");
+                const wrap = host?.shadowRoot?.getElementById("ballWrap");
+                return wrap ? getComputedStyle(wrap).display : "no-host";
+              })()`,
+              awaitPromise: true,
+              returnByValue: true,
+            },
+          }));
+        });
+        assert.ok(ballDisplay === "none" || ballDisplay === "no-host", `Floating ball must hide immediately when toggled off in Options, got display=${ballDisplay}`);
+      } finally {
+        try { fixtureWs.close(); } catch {}
+      }
+
+      // Restore switches back ON and close options tab
+      await optEval(`
+        (async () => {
+          for (const id of ["showFloatingBall", "enableHoverTranslate", "enableSelectionTranslate", "enableScreenshotArea", "enableInputTranslation"]) {
+            const cb = document.getElementById(id);
+            if (cb && !cb.checked) cb.click();
+          }
+          await new Promise((r) => setTimeout(r, 250));
+          return (await chrome.storage.local.get("bilingualFlowConfig"))?.bilingualFlowConfig?.showFloatingBall;
+        })()
+      `);
+      console.log("  [OK] 0b. Options tab sidebar switches (floating ball / hover / selection / OCR / input) persist & sync live");
+    } finally {
+      try { optWs.close(); } catch {}
+      await fetch(`http://127.0.0.1:${dbgPort}/json/close/${optTarget.id}`).catch(() => {});
+    }
   } else if (process.env.OPEN_TRANSLATE_REQUIRE_EXT === "1" || /msedge|chromium/i.test(path.basename(browserBin))) {
     throw new Error(`Expected unpacked extension service worker to load in ${browserBin}, but none was found`);
   } else {
