@@ -4,11 +4,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { parseInputCommand, InputBoxTranslator } from "../../content/input-translator.js";
-import { isSingleLookupWord, SelectionTranslator } from "../../content/selection-translator.js";
-import { UiOverlay } from "../../content/ui-overlay.js";
-import { ScreenshotAreaTranslator } from "../../content/screenshot-area.js";
-import { getSearchPage, englishSearchUrl, isTargetLanguageQuery, SearchEnhancement } from "../../content/search-enhancement.js";
+import { parseInputCommand, InputBoxTranslator } from "../../content/input-translator.ts";
+import { isSingleLookupWord, SelectionTranslator } from "../../content/selection-translator.ts";
+import { UiOverlay } from "../../content/ui-overlay.ts";
+import { ScreenshotAreaTranslator } from "../../content/screenshot-area.ts";
+import { getSearchPage, englishSearchUrl, isTargetLanguageQuery, SearchEnhancement } from "../../content/search-enhancement.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKSPACE = path.resolve(__dirname, "../..");
@@ -66,7 +66,7 @@ describe("content interaction modules & lifecycle", () => {
   });
 
   it("content/guard.js wires teardownFn retirement, Shadow DOM frame lookup, and about: iframe support", () => {
-    const src = fs.readFileSync(path.join(WORKSPACE, "content/guard.js"), "utf8");
+    const src = fs.readFileSync(path.join(WORKSPACE, "content/guard.ts"), "utf8");
     assert.match(src, /let teardownFn = null/);
     assert.match(src, /teardownFn\?\.\(\)/);
     assert.match(src, /findFrameByWindow/);
@@ -75,7 +75,7 @@ describe("content interaction modules & lifecycle", () => {
   });
 
   it("content/main.js returns AbortController-backed destroy() and supports setTranslationArea", () => {
-    const src = fs.readFileSync(path.join(WORKSPACE, "content/main.js"), "utf8");
+    const src = fs.readFileSync(path.join(WORKSPACE, "content/main.ts"), "utf8");
     assert.match(src, /new AbortController\(\)/);
     assert.match(src, /return function destroy\(\)/);
     assert.match(src, /case "setTranslationArea":/);

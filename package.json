@@ -1,0 +1,20 @@
+{
+  "name": "open-translate",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Lightweight AI bilingual webpage translator Chrome MV3 extension (TypeScript + esbuild, zero runtime dependencies)",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:dev": "node scripts/build.mjs --dev",
+    "watch": "node scripts/build.mjs --dev --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run typecheck && npm run build && node tests/run_tests.mjs",
+    "test:e2e": "npm run build && node tests/e2e_browser.mjs"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.1.38",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

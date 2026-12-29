@@ -13,9 +13,13 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import * as esbuild from "esbuild";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKSPACE = path.resolve(__dirname, "..");
+const EXT_DIR = fs.existsSync(path.join(WORKSPACE, "dist", "manifest.json"))
+  ? path.join(WORKSPACE, "dist")
+  : WORKSPACE;
 
 function findBrowserExecutable() {
   const candidates = [
@@ -307,13 +311,24 @@ const server = http.createServer((req, res) => {
       </body></html>`);
     return;
   }
-  const safePath = path.resolve(WORKSPACE, "." + urlPath);
+  let safePath = path.resolve(WORKSPACE, "." + urlPath);
+  if (!fs.existsSync(safePath) && urlPath.endsWith(".js")) {
+    const tsAlt = safePath.replace(/\.js$/, ".ts");
+    if (tsAlt.startsWith(WORKSPACE) && fs.existsSync(tsAlt)) safePath = tsAlt;
+  }
   if (!safePath.startsWith(WORKSPACE) || !fs.existsSync(safePath)) {
     res.writeHead(404);
     res.end("Not found");
     return;
   }
   const ext = path.extname(safePath);
+  if (ext === ".ts") {
+    const src = fs.readFileSync(safePath, "utf8");
+    const { code } = esbuild.transformSync(src, { loader: "ts", format: "esm", target: "chrome120", sourcefile: safePath });
+    res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+    res.end(code);
+    return;
+  }
   res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });
   fs.createReadStream(safePath).pipe(res);
 });
@@ -331,7 +346,7 @@ const chromeProc = spawn(
     "--no-default-browser-check",
     "--remote-debugging-port=0",
     `--user-data-dir=${userDataDir}`,
-    `--load-extension=${WORKSPACE}`,
+    `--load-extension=${EXT_DIR}`,
     `http://127.0.0.1:${port}/fixture.html`,
   ],
   { stdio: ["ignore", "pipe", "pipe"] },

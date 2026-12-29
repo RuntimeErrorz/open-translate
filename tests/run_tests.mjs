@@ -5,56 +5,79 @@ import { execFileSync, spawnSync } from "node:child_process";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 
-// 1. Verify manifest.json & all declared asset paths
+// 1. Verify manifest.json (and built dist/manifest.json when present)
 console.log("1. Checking manifest.json and referenced files...");
 const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, "manifest.json"), "utf8"));
 assert.equal(manifest.manifest_version, 3);
 
-const declaredPaths = [
-  ...Object.values(manifest.icons || {}),
-  manifest.action?.default_popup,
-  manifest.background?.service_worker,
-  manifest.side_panel?.default_path,
-  manifest.options_page,
-  ...(manifest.declarative_net_request?.rule_resources || []).map((r) => r.path),
-  ...(manifest.content_scripts || []).flatMap((cs) => cs.js || []),
-  ...(manifest.web_accessible_resources || []).flatMap((w) => w.resources || []),
-].filter(Boolean);
+const checkManifestAssets = (baseDir, mf, { allowTsSource = false } = {}) => {
+  const paths = [
+    ...Object.values(mf.icons || {}),
+    mf.action?.default_popup,
+    mf.background?.service_worker,
+    mf.side_panel?.default_path,
+    mf.options_page,
+    ...(mf.declarative_net_request?.rule_resources || []).map((r) => r.path),
+    ...(mf.content_scripts || []).flatMap((cs) => cs.js || []),
+    ...(mf.web_accessible_resources || []).flatMap((w) => w.resources || []),
+  ].filter(Boolean);
 
-for (const rel of declaredPaths) {
-  const full = path.join(ROOT, rel);
-  assert.ok(fs.existsSync(full), `Missing manifest asset: ${rel}`);
-  assert.ok(!rel.toLowerCase().includes("subtitle"), `Unexpected subtitle asset: ${rel}`);
-  assert.ok(!rel.toLowerCase().includes("epub"), `Unexpected epub asset: ${rel}`);
-  assert.ok(!rel.toLowerCase().includes("pdf"), `Unexpected pdf asset: ${rel}`);
-  assert.ok(!rel.toLowerCase().includes("image-translator"), `Unexpected manga/image asset: ${rel}`);
+  for (const rel of paths) {
+    const full = path.join(baseDir, rel);
+    const tsAlt = allowTsSource && rel.endsWith(".js") ? full.replace(/\.js$/, ".ts") : null;
+    assert.ok(
+      fs.existsSync(full) || (tsAlt && fs.existsSync(tsAlt)),
+      `Missing manifest asset in ${path.basename(baseDir)}: ${rel}`,
+    );
+    assert.ok(!rel.toLowerCase().includes("subtitle"), `Unexpected subtitle asset: ${rel}`);
+    assert.ok(!rel.toLowerCase().includes("epub"), `Unexpected epub asset: ${rel}`);
+    assert.ok(!rel.toLowerCase().includes("pdf"), `Unexpected pdf asset: ${rel}`);
+    assert.ok(!rel.toLowerCase().includes("image-translator"), `Unexpected manga/image asset: ${rel}`);
+  }
+  return paths;
+};
+
+const declaredPaths = checkManifestAssets(ROOT, manifest, { allowTsSource: true });
+const distManifestPath = path.join(ROOT, "dist", "manifest.json");
+if (fs.existsSync(distManifestPath)) {
+  const distMf = JSON.parse(fs.readFileSync(distManifestPath, "utf8"));
+  const distPaths = checkManifestAssets(path.join(ROOT, "dist"), distMf, { allowTsSource: false });
+  assert.ok(
+    (distMf.web_accessible_resources?.[0]?.resources || []).length <= 4,
+    "Bundled dist/manifest.json should minimize exposed web_accessible_resources",
+  );
+  assert.ok(distPaths.length >= 10);
 }
 assert.equal(fs.existsSync(path.join(ROOT, "epub")), false, "epub directory should be removed");
 assert.equal(fs.existsSync(path.join(ROOT, "pdf")), false, "pdf directory should be removed");
 assert.equal(fs.existsSync(path.join(ROOT, "content/image-translator.js")), false, "image-translator.js should be removed");
 console.log(`   OK (${declaredPaths.length} manifest paths verified, 0 subtitle/epub/pdf/manga references)`);
 
-// 2. Syntax check every JS file with node --check
-console.log("2. Running syntax checks on all .js files...");
-function walkJs(dir) {
+// 2. Syntax check every source JS/TS file with node --check
+console.log("2. Running syntax checks on all source .js/.ts files...");
+const SKIP_DIRS = new Set(["tests", "node_modules", "dist", ".git", ".agents", "_metadata"]);
+function walkSourceModules(dir) {
   const out = [];
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (ent.name === "tests") continue;
+    if (SKIP_DIRS.has(ent.name)) continue;
     const p = path.join(dir, ent.name);
-    if (ent.isDirectory()) out.push(...walkJs(p));
-    else if (ent.name.endsWith(".js")) out.push(p);
+    if (ent.isDirectory()) out.push(...walkSourceModules(p));
+    else if (ent.name.endsWith(".js") || ent.name.endsWith(".ts")) out.push(p);
   }
   return out;
 }
-const jsFiles = walkJs(ROOT);
-for (const file of jsFiles) {
-  execFileSync(process.execPath, ["--check", file], { stdio: "pipe" });
+const sourceFiles = walkSourceModules(ROOT);
+for (const file of sourceFiles) {
+  if (file.endsWith(".js")) {
+    execFileSync(process.execPath, ["--check", file], { stdio: "pipe" });
+  }
 }
-console.log(`   OK (${jsFiles.length} JS files passed syntax check)`);
+const tsCount = sourceFiles.filter((f) => f.endsWith(".ts")).length;
+console.log(`   OK (${sourceFiles.length - tsCount} JS + ${tsCount} TS source files verified)`);
 
 // 3. Test shared/constants.js
 console.log("3. Testing shared/constants.js...");
-const { matchUrlPattern, findSiteRule, mergeConfig } = await import("../shared/constants.js");
+const { matchUrlPattern, findSiteRule, mergeConfig } = await import("../shared/constants.ts");
 assert.equal(matchUrlPattern("https://en.wikipedia.org/wiki/AI", ["*.wikipedia.org"]), true);
 assert.equal(matchUrlPattern("https://example.com", ["*.wikipedia.org"]), false);
 assert.equal(findSiteRule("https://github.com/org/repo")?.id, "github");
@@ -65,9 +88,9 @@ assert.equal(merged.providers.deepseek.model, "deepseek-chat");
 assert.ok(merged.providers.openai.apiUrl);
 console.log("   OK");
 
-// 4. Test shared/pii-guard.js
-console.log("4. Testing shared/pii-guard.js...");
-const { maskPiiText, restorePiiText } = await import("../shared/pii-guard.js");
+// 4. Test shared/pii-guard.ts
+console.log("4. Testing shared/pii-guard.ts...");
+const { maskPiiText, restorePiiText } = await import("../shared/pii-guard.ts");
 const sample = "Contact alice@example.com with key sk-abcdef1234567890xyz from 192.168.1.42 or call 415-555-0199.";
 const { maskedText, tokens } = maskPiiText(sample);
 assert.equal(tokens.length, 4);
@@ -85,7 +108,7 @@ console.log("   OK");
 
 // 5. Test background/crypto.js (PBKDF2 + AES-256-GCM)
 console.log("5. Testing background/crypto.js...");
-const { encryptConfigSecrets, decryptConfigSecrets } = await import("../background/crypto.js");
+const { encryptConfigSecrets, decryptConfigSecrets } = await import("../background/crypto.ts");
 const cfgToEncrypt = mergeConfig({ providers: { openai: { apiKey: "sk-secret-9999" } } });
 const encrypted = await encryptConfigSecrets(cfgToEncrypt, "my-strong-pass");
 assert.ok(encrypted.providers.openai.apiKey.startsWith("bf_aes_"));
@@ -97,7 +120,7 @@ console.log("   OK");
 
 // 6. Test background/permit-gate.js
 console.log("6. Testing background/permit-gate.js...");
-const { PermitGate } = await import("../background/permit-gate.js");
+const { PermitGate } = await import("../background/permit-gate.ts");
 const gate = new PermitGate();
 const o1 = await gate.acquire("openai", { limit: 1, tabId: 42 });
 let secondResolved = false;
@@ -117,7 +140,7 @@ console.log("   OK");
 
 // 7. Test background/providers.js prompt & batch splitting
 console.log("7. Testing background/providers.js...");
-const { buildLlmPrompts, splitBatchResult } = await import("../background/providers.js");
+const { buildLlmPrompts, splitBatchResult } = await import("../background/providers.ts");
 const pBuilt = buildLlmPrompts(["Hello LLM", "Second line"], {}, {
   to: "zh-CN",
   glossary: [{ source: "LLM", target: "大语言模型" }],
@@ -131,7 +154,7 @@ console.log("   OK");
 
 // 8. Test content/main.js matchesShortcut
 console.log("8. Testing content/main.js matchesShortcut...");
-const { matchesShortcut } = await import("../content/main.js");
+const { matchesShortcut } = await import("../content/main.ts");
 assert.equal(matchesShortcut({ altKey: true, ctrlKey: false, shiftKey: false, metaKey: false, code: "KeyQ", key: "q" }, "Alt+Q"), true);
 assert.equal(matchesShortcut({ altKey: true, ctrlKey: false, shiftKey: false, metaKey: false, code: "KeyA", key: "a" }, "Alt+Q"), false);
 assert.equal(matchesShortcut({ altKey: true, ctrlKey: false, shiftKey: true, metaKey: false, code: "KeyT", key: "T" }, "Alt+Shift+T"), true);
@@ -145,9 +168,9 @@ const {
   collectTranslatableElements,
   renderTranslatedIntoFragment,
   serializeInlineHtml,
-} = await import("../content/dom-walker.js");
-const { applyInPlaceTextReplacement, revertInPlaceTextReplacement, pairTextNodesStructurally } = await import("../content/inplace-mapper.js");
-const { BUILTIN_SITE_RULES } = await import("../shared/site-rules.js");
+} = await import("../content/dom-walker.ts");
+const { applyInPlaceTextReplacement, revertInPlaceTextReplacement, pairTextNodesStructurally } = await import("../content/inplace-mapper.ts");
+const { BUILTIN_SITE_RULES } = await import("../shared/site-rules.ts");
 
 assert.ok(BUILTIN_SITE_RULES.length >= 30, `Expected >= 30 built-in site rules, got ${BUILTIN_SITE_RULES.length}`);
 assert.equal(findSiteRule("https://liquipedia.net/fighters/Main_Page")?.id, "liquipedia");
@@ -482,7 +505,7 @@ console.log("   OK");
 // 10. Test Scene Routing, Bing Free, AI Experts smart matching, Multi-Glossary CSV, and Input Box slash commands
 console.log("10. Testing Scene Routing, AI Experts, Multi-Glossary CSV, and Input Box commands...");
 assert.equal(defaultCfg.providers["bing-free"].type, "bing-free");
-const { resolveSceneProviderId } = await import("../shared/constants.js");
+const { resolveSceneProviderId } = await import("../shared/constants.ts");
 assert.equal(resolveSceneProviderId(defaultCfg, "selection"), "google-free");
 assert.equal(
   resolveSceneProviderId(mergeConfig({ sceneServices: { selection: "bing-free" } }), "selection"),
@@ -494,8 +517,8 @@ const {
   collectActiveGlossaryEntries,
   parseGlossaryCsv,
   serializeGlossaryCsv,
-} = await import("../shared/ai-experts.js");
-const { parseInputCommand } = await import("../content/input-translator.js");
+} = await import("../shared/ai-experts.ts");
+const { parseInputCommand } = await import("../content/input-translator.ts");
 
 assert.equal(resolveActiveExpert(defaultCfg, "https://arxiv.org/abs/2401.00001", matchUrlPattern).id, "academic");
 assert.equal(resolveActiveExpert(defaultCfg, "https://github.com/org/repo", matchUrlPattern).id, "programmer");
@@ -529,8 +552,8 @@ console.log("   OK");
 
 // 11. Test shared/lang.js & shared/i18n.js
 console.log("11. Testing shared/lang.js & shared/i18n.js...");
-const { detectLang, normalizeLang, isSameLang } = await import("../shared/lang.js");
-const { t, setUiLocaleOverride } = await import("../shared/i18n.js");
+const { detectLang, normalizeLang, isSameLang } = await import("../shared/lang.ts");
+const { t, setUiLocaleOverride } = await import("../shared/i18n.ts");
 assert.equal(normalizeLang("zh_HK"), "zh-TW");
 assert.equal(normalizeLang("pt-BR"), "pt");
 assert.equal(detectLang("The quick brown fox jumps over the lazy dog."), "en");
@@ -548,7 +571,7 @@ console.log("   OK");
 
 // 12. Test 260+ Builtin Rules, additional* merging, selectorMatches & validateSiteRules
 console.log("12. Testing 260+ Builtin Rules, additional* merge, selectorMatches, validator...");
-const { resolveMergedSiteRule, validateSiteRules } = await import("../shared/site-rules.js");
+const { resolveMergedSiteRule, validateSiteRules } = await import("../shared/site-rules.ts");
 assert.ok(BUILTIN_SITE_RULES.length >= 200, `Expected >=200 ported rules, got ${BUILTIN_SITE_RULES.length}`);
 const mergedSelRule = resolveMergedSiteRule("https://example.org/post", {
   doc: { querySelector: (sel) => (sel === ".vuepress-app" ? {} : null) },
@@ -570,8 +593,8 @@ console.log(`   OK (${BUILTIN_SITE_RULES.length} builtin rules verified)`);
 // 13. Test MT Providers Suite, Bing HTML v3 parsing, Fallbacks, Refusals & Cache Variant
 console.log("13. Testing MT Suite, Bing Edge HTML v3, Failover, Refusals & Cache Variant...");
 const { md5, renderBodyTemplate, readJsonPath, supportsLanguagePair, translateWithMtProvider } =
-  await import("../background/mt-providers.js");
-const { translateTextsWithMeta, computeTranslationVariant } = await import("../background/providers.js");
+  await import("../background/mt-providers.ts");
+const { translateTextsWithMeta, computeTranslationVariant } = await import("../background/providers.ts");
 assert.equal(md5("abc"), "900150983cd24fb0d6963f7d28e17f72");
 assert.equal(renderBodyTemplate('{"q":{{text}},"to":{{to}}}', { text: 'a "b"', to: "ja" }), '{"q":"a \\"b\\"","to":"ja"}');
 assert.equal(readJsonPath({ nested: [{ text: "hola" }] }, "$.nested[0].text"), "hola");
@@ -601,8 +624,8 @@ console.log("   OK");
 // 14. Test ChatGPT OAuth helpers, Effort clamping, Codex SSE & Remote Rules
 console.log("14. Testing ChatGPT OAuth helpers & Remote Rule validation...");
 const { decodeJwtClaims, decodeChatgptAccount, clampEffort, parseCodexSseEvent, importCodexCliAuth } =
-  await import("../background/chatgpt-oauth.js");
-const { parseRemoteRulePayload } = await import("../background/remote-rules.js");
+  await import("../background/chatgpt-oauth.ts");
+const { parseRemoteRulePayload } = await import("../background/remote-rules.ts");
 const b64u = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
 const fakeJwt = `${b64u({ alg: "none" })}.${b64u({
   email: "dev@example.com",
@@ -627,10 +650,10 @@ const {
   shouldSkipRepetitiveWidget,
   expandBrSegmentsIfNeeded,
   collectTranslatableElementsAsync,
-} = await import("../content/dom-walker.js");
-const { applyTermHighlightsToElement } = await import("../content/translator.js");
-const { isSingleLookupWord } = await import("../content/selection-translator.js");
-const { getSearchPage, englishSearchUrl, isTargetLanguageQuery } = await import("../content/search-enhancement.js");
+} = await import("../content/dom-walker.ts");
+const { applyTermHighlightsToElement } = await import("../content/translator.ts");
+const { isSingleLookupWord } = await import("../content/selection-translator.ts");
+const { getSearchPage, englishSearchUrl, isTargetLanguageQuery } = await import("../content/search-enhancement.ts");
 
 const articleNode = mkEl("article", [
   mkEl("p", [mkText("This article explains software engineering principles across distributed consensus systems in detail.")]),
@@ -679,7 +702,7 @@ console.log("   OK");
 
 console.log("16. Testing auto-translate whitelist & overlapping selector boundary guards...");
 // Auto-translate whitelist must override <html lang="zh-CN"> UI localization (e.g. X / YouTube / Reddit)
-const { shouldAutoTranslatePage } = await import("../content/main.js");
+const { shouldAutoTranslatePage } = await import("../content/main.ts");
 const autoCfg = mergeConfig({
   targetLanguage: "zh-CN",
   autoTranslateDomains: ["x.com", "youtube.com/", "https://www.reddit.com"],
@@ -721,8 +744,8 @@ console.log("   OK");
 
 console.log("17. Testing globalStyles, likePreSelectors, scheduler, & InputBox toggle...");
 // Global styles / initialGlobalAttributes / likePreSelectors / idle scheduler / InputBox master toggle
-const { isPreLikeElement, yieldToHostScheduler } = await import("../content/dom-walker.js");
-const { InputBoxTranslator } = await import("../content/input-translator.js");
+const { isPreLikeElement, yieldToHostScheduler } = await import("../content/dom-walker.ts");
+const { InputBoxTranslator } = await import("../content/input-translator.ts");
 assert.equal(typeof yieldToHostScheduler, "function");
 await yieldToHostScheduler("background", 50);
 
@@ -755,11 +778,11 @@ console.log("   OK");
 
 console.log("18. Multi-paragraph HTML newline preservation & X/Twitter rich tweet structure...");
 {
-  const { encodeHtmlNewlines, decodeHtmlNewlines } = await import("../background/mt-providers.js");
-  const { shouldPreserveElementNewlines, serializeInlineHtml } = await import("../content/dom-walker.js");
-  const { applyInPlaceTextReplacement, revertInPlaceTextReplacement } = await import("../content/inplace-mapper.js");
-  const { translateTexts } = await import("../background/providers.js");
-  const { resolveMergedSiteRule } = await import("../shared/site-rules.js");
+  const { encodeHtmlNewlines, decodeHtmlNewlines } = await import("../background/mt-providers.ts");
+  const { shouldPreserveElementNewlines, serializeInlineHtml } = await import("../content/dom-walker.ts");
+  const { applyInPlaceTextReplacement, revertInPlaceTextReplacement } = await import("../content/inplace-mapper.ts");
+  const { translateTexts } = await import("../background/providers.ts");
+  const { resolveMergedSiteRule } = await import("../shared/site-rules.ts");
 
   assert.equal(encodeHtmlNewlines("A\n\nB\r\nC"), "A<br><br>B<br>C");
   assert.equal(
@@ -963,7 +986,7 @@ console.log("19. Universal computed-display inline DIVs & mixed block/inline-run
     shouldDescendIntoChildren,
     splitMixedBlockInlineRuns,
     unwrapInlineRuns,
-  } = await import("../content/dom-walker.js");
+  } = await import("../content/dom-walker.ts");
 
   const mkNode = (tag, extra = {}) => {
     const classes = new Set();
@@ -1138,23 +1161,27 @@ console.log("19. Universal computed-display inline DIVs & mixed block/inline-run
 
 console.log("20. 650+ 1.35.4_0 web rule parity, universal hover resolver, & incremental LLM SSE streaming...");
 {
-  const { BUILTIN_SITE_RULES, resolveMergedSiteRule, validateSiteRules } = await import("../shared/site-rules.js");
+  const { BUILTIN_SITE_RULES, resolveMergedSiteRule, validateSiteRules } = await import("../shared/site-rules.ts");
   const {
     isExcludedElement,
     isTranslatableText,
     resolveHoverTranslatableElement,
     serializeInlineHtml,
-  } = await import("../content/dom-walker.js");
+  } = await import("../content/dom-walker.ts");
   const {
     buildLlmPrompts,
     createIncrementalBatchParser,
     splitBatchResult,
     translateTextsWithMeta,
-  } = await import("../background/providers.js");
-  const { mergeConfig } = await import("../shared/constants.js");
+  } = await import("../background/providers.ts");
+  const { mergeConfig } = await import("../shared/constants.ts");
 
-  // 1. Validate entire 650+ builtin web rules corpus & special 1.35.4_0 rule semantics
-  assert.ok(BUILTIN_SITE_RULES.length >= 600, `Expected 600+ builtin rules, got ${BUILTIN_SITE_RULES.length}`);
+  // 1. Validate cleaned builtin web rules corpus (580+ active non-empty, non-video/subtitle/PDF rules)
+  assert.ok(BUILTIN_SITE_RULES.length >= 580, `Expected 580+ clean builtin rules, got ${BUILTIN_SITE_RULES.length}`);
+  for (const r of BUILTIN_SITE_RULES) {
+    const keys = Object.keys(r || {}).filter((k) => k !== "id" && k !== "matches" && k !== "excludeMatches" && k !== "selectorMatches");
+    assert.ok(keys.length > 0, `Rule "${r?.id}" should not be an empty no-op shell`);
+  }
   const corpusValidation = validateSiteRules(BUILTIN_SITE_RULES);
   assert.equal(corpusValidation.ok, true, `Corpus errors: ${corpusValidation.errors.join("; ")}`);
 
@@ -1385,9 +1412,9 @@ console.log("20. 650+ 1.35.4_0 web rule parity, universal hover resolver, & incr
 // 21. Whole-page vs main-area semantics, rule precedence, exact root URL matching, Shadow DOM & zero-rect Web Components
 console.log("21. Whole-page vs main-area area semantics, rule precedence, & Reddit search/sidebar parity...");
 {
-  const { resolveMergedSiteRule, matchUrlPattern } = await import("../shared/site-rules.js");
+  const { resolveMergedSiteRule, matchUrlPattern } = await import("../shared/site-rules.ts");
   const { collectTranslatableElements, collectTranslatableElementsAsync, isExcludedElement } = await import(
-    "../content/dom-walker.js"
+    "../content/dom-walker.ts"
   );
 
   // A) Exact root URL matching ("https://www.reddit.com/" matches "/" only; "https://www.reddit.com" matches whole origin)
@@ -1645,7 +1672,7 @@ console.log("21. Whole-page vs main-area area semantics, rule precedence, & Redd
     assert.equal(zeroRectFound.includes(hiddenClipP), false, "Must skip 0x0 overflow:hidden container");
 
     // G) Multilingual paragraphMinWordCount: skips 1-word UI noise in main mode, keeps CJK/Kana & whole-page nav items
-    const { countEffectiveWords, isTranslatableText, waitForRuleSelectors } = await import("../content/dom-walker.js");
+    const { countEffectiveWords, isTranslatableText, waitForRuleSelectors } = await import("../content/dom-walker.ts");
     assert.equal(countEffectiveWords("Share"), 1);
     assert.equal(countEffectiveWords("Partager"), 1);
     assert.equal(countEffectiveWords("Поделиться"), 1);
@@ -1707,7 +1734,7 @@ console.log("21. Whole-page vs main-area area semantics, rule precedence, & Redd
     }
 
     // J) Per-domain wholePageDomains ("all") & mainAreaDomains ("main") resolution + specificity + Options UI wiring
-    const { resolveEffectiveTranslationArea, validateSiteRules } = await import("../shared/site-rules.js");
+    const { resolveEffectiveTranslationArea, validateSiteRules } = await import("../shared/site-rules.ts");
     const areaCfg = mergeConfig({
       translationArea: "main",
       wholePageDomains: ["reddit.com", "*.example.org"],
@@ -1742,14 +1769,14 @@ console.log("21. Whole-page vs main-area area semantics, rule precedence, & Redd
 // 22. Twitch live chat in main/all modes, emote-mixed atomic chat body, WAI-ARIA role="log", & non-starving MO
 console.log("22. Twitch chat main-area/all-area, emote atomicity, ARIA role=log, & non-starving MO...");
 {
-  const { resolveMergedSiteRule } = await import("../shared/site-rules.js");
+  const { resolveMergedSiteRule } = await import("../shared/site-rules.ts");
   const {
     collectTranslatableElements,
     collectTranslatableElementsAsync,
     resolveTranslationRoots,
     serializeInlineHtml,
     shouldSkipRepetitiveWidget,
-  } = await import("../content/dom-walker.js");
+  } = await import("../content/dom-walker.ts");
 
   const twitchRule = resolveMergedSiteRule("https://www.twitch.tv/whatiskami");
   assert.equal(twitchRule.id, "twitch");
@@ -1979,11 +2006,11 @@ console.log("22. Twitch chat main-area/all-area, emote atomicity, ARIA role=log,
 // 23. Visible aria-hidden="true" duplicate-link wrappers (WSJ flexcard abstracts & WCAG card links)
 console.log("23. Testing visible aria-hidden='true' card-link abstracts (WSJ) & CSS visual-hiding guards...");
 {
-  const { resolveMergedSiteRule } = await import("../shared/site-rules.js");
+  const { resolveMergedSiteRule } = await import("../shared/site-rules.ts");
   const {
     collectTranslatableElementsAsync,
     resolveTranslationRoots,
-  } = await import("../content/dom-walker.js");
+  } = await import("../content/dom-walker.ts");
   const wsjRule = resolveMergedSiteRule("https://www.wsj.com/");
   const mkWsjEl = (tag, { attrs = {}, text = "", children = [], style = null, rect = { width: 358, height: 34 } } = {}) => {
     const attrMap = new Map(Object.entries(attrs));
@@ -2164,8 +2191,8 @@ console.log("23. Testing visible aria-hidden='true' card-link abstracts (WSJ) & 
 // 24. CSS Display Level 3 block-flow, native checkVisibility + display:contents exemption, ancestor opacity:0, & PermitGate priority/abort
 console.log("24. Testing Display Level 3 block-flow, ancestor visibility, & PermitGate priority/abort...");
 {
-  const { isBlockFlowDisplay, isElementVisible, collectTranslatableElementsAsync } = await import("../content/dom-walker.js");
-  const { PermitGate } = await import("../background/permit-gate.js");
+  const { isBlockFlowDisplay, isElementVisible, collectTranslatableElementsAsync } = await import("../content/dom-walker.ts");
+  const { PermitGate } = await import("../background/permit-gate.ts");
 
   // A) Non-inline exclusion display check (surpasses 1.35.4_0 BGe + CSS Display Level 3)
   for (const blk of ["block", "flex", "grid", "flow-root", "-webkit-box", "table", "table-caption", "table-header-group", "table-row-group", "table-footer-group", "list-item", "block flex", "block grid"]) {
@@ -2317,8 +2344,8 @@ console.log("25. Testing <br> boundary splitting, whitespace-normal preservation
     shouldPreserveElementNewlines,
     splitMixedBlockInlineRuns,
     unwrapInlineRuns,
-  } = await import("../content/dom-walker.js");
-  const { applyInPlaceTextReplacement, revertInPlaceTextReplacement } = await import("../content/inplace-mapper.js");
+  } = await import("../content/dom-walker.ts");
+  const { applyInPlaceTextReplacement, revertInPlaceTextReplacement } = await import("../content/inplace-mapper.ts");
 
   const mkNode25 = (tag, opts = {}) => {
     const classes = new Set((opts.className || "").split(/\s+/).filter(Boolean));
@@ -2523,9 +2550,9 @@ console.log("25. Testing <br> boundary splitting, whitespace-normal preservation
 
 console.log("26. Testing <font> inline runs, relaxed structural pairing, fallback ghost-element hiding, & flex-row dual protection...");
 {
-  const { INLINE_RUN_CLASS, splitMixedBlockInlineRuns } = await import("../content/dom-walker.js");
-  const { applyInPlaceTextReplacement, revertInPlaceTextReplacement } = await import("../content/inplace-mapper.js");
-  const { PageTranslator } = await import("../content/translator.js");
+  const { INLINE_RUN_CLASS, splitMixedBlockInlineRuns } = await import("../content/dom-walker.ts");
+  const { applyInPlaceTextReplacement, revertInPlaceTextReplacement } = await import("../content/inplace-mapper.ts");
+  const { PageTranslator } = await import("../content/translator.ts");
 
   const mkEl26 = (tag, opts = {}) => {
     const classes = new Set();
@@ -2688,7 +2715,7 @@ console.log("26. Testing <font> inline runs, relaxed structural pairing, fallbac
 // 27. Flex-blockified inline phrasing children & 3-phase deferred inline-run walk
 console.log("27. Testing flex-blockified inline phrasing protection & deferred 3-phase DOM walk...");
 {
-  const { collectTranslatableElements, shouldDescendIntoChildren } = await import("../content/dom-walker.js");
+  const { collectTranslatableElements, shouldDescendIntoChildren } = await import("../content/dom-walker.ts");
   const prevCS27 = globalThis.getComputedStyle;
   try {
     const styleMap = new WeakMap();
@@ -2811,8 +2838,8 @@ console.log("27. Testing flex-blockified inline phrasing protection & deferred 3
 // 28. Per-walk WeakMap style cache, unclipped layout-read guard, & batched _applyRecordsBatch
 console.log("28. Testing per-walk style cache, unclipped layout-read guard, & batched _applyRecordsBatch...");
 {
-  const { withStyleCache, isElementVisible } = await import("../content/dom-walker.js");
-  const { PageTranslator } = await import("../content/translator.js");
+  const { withStyleCache, isElementVisible } = await import("../content/dom-walker.ts");
+  const { PageTranslator } = await import("../content/translator.ts");
   const prevCS28 = globalThis.getComputedStyle;
   try {
     let csCalls = 0;
@@ -2929,8 +2956,8 @@ console.log("28. Testing per-walk style cache, unclipped layout-read guard, & ba
 // 29. Structural batchPattern, skipIgnoreSelectors, contentVisibilityAuto, & 1.36.5_0 web rules
 console.log("29. Testing batchPattern, skipIgnoreSelectors, contentVisibilityAuto, & synced 1.36.5_0 web rules...");
 {
-  const { detectBatchPatternIndices, isExcludedElement, isElementVisible } = await import("../content/dom-walker.js");
-  const { findSiteRule, validateSiteRules } = await import("../shared/site-rules.js");
+  const { detectBatchPatternIndices, isExcludedElement, isElementVisible } = await import("../content/dom-walker.ts");
+  const { findSiteRule, validateSiteRules } = await import("../shared/site-rules.ts");
 
   // 1. batchPattern skips repetitive metric/price/code slots while protecting <p> prose & role="log"
   const mkNode = (tag, text, parent = null, role = null) => ({
@@ -3010,15 +3037,15 @@ console.log("29. Testing batchPattern, skipIgnoreSelectors, contentVisibilityAut
 //     full glossary/model variant hash, BOM/mixed CSV, fuzzy PII restore, custom-http security, Space/Plus shortcuts
 console.log("30. Testing audit security, crypto, CSV, PII, variant, Chinese pair, & UI contract fixes...");
 {
-  const { encryptConfigSecrets, decryptConfigSecrets, hasEncryptedSecrets } = await import("../background/crypto.js");
-  const { translateWithMtProvider } = await import("../background/mt-providers.js");
-  const { computeTranslationVariant } = await import("../background/providers.js");
-  const { mergeConfig } = await import("../shared/constants.js");
-  const { parseGlossaryCsv } = await import("../shared/ai-experts.js");
-  const { restorePiiText } = await import("../shared/pii-guard.js");
-  const { t } = await import("../shared/i18n.js");
-  const { isAlreadyTargetLanguage } = await import("../content/dom-walker.js");
-  const { matchesShortcut } = await import("../content/main.js");
+  const { encryptConfigSecrets, decryptConfigSecrets, hasEncryptedSecrets } = await import("../background/crypto.ts");
+  const { translateWithMtProvider } = await import("../background/mt-providers.ts");
+  const { computeTranslationVariant } = await import("../background/providers.ts");
+  const { mergeConfig } = await import("../shared/constants.ts");
+  const { parseGlossaryCsv } = await import("../shared/ai-experts.ts");
+  const { restorePiiText } = await import("../shared/pii-guard.ts");
+  const { t } = await import("../shared/i18n.ts");
+  const { isAlreadyTargetLanguage } = await import("../content/dom-walker.ts");
+  const { matchesShortcut } = await import("../content/main.ts");
 
   // 1. All provider secrets encrypted & decrypted (not just apiKey)
   const secretCfg = mergeConfig({
@@ -3109,7 +3136,7 @@ console.log("30. Testing audit security, crypto, CSV, PII, variant, Chinese pair
   for (const loc of ["zh-CN", "zh-TW", "en", "ja"]) {
     assert.notEqual(t("side.loadFailed", {}, loc), "side.loadFailed");
   }
-  const optionsSrc = fs.readFileSync(path.join(ROOT, "options/options.js"), "utf8");
+  const optionsSrc = fs.readFileSync(path.join(ROOT, "options/options.ts"), "utf8");
   assert.equal(/\.innerHTML\s*=\s*`/.test(optionsSrc), false, "options.js must not interpolate template literals into innerHTML");
   assert.equal(/out\.innerHTML\s*=/.test(optionsSrc), false, "options.js must not assign remote test results to innerHTML");
   const dnrRules = JSON.parse(fs.readFileSync(path.join(ROOT, "rules/local_llm_cors.json"), "utf8"));
@@ -3126,26 +3153,26 @@ console.log("30. Testing audit security, crypto, CSV, PII, variant, Chinese pair
 //     unified glossary migration, vertical writing-mode & element-scoped styles, modular Options UI
 console.log("31. Testing SW rule offloading, AIMD PermitGate, cache fallback, refusals/sameTextFallback, & modular Options...");
 {
-  const { getGeneratedRulesForUrl, getBuiltinRulesSummary, resolveMergedSiteRule } = await import("../shared/site-rules.js");
-  const { resolveMergedSiteRuleWithGenerated, validateSiteRules } = await import("../shared/site-rules-core.js");
-  const { PermitGate } = await import("../background/permit-gate.js");
-  const { queryParagraphCacheBatch, setParagraphCacheBatch, getCacheStats, clearAllCache } = await import("../background/cache.js");
-  const { DEFAULT_REFUSAL_PATTERNS, translateTextsWithMeta } = await import("../background/providers.js");
-  const { buildUnifiedGlossaries, QUICK_GLOSSARY_ID } = await import("../shared/ai-experts.js");
-  const { getSearchPage, englishSearchUrl } = await import("../content/search-enhancement.js");
-  const { mergeConfig } = await import("../shared/constants.js");
+  const { getGeneratedRulesForUrl, getBuiltinRulesSummary, resolveMergedSiteRule } = await import("../shared/site-rules.ts");
+  const { resolveMergedSiteRuleWithGenerated, validateSiteRules } = await import("../shared/site-rules-core.ts");
+  const { PermitGate } = await import("../background/permit-gate.ts");
+  const { queryParagraphCacheBatch, setParagraphCacheBatch, getCacheStats, clearAllCache } = await import("../background/cache.ts");
+  const { DEFAULT_REFUSAL_PATTERNS, translateTextsWithMeta } = await import("../background/providers.ts");
+  const { buildUnifiedGlossaries, QUICK_GLOSSARY_ID } = await import("../shared/ai-experts.ts");
+  const { getSearchPage, englishSearchUrl } = await import("../content/search-enhancement.ts");
+  const { mergeConfig } = await import("../shared/constants.ts");
 
   // 1. manifest match_origin_as_fallback & content-side 230KB corpus elimination
   const mf = JSON.parse(fs.readFileSync(path.join(ROOT, "manifest.json"), "utf8"));
   assert.equal(mf.content_scripts[0].match_origin_as_fallback, true);
   assert.equal(mf.web_accessible_resources[0].resources.includes("shared/builtin-rules-generated.js"), false);
-  const constantsSrc = fs.readFileSync(path.join(ROOT, "shared/constants.js"), "utf8");
+  const constantsSrc = fs.readFileSync(path.join(ROOT, "shared/constants.ts"), "utf8");
   assert.equal(constantsSrc.includes("builtin-rules-generated"), false);
-  assert.equal(constantsSrc.includes('from "./site-rules.js"'), false);
+  assert.equal(constantsSrc.includes('from "./site-rules.ts"'), false);
 
   // 2. SW-offloaded generated rule slice matches full corpus identically
   const fullSummary = getBuiltinRulesSummary();
-  assert.ok(fullSummary.total >= 650, `Expected 650+ total rules, got ${fullSummary.total}`);
+  assert.ok(fullSummary.total >= 580, `Expected 580+ clean total rules, got ${fullSummary.total}`);
   const ghSlice = getGeneratedRulesForUrl("https://github.com/org/repo");
   assert.ok(ghSlice.length < 80, `SW rule slice must stay tiny (<80), got ${ghSlice.length}`);
   const mergedFromSlice = resolveMergedSiteRuleWithGenerated("https://github.com/org/repo", ghSlice);
@@ -3161,7 +3188,7 @@ console.log("31. Testing SW rule offloading, AIMD PermitGate, cache fallback, re
   assert.equal(strictCheck.ok, false);
 
   // 4. Declarative search enhancement supports Google/Bing/DDG + custom rule, zero hardcoded domains in search-enhancement.js
-  const searchSrc = fs.readFileSync(path.join(ROOT, "content/search-enhancement.js"), "utf8");
+  const searchSrc = fs.readFileSync(path.join(ROOT, "content/search-enhancement.ts"), "utf8");
   assert.equal(/bing\.com|duckduckgo\.com|google\\\./i.test(searchSrc), false, "search-enhancement.js must not hardcode search domains");
   assert.equal(getSearchPage("https://www.bing.com/search?q=%E4%BD%A0%E5%A5%BD")?.engine, "bing");
   assert.equal(getSearchPage("https://duckduckgo.com/?q=%E4%BD%A0%E5%A5%BD")?.engine, "duckduckgo");
@@ -3266,7 +3293,7 @@ console.log("31. Testing SW rule offloading, AIMD PermitGate, cache fallback, re
   assert.ok(cssText.includes('.bf-translate-wrapper[data-bf-theme="background"]'), "styles.css must include element-scoped background theme");
   const dnrAll = JSON.parse(fs.readFileSync(path.join(ROOT, "rules/local_llm_cors.json"), "utf8"));
   assert.ok(dnrAll.some((r) => r.condition.urlFilter.includes("transmart.qq.com")));
-  for (const modName of ["options/options.js", "options/providers-ui.js", "options/experts-ui.js", "options/backup-ui.js"]) {
+  for (const modName of ["options/options.ts", "options/providers-ui.ts", "options/experts-ui.ts", "options/backup-ui.ts"]) {
     const src = fs.readFileSync(path.join(ROOT, modName), "utf8");
     assert.equal(/\.innerHTML\s*=/.test(src), false, `${modName} must not use innerHTML`);
   }
@@ -3276,9 +3303,9 @@ console.log("31. Testing SW rule offloading, AIMD PermitGate, cache fallback, re
 // 32. Same-Site Navigation Continuity (MPA Page 1 -> Page 2, Referrer-less, Opener Tab, Reload, Session Hydration) & Main-Area Gallery Guard
 console.log("32. Testing same-site navigation continuity & main-area gallery fallback...");
 {
-  const { getMainDomain, isSameMainDomain } = await import("../shared/site-rules-core.js");
-  const { NavigationContinuityStore } = await import("../background/navigation-state.js");
-  const { mainContentScore, resolveTranslationRoots } = await import("../content/dom-walker.js");
+  const { getMainDomain, isSameMainDomain } = await import("../shared/site-rules-core.ts");
+  const { NavigationContinuityStore } = await import("../background/navigation-state.ts");
+  const { mainContentScore, resolveTranslationRoots } = await import("../content/dom-walker.ts");
 
   assert.equal(getMainDomain("https://docs.example.com/page/1"), "example.com");
   assert.equal(getMainDomain("https://shop.bbc.co.uk/news/1"), "bbc.co.uk");
@@ -3436,8 +3463,8 @@ console.log("32. Testing same-site navigation continuity & main-area gallery fal
 // 33. Excluded Ancestor Precedence (X.com Quoted Username & Action Bar in Main Mode) + Bidi/Compact Count Filter
 console.log("33. Testing excluded ancestor precedence (x.com main-area) & bidi/compact count filtering...");
 {
-  const { isExcludedElement, isTranslatableText, isAlreadyTargetLanguage } = await import("../content/dom-walker.js");
-  const { resolveMergedSiteRule } = await import("../shared/site-rules.js");
+  const { isExcludedElement, isTranslatableText, isAlreadyTargetLanguage } = await import("../content/dom-walker.ts");
+  const { resolveMergedSiteRule } = await import("../shared/site-rules.ts");
 
   // 1) Bidi-wrapped numbers, pure currency/punctuation, & single-CJK-char counts ("1.7万", "5天")
   assert.equal(isTranslatableText("\u20662347\u2069"), false);
@@ -3493,17 +3520,17 @@ console.log("33. Testing excluded ancestor precedence (x.com main-area) & bidi/c
 // 34. Deep Audit Security, Engine, Concurrency & Contract Fixes
 console.log("34. Testing deep audit security, PermitGate, site-rules, lang/PII/CSV, DOM & provider fixes...");
 {
-  const { GENERAL_RULE, isSafeRuleAttribute, matchUrlPattern, validateSiteRules } = await import("../shared/site-rules.js");
-  const { isSameLang, normalizeLang, detectLang } = await import("../shared/lang.js");
-  const { maskPiiText, restorePiiText } = await import("../shared/pii-guard.js");
-  const { parseGlossaryCsv, serializeGlossaryCsv, collectActiveGlossaryEntries } = await import("../shared/ai-experts.js");
-  const { mergeConfig } = await import("../shared/constants.js");
-  const { t } = await import("../shared/i18n.js");
-  const { PermitGate } = await import("../background/permit-gate.js");
-  const { supportsLanguagePair, buildAzureOpenAiUrl, renderBodyTemplate } = await import("../background/mt-providers.js");
-  const { decryptSecret, encryptConfigSecrets, hasEncryptedSecrets } = await import("../background/crypto.js");
-  const { testTranslationService, translateTextsWithMeta } = await import("../background/providers.js");
-  const { renderTranslatedIntoFragment, decodeHtmlEntitiesText, isExcludedElement } = await import("../content/dom-walker.js");
+  const { GENERAL_RULE, isSafeRuleAttribute, matchUrlPattern, validateSiteRules } = await import("../shared/site-rules.ts");
+  const { isSameLang, normalizeLang, detectLang } = await import("../shared/lang.ts");
+  const { maskPiiText, restorePiiText } = await import("../shared/pii-guard.ts");
+  const { parseGlossaryCsv, serializeGlossaryCsv, collectActiveGlossaryEntries } = await import("../shared/ai-experts.ts");
+  const { mergeConfig } = await import("../shared/constants.ts");
+  const { t } = await import("../shared/i18n.ts");
+  const { PermitGate } = await import("../background/permit-gate.ts");
+  const { supportsLanguagePair, buildAzureOpenAiUrl, renderBodyTemplate } = await import("../background/mt-providers.ts");
+  const { decryptSecret, encryptConfigSecrets, hasEncryptedSecrets } = await import("../background/crypto.ts");
+  const { testTranslationService, translateTextsWithMeta } = await import("../background/providers.ts");
+  const { renderTranslatedIntoFragment, decodeHtmlEntitiesText, isExcludedElement } = await import("../content/dom-walker.ts");
 
   // 1) DNR static ruleset disabled & dead rules removed; SW registers extension-scoped session DNR rules
   const mf = JSON.parse(fs.readFileSync(path.join(ROOT, "manifest.json"), "utf8"));
@@ -3511,7 +3538,14 @@ console.log("34. Testing deep audit security, PermitGate, site-rules, lang/PII/C
   assert.equal(mf.web_accessible_resources[0].resources.includes("shared/ai-experts.js"), false);
   const dnrList = JSON.parse(fs.readFileSync(path.join(ROOT, "rules/local_llm_cors.json"), "utf8"));
   assert.equal(dnrList.length, 3, "Dead Volcengine CRX / DeepL JSONRPC DNR rules must be removed");
-  const swSrc = fs.readFileSync(path.join(ROOT, "background/service-worker.js"), "utf8");
+  const swSrc = [
+    "background/service-worker.ts",
+    "background/sw-dnr.ts",
+    "background/sw-config.ts",
+    "background/sw-rpc.ts",
+  ]
+    .map((p) => fs.readFileSync(path.join(ROOT, p), "utf8"))
+    .join("\n");
   assert.ok(swSrc.includes("initiatorDomains: [extId]"), "SW must scope dynamic/session DNR rules to extension ID");
   assert.ok(swSrc.includes("sanitizeConfigForContent"), "SW must strip secrets before sending config to content scripts");
   assert.ok(swSrc.includes("assertPrivilegedSender"), "SW must gate privileged admin RPCs");

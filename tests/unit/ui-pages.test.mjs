@@ -4,8 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { setUiLocaleOverride, t } from "../../shared/i18n.js";
-import { csvToArray, linesToArray } from "../../shared/ui-utils.js";
+import { setUiLocaleOverride, t } from "../../shared/i18n.ts";
+import { csvToArray, linesToArray } from "../../shared/ui-utils.ts";
 
 const SUPPORTED_UI_LOCALES = ["zh-CN", "zh-TW", "en", "ja"];
 
@@ -13,7 +13,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKSPACE = path.resolve(__dirname, "../..");
 
 describe("UI pages, i18n parity, shared tokens & accessibility", () => {
-  it("shared/ui-utils.js parses lines and CSV reliably", () => {
+  it("shared/ui-utils.ts parses lines and CSV reliably", () => {
     assert.deepEqual(linesToArray(" a \r\n\n b \n"), ["a", "b"]);
     assert.deepEqual(csvToArray("en, zh-CN，ja\nko"), ["en", "zh-CN", "ja", "ko"]);
   });
@@ -90,7 +90,7 @@ describe("UI pages, i18n parity, shared tokens & accessibility", () => {
     assert.match(optHtml, /id="pProjectId"/);
     assert.match(optHtml, /data-for="[^"]*custom-http[^"]*"[\s\S]{0,160}id="pTimeoutMs"/);
 
-    const backupJs = fs.readFileSync(path.join(WORKSPACE, "options/backup-ui.js"), "utf8");
+    const backupJs = fs.readFileSync(path.join(WORKSPACE, "options/backup-ui.ts"), "utf8");
     assert.match(backupJs, /preserveLocalSecrets/);
     assert.match(backupJs, /summarizeImportRisks/);
   });

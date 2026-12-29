@@ -126,12 +126,12 @@ function createChromeMock() {
   return { chrome, storageData, dnrCalls, badgeCalls, invokeRpc, openPort, tabRemovedListeners, tabUpdatedListeners };
 }
 
-describe("background/service-worker.js", async () => {
+describe("background/service-worker.ts", async () => {
   const mock = createChromeMock();
   globalThis.chrome = mock.chrome;
 
   // Import service-worker after installing chrome mock
-  await import("../../background/service-worker.js");
+  await import("../../background/service-worker.ts");
 
   const privilegedSender = {
     id: "ext-test-id",
@@ -208,6 +208,23 @@ describe("background/service-worker.js", async () => {
     const capSub = await mock.invokeRpc("captureVisibleTab", {}, subFrameSender);
     assert.equal(capSub.ok, false);
     assert.match(capSub.error, /top frame/i);
+
+    // Content script / iframe must NOT be allowed to open privileged fetchStream port
+    let fetchDisconnected = false;
+    const fakePort = mock.openPort("fetchStream", contentSender);
+    fakePort.onDisconnect.addListener(() => { fetchDisconnected = true; });
+    assert.equal(
+      (() => {
+        try { fakePort.postMessage({ type: "ping" }); return false; } catch { return true; }
+      })(),
+      true,
+      "Content sender fetchStream port must be disconnected immediately",
+    );
+    void fetchDisconnected;
+
+    // Sender without matching extension id must be rejected
+    const foreignRes = await mock.invokeRpc("getConfig", {}, { url: "https://evil.test/" });
+    assert.equal(foreignRes.ok, false);
   });
 
   it("supports preserveLocalSecrets on importEncryptedConfig and clears edit overrides on clearCache", async () => {

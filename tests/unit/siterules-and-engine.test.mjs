@@ -6,12 +6,12 @@ import {
   matchUrlPattern,
   resolveMergedSiteRule,
   validateSiteRules,
-} from "../../shared/site-rules.js";
-import { collectActiveGlossaryEntries } from "../../shared/ai-experts.js";
-import { computeTranslationVariant } from "../../background/providers.js";
-import { mergeConfig } from "../../shared/constants.js";
-import { debugLog } from "../../shared/debug.js";
-import { detectHostColorScheme, StyleManager } from "../../content/style-manager.js";
+} from "../../shared/site-rules.ts";
+import { collectActiveGlossaryEntries } from "../../shared/ai-experts.ts";
+import { computeTranslationVariant } from "../../background/providers.ts";
+import { mergeConfig } from "../../shared/constants.ts";
+import { debugLog } from "../../shared/debug.ts";
+import { detectHostColorScheme, StyleManager } from "../../content/style-manager.ts";
 import {
   buildEditOverrideKey,
   clearAllEditOverrides,
@@ -19,17 +19,17 @@ import {
   loadEditOverrideSync,
   preloadEditOverrides,
   saveEditOverride,
-} from "../../content/edit-store.js";
+} from "../../content/edit-store.ts";
 import {
   collectTranslatableElements,
   collectTranslatableElementsAsync,
   diagnoseElement,
   expandBrSegmentsIfNeeded,
   generateRuleSelector,
-} from "../../content/dom-walker.js";
-import { applyInPlaceTextReplacement } from "../../content/inplace-mapper.js";
-import { clearClampTargets } from "../../content/layout-unlocker.js";
-import { RULE_PICKER_HOST_ID, RulePicker } from "../../content/rule-picker.js";
+} from "../../content/dom-walker.ts";
+import { applyInPlaceTextReplacement } from "../../content/inplace-mapper.ts";
+import { clearClampTargets } from "../../content/layout-unlocker.ts";
+import { RULE_PICKER_HOST_ID, RulePicker } from "../../content/rule-picker.ts";
 
 describe("SiteRule runtime closure, StyleManager, edit-store, and engine guards", () => {
   it("cleaned builtin rule corpus passes strict validation with 0 errors, 0 warnings, and 0 excluded domains", () => {

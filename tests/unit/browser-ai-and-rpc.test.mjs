@@ -1,10 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-import { translateWithChromeAI } from "../../background/browser-translator.js";
-import { rpc, sendTabMessage } from "../../shared/rpc.js";
+import { translateWithChromeAI } from "../../background/browser-translator.ts";
+import { rpc, sendTabMessage } from "../../shared/rpc.ts";
 
-describe("background/browser-translator.js & shared/rpc.js", () => {
+describe("background/browser-translator.js & shared/rpc.ts", () => {
   it("translateWithChromeAI translates per-item with LanguageDetector and honors abort signal", async () => {
     const prevTranslator = globalThis.Translator;
     const prevDetector = globalThis.LanguageDetector;
@@ -46,7 +46,7 @@ describe("background/browser-translator.js & shared/rpc.js", () => {
     }
   });
 
-  it("shared/rpc.js wraps runtime/tab errors cleanly and enforces timeouts", async () => {
+  it("shared/rpc.ts wraps runtime/tab errors cleanly and enforces timeouts", async () => {
     const prevChrome = globalThis.chrome;
     try {
       globalThis.chrome = {
