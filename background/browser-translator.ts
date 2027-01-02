@@ -98,7 +98,13 @@ export async function detectLanguageOnDevice(text: string, signal: AbortSignal |
       const e = err as TimeoutError | null;
       if (signal?.aborted || e?.name === "AbortError") throw err;
       // Only mark permanently unavailable on non-timeout errors (downloads may take >800ms initially)
-      if (!e?.isTimeout) detectorUnavailable = true;
+      if (!e?.isTimeout) {
+        detectorUnavailable = true;
+        if (cachedDetector) {
+          try { cachedDetector.destroy?.(); } catch {}
+          cachedDetector = null;
+        }
+      }
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -116,12 +122,42 @@ export async function detectLanguageOnDevice(text: string, signal: AbortSignal |
     }
   }
 
-  // Lightweight script heuristic fallback
-  if (/[\u4e00-\u9fff]/.test(sample)) return "zh";
+  // Lightweight script heuristic fallback (check Kana before Han so Japanese with Kanji isn't classified as Chinese)
   if (/[\u3040-\u30ff]/.test(sample)) return "ja";
   if (/[\uac00-\ud7af]/.test(sample)) return "ko";
+  if (/[\u4e00-\u9fff]/.test(sample)) return "zh";
   if (/[\u0400-\u04ff]/.test(sample)) return "ru";
   return "en";
+}
+
+const activeUsageCounts = new WeakMap<ChromeTranslatorInstance, number>();
+const pendingDestroy = new WeakSet<ChromeTranslatorInstance>();
+
+function markUseStart(inst: ChromeTranslatorInstance): void {
+  activeUsageCounts.set(inst, (activeUsageCounts.get(inst) || 0) + 1);
+}
+
+function safeDestroyOrDefer(inst: ChromeTranslatorInstance | undefined): void {
+  if (!inst) return;
+  const active = activeUsageCounts.get(inst) || 0;
+  if (active > 0) {
+    pendingDestroy.add(inst);
+    return;
+  }
+  try { inst.destroy?.(); } catch {}
+}
+
+function markUseEnd(inst: ChromeTranslatorInstance): void {
+  const next = Math.max(0, (activeUsageCounts.get(inst) || 1) - 1);
+  if (next === 0) {
+    activeUsageCounts.delete(inst);
+    if (pendingDestroy.has(inst)) {
+      pendingDestroy.delete(inst);
+      try { inst.destroy?.(); } catch {}
+    }
+  } else {
+    activeUsageCounts.set(inst, next);
+  }
 }
 
 async function getOrCreateTranslator(sourceLanguage: string, targetLanguage: string): Promise<ChromeTranslatorInstance> {
@@ -148,13 +184,21 @@ async function getOrCreateTranslator(sourceLanguage: string, targetLanguage: str
         throw new Error(`Chrome 内置 AI 不支持语种对 ${sourceLanguage} -> ${targetLanguage}`);
       }
     }
-    const inst = await translatorApi.create({ sourceLanguage, targetLanguage });
+    let createTimer: ReturnType<typeof setTimeout> | null = null;
+    const inst = await Promise.race([
+      translatorApi.create({ sourceLanguage, targetLanguage }),
+      new Promise<never>((_, reject) => {
+        createTimer = setTimeout(() => reject(new Error("Chrome 内置 Translator 初始化超时")), 30_000);
+      }),
+    ]).finally(() => {
+      if (createTimer) clearTimeout(createTimer);
+    });
     if (translatorPool.size >= MAX_POOL_SIZE) {
       const oldestKey = translatorPool.keys().next().value;
       if (oldestKey !== undefined) {
         const oldest = translatorPool.get(oldestKey);
         translatorPool.delete(oldestKey);
-        try { oldest?.destroy?.(); } catch {}
+        safeDestroyOrDefer(oldest);
       }
     }
     translatorPool.set(key, inst);
@@ -192,13 +236,18 @@ export async function translateWithChromeAI(
     }
     const key = `${sourceLanguage}->${targetLanguage}`;
     const instance = await raceWithAbort(getOrCreateTranslator(sourceLanguage, targetLanguage), signal);
+    markUseStart(instance);
     try {
-      results.push(await raceWithAbort(instance.translate(text), signal));
+      results.push(await raceWithAbort(instance.translate(text, signal ? { signal } : undefined), signal));
     } catch (err) {
       if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) throw err;
-      translatorPool.delete(key);
-      try { instance?.destroy?.(); } catch {}
+      if (translatorPool.get(key) === instance) {
+        translatorPool.delete(key);
+      }
+      safeDestroyOrDefer(instance);
       throw err;
+    } finally {
+      markUseEnd(instance);
     }
   }
   return results;

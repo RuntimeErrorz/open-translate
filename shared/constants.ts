@@ -14,6 +14,7 @@ import {
   mergeSiteRules,
   resolveEffectiveTranslationArea,
   resolveMergedSiteRule,
+  resolveMergedSiteRuleWithTrace,
   validateSiteRules,
 } from "./site-rules-core.ts";
 
@@ -28,6 +29,7 @@ export {
   mergeSiteRules,
   resolveEffectiveTranslationArea,
   resolveMergedSiteRule,
+  resolveMergedSiteRuleWithTrace,
   validateSiteRules,
 };
 
@@ -231,6 +233,7 @@ export const DEFAULT_CONFIG: OpenTranslateConfig = {
   showFloatingBall: true,
   floatBallPosition: "right", // "right" | "left"
   floatBallTransparency: 30,
+  floatBallTopPct: 68,
   floatBallBlockUrls: [],
   sidePanelHistoryLimit: 20,
 
@@ -670,7 +673,14 @@ export const SITE_RULES = CURATED_HAND_TUNED_RULES;
 
 export function resolveSceneProviderId(config: Partial<OpenTranslateConfig> | null | undefined, scene: SceneName | string = "webpage"): string {
   const assigned = config?.sceneServices?.[scene as SceneName];
-  if (assigned && assigned !== "inherit" && config?.providers?.[assigned]) {
+  if (
+    typeof assigned === "string" &&
+    assigned &&
+    assigned !== "inherit" &&
+    config?.providers &&
+    Object.prototype.hasOwnProperty.call(config.providers, assigned) &&
+    config.providers[assigned]
+  ) {
     return assigned;
   }
   return config?.activeProvider || "google-free";
@@ -704,8 +714,22 @@ export function mergeConfig(stored?: Record<string, unknown> | Partial<OpenTrans
   const merged: OpenTranslateConfig = { ...base };
   for (const [k, v] of Object.entries(safeStored)) {
     if (v === undefined) continue;
-    if (Array.isArray(base[k]) && !Array.isArray(v)) continue;
+    const baseVal = base[k];
+    if (Array.isArray(baseVal)) {
+      if (!Array.isArray(v)) continue;
+    } else if (baseVal !== undefined && baseVal !== null) {
+      if (v === null) continue;
+      if (typeof baseVal === "boolean" && typeof v !== "boolean") continue;
+      if (typeof baseVal === "number" && (typeof v !== "number" || !Number.isFinite(v))) continue;
+      if (typeof baseVal === "string" && typeof v !== "string") continue;
+    }
     merged[k] = v;
+  }
+  if (merged.translationMode !== "dual" && merged.translationMode !== "translation") {
+    merged.translationMode = base.translationMode;
+  }
+  if (merged.translationArea !== "all" && merged.translationArea !== "main") {
+    merged.translationArea = base.translationArea;
   }
 
   // Migrate legacy sidebar input toggle (which wrote enableTripleSpaceInput=false before enableInputTranslation existed)
@@ -714,25 +738,34 @@ export function mergeConfig(stored?: Record<string, unknown> | Partial<OpenTrans
   }
 
   // Sync legacy selectionMode <-> selectionTriggerMode cleanly
-  if (safeStored.selectionMode && !safeStored.selectionTriggerMode) {
-    merged.selectionTriggerMode =
-      safeStored.selectionMode === "icon" ? "icon-click" : safeStored.selectionMode;
-  } else if (safeStored.selectionTriggerMode) {
+  const storedSelMode = typeof safeStored.selectionMode === "string" ? safeStored.selectionMode : "";
+  const storedSelTrigger = typeof safeStored.selectionTriggerMode === "string" ? safeStored.selectionTriggerMode : "";
+  if (storedSelMode && !storedSelTrigger) {
+    merged.selectionTriggerMode = storedSelMode === "icon" ? "icon-click" : storedSelMode;
+  } else if (storedSelTrigger) {
     merged.selectionMode =
-      safeStored.selectionTriggerMode === "icon-hover" || safeStored.selectionTriggerMode === "icon-click"
+      storedSelTrigger === "icon-hover" || storedSelTrigger === "icon-click"
         ? "icon"
-        : safeStored.selectionTriggerMode;
+        : storedSelTrigger;
   }
 
-  merged.localShortcuts = { ...DEFAULT_LOCAL_SHORTCUTS, ...stripUnsafeKeys(safeStored.localShortcuts) };
-  merged.sceneServices = { ...base.sceneServices, ...stripUnsafeKeys(safeStored.sceneServices) } as OpenTranslateConfig["sceneServices"];
+  const cleanStringRecord = (raw: unknown): Record<string, string> => {
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(stripUnsafeKeys(raw))) {
+      if (typeof v === "string") out[k] = v;
+    }
+    return out;
+  };
+
+  merged.localShortcuts = { ...DEFAULT_LOCAL_SHORTCUTS, ...cleanStringRecord(safeStored.localShortcuts) };
+  merged.sceneServices = { ...base.sceneServices, ...cleanStringRecord(safeStored.sceneServices) } as OpenTranslateConfig["sceneServices"];
   merged.aiRefined = { ...base.aiRefined, ...stripUnsafeKeys(safeStored.aiRefined) } as OpenTranslateConfig["aiRefined"];
   merged.builtinGlossaryEnabled = { ...stripUnsafeKeys(safeStored.builtinGlossaryEnabled) } as Record<string, boolean>;
   merged.remoteRules = { ...base.remoteRules, ...stripUnsafeKeys(safeStored.remoteRules) } as OpenTranslateConfig["remoteRules"];
-  merged.selectionVoices = { ...stripUnsafeKeys(safeStored.selectionVoices) };
-  merged.translationModeUrlPattern = { ...stripUnsafeKeys(safeStored.translationModeUrlPattern) };
-  merged.translationModeLanguagePattern = { ...stripUnsafeKeys(safeStored.translationModeLanguagePattern) };
-  merged.translationThemePatterns = { ...stripUnsafeKeys(safeStored.translationThemePatterns) };
+  merged.selectionVoices = cleanStringRecord(safeStored.selectionVoices);
+  merged.translationModeUrlPattern = cleanStringRecord(safeStored.translationModeUrlPattern);
+  merged.translationModeLanguagePattern = cleanStringRecord(safeStored.translationModeLanguagePattern);
+  merged.translationThemePatterns = cleanStringRecord(safeStored.translationThemePatterns);
 
   const storedProviders = stripUnsafeKeys(safeStored.providers);
   merged.providers = {};
@@ -740,7 +773,8 @@ export function mergeConfig(stored?: Record<string, unknown> | Partial<OpenTrans
     const cleanProv = stripUnsafeKeys(storedProviders[id]);
     const nextProv: ProviderConfig = { ...def };
     for (const [pk, pv] of Object.entries(cleanProv)) {
-      if (pv === undefined) continue;
+      if (pv === undefined || pv === null) continue;
+      if (pk === "type" && (typeof pv !== "string" || !pv.trim())) continue;
       if (Array.isArray(def[pk]) && !Array.isArray(pv)) continue;
       nextProv[pk] = pv;
     }

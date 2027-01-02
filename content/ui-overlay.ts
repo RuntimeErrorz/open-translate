@@ -9,8 +9,6 @@ import { t } from "../shared/i18n.ts";
 import type { TranslationArea, TranslationMode } from "../shared/types.ts";
 import { createShadowHost, escapeAttr } from "./ui-utils.ts";
 
-const POS_STORAGE_KEY = "bf_float_ball_top_pct";
-
 export interface UiOverlayCallbacks {
   onToggleTranslate?: () => void;
   onToggleMode?: () => void;
@@ -20,6 +18,7 @@ export interface UiOverlayCallbacks {
   onScreenshotArea?: () => void;
   onOpenSidePanel?: () => void;
   onHideOnSite?: () => void | Promise<void>;
+  onTopPctChange?: (pct: number) => void;
 }
 
 export interface UiOverlayState {
@@ -52,6 +51,7 @@ export class UiOverlay {
     onScreenshotArea,
     onOpenSidePanel,
     onHideOnSite,
+    onTopPctChange,
   }: UiOverlayCallbacks) {
     this.callbacks = {
       onToggleTranslate,
@@ -62,6 +62,7 @@ export class UiOverlay {
       onScreenshotArea,
       onOpenSidePanel,
       onHideOnSite,
+      onTopPctChange,
     };
     this.host = null;
     this.shadow = null;
@@ -81,25 +82,14 @@ export class UiOverlay {
     return (pct / 100) * vh < 230;
   }
 
-  mount(showBall = true, transparencyPct: number | string = 30, position = "right"): void {
+  mount(showBall = true, transparencyPct: number | string = 30, position = "right", topPct = 68): void {
     if (this.host || window !== window.top) return;
     const parsedT = Number(transparencyPct);
     const pctVal = Number.isFinite(parsedT) ? parsedT : 30;
     const idleOpacity = Math.max(0.2, Math.min(1, 1 - pctVal / 100));
 
-    const savedTop = 68;
-    let userDragged = false;
-    // Cross-origin synced position from chrome.storage.local (never touches host-page localStorage)
-    if (typeof chrome !== "undefined" && chrome.storage?.local) {
-      chrome.storage.local.get(POS_STORAGE_KEY).then((data) => {
-        if (userDragged) return;
-        const synced = Number(data?.[POS_STORAGE_KEY]);
-        if (Number.isFinite(synced) && synced >= 10 && synced <= 90 && this.ballWrap) {
-          this.ballWrap.style.top = `clamp(24px, ${synced}%, calc(100vh - 24px))`;
-          this.ballWrap.classList.toggle("open-down", this._shouldOpenDown(synced));
-        }
-      }).catch(() => {});
-    }
+    const parsedTop = Number(topPct);
+    const savedTop = Number.isFinite(parsedTop) && parsedTop >= 10 && parsedTop <= 90 ? parsedTop : 68;
 
     const { host, shadow } = createShadowHost({ id: "bilingual-flow-shadow-host" });
     this.host = host;
@@ -310,7 +300,7 @@ export class UiOverlay {
 
     const persistTopPct = (pct: number): void => {
       const rounded = Math.round(pct);
-      try { chrome?.storage?.local?.set?.({ [POS_STORAGE_KEY]: rounded })?.catch?.(() => {}); } catch {}
+      try { this.callbacks.onTopPctChange?.(rounded); } catch {}
     };
 
     ballBtn.addEventListener("pointerdown", (ev: PointerEvent) => {
@@ -328,7 +318,6 @@ export class UiOverlay {
       if (!dragging || !window.innerHeight) return;
       if (Math.abs(ev.clientY - startY) > 4) moved = true;
       if (!moved) return;
-      userDragged = true;
       const pct = Math.max(10, Math.min(90, (ev.clientY / window.innerHeight) * 100));
       lastTopPct = pct;
       ballWrap.style.top = `clamp(24px, ${pct}%, calc(100vh - 24px))`;
@@ -351,7 +340,7 @@ export class UiOverlay {
     };
     ballBtn.addEventListener("pointerup", endDrag);
     ballBtn.addEventListener("pointercancel", endDrag);
-    ballBtn.addEventListener("lostpointercapture", () => { dragging = false; });
+    ballBtn.addEventListener("lostpointercapture", endDrag);
 
     ballBtn.addEventListener("click", () => {
       if (suppressNextClick) {
@@ -371,10 +360,15 @@ export class UiOverlay {
     document.documentElement.appendChild(this.host);
   }
 
-  setBallVisibility(show: boolean, transparencyPct?: number | string, position?: string): void {
+  setBallVisibility(show: boolean, transparencyPct?: number | string, position?: string, topPct?: number): void {
     if (this.ballWrap) {
       this.ballWrap.style.display = show ? "flex" : "none";
       if (position) this.ballWrap.classList.toggle("left", position === "left");
+      const parsedTop = Number(topPct);
+      if (topPct !== undefined && Number.isFinite(parsedTop) && parsedTop >= 10 && parsedTop <= 90) {
+        this.ballWrap.style.top = `clamp(24px, ${parsedTop}%, calc(100vh - 24px))`;
+        this.ballWrap.classList.toggle("open-down", this._shouldOpenDown(parsedTop));
+      }
     }
     if (this.ballBtn && transparencyPct !== undefined) {
       const parsedT = Number(transparencyPct);

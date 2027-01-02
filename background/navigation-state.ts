@@ -234,23 +234,26 @@ export class NavigationContinuityStore {
   onTabLoading(tabId: number | null | undefined): void {
     if (tabId == null) return;
     const prev = this.tabFrameStates.get(tabId);
+    let mutated = false;
     if (prev?.active === true && prev.url) {
+      const { articleContext: _ignored, ...lite } = prev;
       this.tabPendingContinuation.set(tabId, {
-        ...prev,
+        ...lite,
         savedAt: this.nowFn(),
       });
+      mutated = true;
     } else if (prev?.active === false) {
-      this.tabPendingContinuation.delete(tabId);
+      if (this.tabPendingContinuation.delete(tabId)) mutated = true;
     }
-    this.tabFrameStates.delete(tabId);
-    this._persist();
+    if (this.tabFrameStates.delete(tabId)) mutated = true;
+    if (mutated) this._persist();
   }
 
   onTabRemoved(tabId: number | null | undefined): void {
     if (tabId == null) return;
-    this.tabFrameStates.delete(tabId);
-    this.tabPendingContinuation.delete(tabId);
-    this._persist();
+    const removedState = this.tabFrameStates.delete(tabId);
+    const removedPending = this.tabPendingContinuation.delete(tabId);
+    if (removedState || removedPending) this._persist();
   }
 
   resolveContinuation({
@@ -286,13 +289,15 @@ export class NavigationContinuityStore {
     }
 
     if (navigationType === "reload") {
+      let cleared = Boolean(pending);
       if (
         this.lastTranslatedNav &&
         (this.lastTranslatedNav.tabId === tabId || stripHash(this.lastTranslatedNav.url) === stripHash(pageUrl))
       ) {
         this.lastTranslatedNav = null;
+        cleared = true;
       }
-      this._persist();
+      if (cleared) this._persist();
       return null;
     }
 

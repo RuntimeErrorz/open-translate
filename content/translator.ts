@@ -57,7 +57,7 @@ import {
   preloadEditOverrides,
   saveEditOverride as persistEditOverride,
 } from "./edit-store.ts";
-import { type InPlaceBackup, revertInPlaceTextReplacement } from "./inplace-mapper.ts";
+import type { InPlaceBackup } from "./inplace-mapper.ts";
 import {
   type BeforeAncestorMetric,
   clearClampTargets,
@@ -87,6 +87,7 @@ import {
   readLiveElementText,
   syncRecordStyleAttrs,
 } from "./record-renderer.ts";
+import { RecordStore } from "./record-store.ts";
 import { StyleManager } from "./style-manager.ts";
 import { applyTermHighlightsToElement } from "./term-highlighter.ts";
 import type { PreLikeLine } from "./text-filters.ts";
@@ -162,6 +163,7 @@ export class PageTranslator implements TranslatorHost {
   cache: TranslationCache;
   dispatcher: BatchDispatcher;
   hydrator: MutationHydrator;
+  recordStore: RecordStore;
   lastWalkMs: number;
   lastWalkCount: number;
   skippedByPattern: number;
@@ -189,7 +191,6 @@ export class PageTranslator implements TranslatorHost {
   retranslateCounts: WeakMap<Element, { count: number; windowStart: number }>;
   _pendingUnlockQueue: PendingUnlockEntry[];
   _unlockMicrotaskQueued: boolean;
-  _lastPruneAt: number;
   generation: number;
   inFlightBatches: number;
   originalTitle: string | null;
@@ -235,6 +236,7 @@ export class PageTranslator implements TranslatorHost {
     this.cache = new TranslationCache();
     this.dispatcher = new BatchDispatcher();
     this.hydrator = new MutationHydrator();
+    this.recordStore = new RecordStore();
     this.lastWalkMs = 0;
     this.lastWalkCount = 0;
     this.skippedByPattern = 0;
@@ -246,10 +248,10 @@ export class PageTranslator implements TranslatorHost {
     this.spaRescanTimer = null;
     this._cancelWaitForSelectors = null;
     this.activePorts = this.dispatcher.activePorts;
-    this.trackedElements = new Set();
-    this.records = new Set();
-    this.recordByEl = new Map();
-    this.shadowRoots = new Set();
+    this.trackedElements = this.recordStore.trackedElements;
+    this.records = this.recordStore.records;
+    this.recordByEl = this.recordStore.recordByEl;
+    this.shadowRoots = this.recordStore.shadowRoots;
     this.elementCache = this.cache.elementCache;
     this.textCache = this.cache.textCache;
     this.plainTextCache = this.cache.plainTextCache;
@@ -262,7 +264,6 @@ export class PageTranslator implements TranslatorHost {
     this.retranslateCounts = new WeakMap();
     this._pendingUnlockQueue = [];
     this._unlockMicrotaskQueued = false;
-    this._lastPruneAt = 0;
     this.generation = 0;
     this.inFlightBatches = 0;
     this.originalTitle = null;
@@ -838,6 +839,8 @@ export class PageTranslator implements TranslatorHost {
         onStats: (st) => {
           if (st?.skippedByPattern) skippedTotal += st.skippedByPattern;
         },
+        isAborted: () => gen !== this.generation || !this.active,
+        onBeforeMutate: (el) => this._markPluginMutation(el),
         configuredPairs,
         enablePreLineTranslation: activeCfg.enablePreLineTranslation !== false,
         lineBreakMaxTextCount: activeCfg.lineBreakMaxTextCount || 0,
@@ -863,6 +866,7 @@ export class PageTranslator implements TranslatorHost {
         .map((el) => (el.textContent || "").trim())
         .filter((s) => s.length >= 20);
       if (excerpts.length) {
+        let stage1Timer: ReturnType<typeof setTimeout> | null = null;
         const ctx = (await Promise.race([
           this.rpcCall("analyzeArticleContext", {
             title: document.title || "",
@@ -870,8 +874,12 @@ export class PageTranslator implements TranslatorHost {
             to: activeCfg.targetLanguage,
             pageUrl: location.href,
           }).catch(() => null),
-          new Promise<null>((r) => setTimeout(() => r(null), 2500)),
-        ])) as ArticleContext | null;
+          new Promise<null>((r) => {
+            stage1Timer = setTimeout(() => r(null), 2500);
+          }),
+        ]).finally(() => {
+          if (stage1Timer !== null) clearTimeout(stage1Timer);
+        })) as ArticleContext | null;
         if (gen !== this.generation || !this.active) return;
         if (ctx) {
           this.articleContext = ctx;
@@ -899,8 +907,12 @@ export class PageTranslator implements TranslatorHost {
     this.immediateMode = true;
     const eligible: Element[] = [];
     for (const el of elements) {
-      if (!el?.isConnected || this._hasActiveRelation(el)) continue;
-      el.removeAttribute(QUEUED_ATTR);
+      if (!el?.isConnected) continue;
+      // Remove QUEUED_ATTR BEFORE _hasActiveRelation(el), otherwise queued offscreen elements
+      // from lazy mode are rejected by hasTranslationBoundaryAncestor(el) checking QUEUED_ATTR on el itself!
+      const wasQueued = el.hasAttribute(QUEUED_ATTR);
+      if (wasQueued) el.removeAttribute(QUEUED_ATTR);
+      if (this._hasActiveRelation(el)) continue;
       this.io?.unobserve(el);
       eligible.push(el);
     }
@@ -927,6 +939,8 @@ export class PageTranslator implements TranslatorHost {
         {
           translationArea: area,
           onShadowRoot: (sr) => this._registerShadowRoot(sr),
+          isAborted: () => gen !== this.generation || !this.active,
+          onBeforeMutate: (el) => this._markPluginMutation(el),
           configuredPairs,
           enablePreLineTranslation: cfg.enablePreLineTranslation !== false,
           lineBreakMaxTextCount: cfg.lineBreakMaxTextCount || 0,
@@ -1070,12 +1084,14 @@ export class PageTranslator implements TranslatorHost {
 
   setTheme(theme: string): void {
     if (this.config) this.config.theme = theme;
+    if (!this.active && this.records.size === 0) return;
     document.documentElement.setAttribute("data-bf-theme", theme || "default");
     this._syncAllRecordStyleAttrs();
   }
 
   setMask(enabled: boolean): void {
     if (this.config) this.config.translationMask = Boolean(enabled);
+    if (!this.active && this.records.size === 0) return;
     if (enabled) document.documentElement.setAttribute("data-bf-mask", "1");
     else document.documentElement.removeAttribute("data-bf-mask");
     this._syncAllRecordStyleAttrs();
@@ -1099,7 +1115,7 @@ export class PageTranslator implements TranslatorHost {
     if (!el?.isConnected) return;
     const rn = el.getRootNode?.() as ShadowRoot | Document | undefined;
     if (rn && "host" in rn && rn.host && rn !== (document as unknown)) {
-      this._registerShadowRoot(rn);
+      this._registerShadowRoot(rn, true);
     }
     this.styleManager.applyDocumentPolarity(document);
     document.documentElement.setAttribute("data-bf-theme", this._effectiveTheme(config, this.siteRule));
@@ -1114,7 +1130,8 @@ export class PageTranslator implements TranslatorHost {
     this._enqueueElement(el, true, "dual", scene);
   }
 
-  _registerShadowRoot(sr: ShadowRoot): void {
+  _registerShadowRoot(sr: ShadowRoot, allowInactive = false): void {
+    if (!allowInactive && !this.active) return;
     if (this.shadowRoots.has(sr)) return;
     this.shadowRoots.add(sr);
     this.ensureStyles(sr);
@@ -1186,53 +1203,26 @@ export class PageTranslator implements TranslatorHost {
     return readLiveElementText(el);
   }
 
+  _recordStoreContext() {
+    return {
+      markPluginMutation: (el: Node | object | null | undefined) => this._markPluginMutation(el),
+      io: this.io,
+      deferredIo: this.deferredIo,
+      resizeObserver: this.resizeObserver,
+      observedResizeTargets: this._observedResizeTargets,
+      pendingResizeRecs: this._pendingResizeRecs,
+      elementCache: this.elementCache,
+    };
+  }
+
   _teardownRecord(
     rec: TranslationRecord | null | undefined,
     { preserveHostMutations = false, removeFromTracking = false }: { preserveHostMutations?: boolean; removeFromTracking?: boolean } = {},
   ): void {
-    if (!rec) return;
-    if (rec.el) {
-      this._markPluginMutation(rec.el);
-      this.resizeObserver?.unobserve?.(rec.el);
-      this.deferredIo?.unobserve?.(rec.el);
-      this._observedResizeTargets.delete(rec.el);
-    }
-    if (rec.undoHighlights) {
-      rec.undoHighlights();
-      rec.undoHighlights = null;
-    }
-    if (rec.preFormattedAdded && rec.el?.classList) {
-      rec.el.classList.remove("bf-preformatted", "bf-preserve-whitespace");
-      rec.preFormattedAdded = false;
-    }
-    if (rec.inPlaceBackup) {
-      revertInPlaceTextReplacement(rec.el, rec.inPlaceBackup, { preserveHostMutations });
-      rec.inPlaceBackup = null;
-    }
-    if (rec.wrapper?.isConnected) {
-      rec.wrapper.remove();
-    }
-    rec.wrapper = null;
-    this._clearClampTargets(rec);
-    if (rec.el?.isConnected) {
-      rec.el.removeAttribute(WALKED_ATTR);
-      rec.el.removeAttribute(QUEUED_ATTR);
-      rec.el.removeAttribute(TRANSLATED_ATTR);
-      rec.el.removeAttribute("data-bf-translation-only");
-      rec.el.removeAttribute("data-bf-editing");
-      rec.el.removeAttribute("data-bf-theme");
-      rec.el.removeAttribute("data-bf-position");
-      rec.el.removeAttribute("data-bf-mask");
-    }
-    if (removeFromTracking) {
-      this.records.delete(rec);
-      if (rec.el) {
-        this.io?.unobserve?.(rec.el);
-        if (this.recordByEl.get(rec.el) === rec) this.recordByEl.delete(rec.el);
-        this.trackedElements.delete(rec.el);
-        this.elementCache.delete(rec.el);
-      }
-    }
+    this.recordStore.teardownRecord(rec, this._recordStoreContext(), {
+      preserveHostMutations,
+      removeFromTracking,
+    });
   }
 
   _detachStaleRecord(rec: TranslationRecord): void {
@@ -1244,35 +1234,13 @@ export class PageTranslator implements TranslatorHost {
   }
 
   _pruneDisconnectedRecords(force = false): void {
-    const now = Date.now();
-    const aboveThreshold =
-      this.records.size >= 300 || this.trackedElements.size >= 500 || this.shadowRoots.size >= 50;
-    if (!force && (!aboveThreshold || now - this._lastPruneAt < 5000)) return;
-    this._lastPruneAt = now;
-    for (const rec of Array.from(this.records)) {
-      if (!rec.el?.isConnected) {
-        this.resizeObserver?.unobserve?.(rec.el);
-        this.deferredIo?.unobserve?.(rec.el);
-        this.io?.unobserve?.(rec.el);
-        this._observedResizeTargets.delete(rec.el);
-        this.records.delete(rec);
-        if (this.recordByEl.get(rec.el) === rec) this.recordByEl.delete(rec.el);
-        this.trackedElements.delete(rec.el);
-      }
-    }
-    for (const el of Array.from(this.trackedElements)) {
-      if (!el?.isConnected) {
-        this.io?.unobserve?.(el);
-        this.trackedElements.delete(el);
-      }
-    }
-    if (force && this.pendingQueue.length) {
-      this.pendingQueue = this.pendingQueue.filter((rec) => rec?.el?.isConnected);
-    }
-    if (this.shadowRoots.size) {
-      for (const sr of Array.from(this.shadowRoots)) {
-        if (sr?.host && !sr.host.isConnected) this.shadowRoots.delete(sr);
-      }
+    const nextQueue = this.recordStore.pruneDisconnected(
+      this._recordStoreContext(),
+      this.pendingQueue,
+      force,
+    );
+    if (nextQueue !== this.pendingQueue) {
+      this.pendingQueue = nextQueue;
     }
     this.styleManager.pruneDisconnectedBackups();
   }
@@ -1370,6 +1338,9 @@ export class PageTranslator implements TranslatorHost {
         translationArea: area,
         onShadowRoot: (sr) => this._registerShadowRoot(sr),
         onHiddenSkipped: (el) => this.hiddenSkippedElements.add(el),
+        isAborted: () => !this.active || gen !== this.generation,
+        onBeforeMutate: (el) => this._markPluginMutation(el),
+        strictSelectors: area === "main" && Boolean(this.siteRule?.selectors?.length),
         configuredPairs,
         enablePreLineTranslation: this.config?.enablePreLineTranslation !== false,
         lineBreakMaxTextCount: this.config?.lineBreakMaxTextCount || 0,
@@ -1691,6 +1662,12 @@ export class PageTranslator implements TranslatorHost {
     { immediate = false, forcedMode = null, scene = "webpage" }: { immediate?: boolean; forcedMode?: TranslationMode | null; scene?: SceneName | string } = {},
   ): void {
     if (!elements?.length) return;
+    // Batch-clear QUEUED_ATTR in a single write pass BEFORE read-only Phase 1 (eliminates interleaved read/write layout thrashing)
+    for (const el of elements) {
+      if (el?.isConnected && el.hasAttribute(QUEUED_ATTR)) {
+        el.removeAttribute(QUEUED_ATTR);
+      }
+    }
     // Phase 1: pure read-only preparation with shared WeakMap style cache
     const prepared: Array<{ mode: TranslationMode; rec: TranslationRecord }> = [];
     const seenInBatch = new Set<Element>();
@@ -1698,7 +1675,6 @@ export class PageTranslator implements TranslatorHost {
     withStyleCache(() => {
       for (const el of elements) {
         if (!el?.isConnected) continue;
-        el.removeAttribute(QUEUED_ATTR);
         const item = this._prepareRecord(el, forcedMode, scene, seenInBatch, prepareStyleCache);
         if (item) prepared.push(item);
       }

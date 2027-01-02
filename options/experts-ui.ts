@@ -142,18 +142,20 @@ export function createExpertsController({ getConfig, setConfig, populateSelect, 
     }
     builtinList.querySelectorAll<HTMLInputElement>("[data-bg-id]").forEach((cb) => {
       cb.addEventListener("change", async () => {
+        const desired = cb.checked;
         try {
           const cfg = getConfig();
           const bgId = cb.dataset.bgId;
           if (!bgId) return;
           const nextMap: Record<string, boolean> = {
             ...(cfg.builtinGlossaryEnabled || {}),
-            [bgId]: cb.checked,
+            [bgId]: desired,
           };
           const saved = await rpc<OpenTranslateConfig>("saveConfig", { builtinGlossaryEnabled: nextMap });
           setConfig(saved);
           flashStatus("术语库状态已更新");
         } catch (err: unknown) {
+          cb.checked = !desired;
           flashStatus(`保存失败：${errMsg(err)}`, true);
         }
       });
@@ -220,17 +222,19 @@ export function createExpertsController({ getConfig, setConfig, populateSelect, 
 
     customList.querySelectorAll<HTMLInputElement>("[data-cg-toggle]").forEach((cb) => {
       cb.addEventListener("change", async () => {
+        const desired = cb.checked;
         try {
           const key = cb.dataset.cgToggle;
           if (!key) return;
           const { glossaries } = buildUnifiedGlossaries(getConfig());
           const target = findByKey(glossaries, key);
           if (!target) return;
-          target.enabled = cb.checked;
+          target.enabled = desired;
           const saved = await rpc<OpenTranslateConfig>("saveConfig", { glossaries, glossary: [] });
           setConfig(saved);
           flashStatus("术语库状态已保存");
         } catch (err: unknown) {
+          cb.checked = !desired;
           flashStatus(`保存失败：${errMsg(err)}`, true);
         }
       });
@@ -268,13 +272,16 @@ export function createExpertsController({ getConfig, setConfig, populateSelect, 
   }
 
   function bindEvents(): void {
-    $btn("addExpertBtn").addEventListener("click", async () => {
+    const addExpertBtn = $btn("addExpertBtn");
+    addExpertBtn.addEventListener("click", async () => {
+      if (addExpertBtn.disabled) return;
       const name = $input("newExpertName").value.trim();
       const prompt = $textarea("newExpertPrompt").value.trim();
       if (!name || !prompt) {
         flashStatus("请填写专家名称与 System Prompt", true);
         return;
       }
+      addExpertBtn.disabled = true;
       try {
         const cfg = getConfig();
         const exp: AiExpert = {
@@ -294,16 +301,21 @@ export function createExpertsController({ getConfig, setConfig, populateSelect, 
         flashStatus("✓ 自定义 AI 专家已添加");
       } catch (err: unknown) {
         flashStatus(`添加失败：${errMsg(err)}`, true);
+      } finally {
+        addExpertBtn.disabled = false;
       }
     });
 
-    $btn("addGlossaryBtn").addEventListener("click", async () => {
+    const addGlossaryBtn = $btn("addGlossaryBtn");
+    addGlossaryBtn.addEventListener("click", async () => {
+      if (addGlossaryBtn.disabled) return;
       const name = $input("newGlossaryName").value.trim();
       const entries = parseGlossaryCsv($textarea("newGlossaryCsv").value);
       if (!name || !entries.length) {
         flashStatus("请填写术语库名称和至少一条有效词条", true);
         return;
       }
+      addGlossaryBtn.disabled = true;
       try {
         const { glossaries } = buildUnifiedGlossaries(getConfig());
         const g: NamedGlossary = {
@@ -322,6 +334,8 @@ export function createExpertsController({ getConfig, setConfig, populateSelect, 
         flashStatus(`✓ 已保存术语库（${entries.length} 条）`);
       } catch (err: unknown) {
         flashStatus(`保存失败：${errMsg(err)}`, true);
+      } finally {
+        addGlossaryBtn.disabled = false;
       }
     });
 
@@ -330,9 +344,16 @@ export function createExpertsController({ getConfig, setConfig, populateSelect, 
     csvFile.addEventListener("change", async () => {
       const f = csvFile.files?.[0];
       if (!f) return;
+      if (f.size > 5 * 1024 * 1024) {
+        flashStatus("CSV 文件超过 5 MB 限制", true);
+        csvFile.value = "";
+        return;
+      }
       try {
         $input("newGlossaryName").value = f.name.replace(/\.[^.]+$/, "");
         $textarea("newGlossaryCsv").value = await f.text();
+      } catch (err: unknown) {
+        flashStatus(`读取 CSV 失败：${errMsg(err)}`, true);
       } finally {
         csvFile.value = "";
       }

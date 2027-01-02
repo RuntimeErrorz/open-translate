@@ -166,6 +166,7 @@ export class BatchDispatcher {
     if (current.length) batches.push(current);
 
     if (host.immediateMode) {
+      const flushGen = host.generation;
       const conc = Math.max(1, Math.min(8, Number(host.config?.immediateConcurrency) || 4));
       let idx = 0;
       host.inFlightBatches += 1;
@@ -173,15 +174,18 @@ export class BatchDispatcher {
       try {
         const workers = Array.from({ length: Math.min(conc, batches.length) }, async () => {
           while (idx < batches.length) {
+            if (flushGen !== host.generation) return;
             const b = batches[idx++];
             if (b) await this.dispatchBatch(host, b);
           }
         });
         await Promise.all(workers);
       } finally {
-        host.inFlightBatches = Math.max(0, host.inFlightBatches - 1);
-        if (host.inFlightBatches === 0) host.onLoadingChange(false);
-        host._notifyStats();
+        if (flushGen === host.generation) {
+          host.inFlightBatches = Math.max(0, host.inFlightBatches - 1);
+          if (host.inFlightBatches === 0) host.onLoadingChange(false);
+          host._notifyStats();
+        }
       }
       return;
     }
@@ -209,7 +213,7 @@ export class BatchDispatcher {
     plainRetries: TranslationRecord[],
     applyQueue: ApplyRecordItem[] | null = null,
   ): void {
-    if (!rec || rec.gen !== host.generation || !rec.el.isConnected) return;
+    if (!rec || rec.gen !== host.generation || !rec.el.isConnected || host.recordByEl.get(rec.el) !== rec) return;
     const translated = String(rawTranslated || "").trim();
 
     if (rec.wrapper?.isConnected) {
@@ -232,6 +236,7 @@ export class BatchDispatcher {
       const plainRec: TranslationRecord = {
         ...rec,
         text: plainText,
+        cacheKey: `${rec.cacheKey}::plain`,
         tagMap: [],
         retriedPlain: true,
       };
@@ -298,12 +303,18 @@ export class BatchDispatcher {
           pageContext: host.lightweightPageContext || null,
           siteRuleGlossaries,
         });
-        if (batchGen !== host.generation || !rec.el.isConnected) return;
+        if (batchGen !== host.generation || !rec.el.isConnected || host.recordByEl.get(rec.el) !== rec) return;
         if (rec.wrapper?.isConnected) {
+          host._markPluginMutation(rec.el);
           rec.wrapper.remove();
           rec.wrapper = null;
         }
         const joined = joinPreLikeTranslation(rec.preLines!, res?.translations || []);
+        if (!joined.trim() || normalizeCompare(joined) === normalizeCompare(rec.text)) {
+          rec.translated = joined || rec.text;
+          rec.hasError = false;
+          return;
+        }
         rec.translated = joined;
         rec.hasError = false;
         if (res?.providerId) host.activeProviderUsed = res.providerId;
@@ -312,8 +323,6 @@ export class BatchDispatcher {
         host._applyRecordMode(rec, rec.forcedMode || host._effectiveMode(host.config, host.siteRule));
         return;
       }
-
-      const currentMode = host._effectiveMode(host.config, host.siteRule);
 
       const res = await this.sendBatch(
         host,
@@ -330,18 +339,20 @@ export class BatchDispatcher {
           if (batchGen !== host.generation || idx < 0 || idx >= batch.length || streamedSet.has(idx)) return;
           streamedSet.add(idx);
           if (partialProviderId) host.activeProviderUsed = partialProviderId;
-          this.commitTranslatedItem(host, batch[idx], partialText, currentMode, plainRetries);
+          const liveMode = host._effectiveMode(host.config, host.siteRule);
+          this.commitTranslatedItem(host, batch[idx], partialText, liveMode, plainRetries);
           host._notifyStats();
         },
       );
       if (batchGen !== host.generation) return;
       if (res?.providerId) host.activeProviderUsed = res.providerId;
 
+      const liveMode = host._effectiveMode(host.config, host.siteRule);
       const translations = res?.translations || [];
       const applyQueue: ApplyRecordItem[] = [];
       batch.forEach((rec, idx) => {
         if (streamedSet.has(idx)) return;
-        this.commitTranslatedItem(host, rec, translations[idx], currentMode, plainRetries, applyQueue);
+        this.commitTranslatedItem(host, rec, translations[idx], liveMode, plainRetries, applyQueue);
       });
       if (applyQueue.length) {
         host._applyRecordsBatch(applyQueue);
@@ -377,7 +388,7 @@ export class BatchDispatcher {
       const msg = errObj?.message || localizedFallback("selection.failed", "翻译失败");
       const retryLabel = localizedFallback("translator.clickToRetry", "点击重试");
       batch.forEach((rec, idx) => {
-        if (!rec.el.isConnected) return;
+        if (!rec.el.isConnected || host.recordByEl.get(rec.el) !== rec) return;
         // Preserve already-committed partial translations streamed before an error occurred
         if (streamedSet.has(idx) || rec.translated) return;
         rec.hasError = true;
@@ -397,9 +408,10 @@ export class BatchDispatcher {
           ev.stopPropagation();
           ev.preventDefault();
           if (!rec.el?.isConnected || !rec.wrapper?.isConnected) return;
-          if (!host.active && !host.recordByEl.has(rec.el)) return;
+          if (host.recordByEl.get(rec.el) !== rec) return;
           rec.hasError = false;
           rec.gen = host.generation;
+          host._markPluginMutation(rec.el);
           rec.wrapper.classList.add("bf-loading-wrapper");
           rec.wrapper.textContent = "";
           const spinner = document.createElement("span");

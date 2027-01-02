@@ -30,9 +30,9 @@ interface TestServiceResult {
 
 export interface ProvidersControllerDeps {
   getConfig: () => OpenTranslateConfig;
-  setConfig: (c: OpenTranslateConfig) => void;
+  setConfig?: (c: OpenTranslateConfig) => void;
   flashStatus: (msg: string, isErr?: boolean) => void;
-  scheduleAutoSave: (immediate?: boolean, warningMsg?: string) => void;
+  scheduleAutoSave: (immediate?: boolean, warningMsg?: string, sectionId?: string | null) => void;
   saveAll: (extraWarning?: string, providerOverrides?: Record<string, ProviderConfig> | null) => Promise<void>;
 }
 
@@ -44,9 +44,11 @@ function isFieldVisibleForType(inputId: string, type: string): boolean {
   return allowed.includes(type);
 }
 
-export function createProvidersController({ getConfig, setConfig: _setConfig, flashStatus, scheduleAutoSave, saveAll }: ProvidersControllerDeps) {
+export function createProvidersController({ getConfig, flashStatus, scheduleAutoSave, saveAll }: ProvidersControllerDeps) {
   let currentEditProviderId: string | null = null;
   let oauthPollTimer: ReturnType<typeof setTimeout> | null = null;
+  let oauthReqGen = 0;
+  let testReqGen = 0;
 
   function updateDynamicProviderFields(type: string): void {
     document.querySelectorAll<HTMLElement>(".dyn-field").forEach((el) => {
@@ -66,13 +68,16 @@ export function createProvidersController({ getConfig, setConfig: _setConfig, fl
     const logoutBtn = $btn("oauthLogoutBtn");
     if (!textEl) return;
 
+    const myGen = ++oauthReqGen;
     const st = await rpc<OAuthStatusResult>("chatgptOauthStatus").catch(
       (err: unknown): OAuthStatusResult => ({ _rpcErr: errMsg(err) || "查询状态失败" }),
     );
-    // Stop polling if user switched away from chatgpt-oauth while RPC was in flight
-    if (currentEditProviderId !== "chatgpt-oauth") {
-      if (oauthPollTimer !== null) clearTimeout(oauthPollTimer);
-      oauthPollTimer = null;
+    // Stop polling if a newer request superseded this one or user switched away
+    if (myGen !== oauthReqGen || currentEditProviderId !== "chatgpt-oauth") {
+      if (currentEditProviderId !== "chatgpt-oauth" && oauthPollTimer !== null) {
+        clearTimeout(oauthPollTimer);
+        oauthPollTimer = null;
+      }
       return;
     }
 
@@ -220,7 +225,7 @@ export function createProvidersController({ getConfig, setConfig: _setConfig, fl
     }
     if (isFieldVisibleForType("pTimeoutMs", type)) {
       const toVal = Number($input("pTimeoutMs").value);
-      p.timeoutMs = Number.isFinite(toVal) && toVal >= 1000 ? Math.round(toVal) : 30000;
+      p.timeoutMs = Number.isFinite(toVal) && toVal >= 1000 ? Math.min(180000, Math.round(toVal)) : 30000;
     }
     if (isFieldVisibleForType("pHttpMethod", type)) {
       p.method = $select("pHttpMethod").value || "POST";
@@ -321,7 +326,7 @@ export function createProvidersController({ getConfig, setConfig: _setConfig, fl
       if (currentEditProviderId !== "chatgpt-oauth") return;
       if (models.length) {
         $input("pModel").value = models[0];
-        scheduleAutoSave(true);
+        scheduleAutoSave(true, "", "sec-services");
         flashStatus(`✓ 已获取到 ${models.length} 个模型 (${models.slice(0, 3).join(", ")}...)`);
       } else {
         flashStatus("未获取到可用模型列表", true);
@@ -329,17 +334,22 @@ export function createProvidersController({ getConfig, setConfig: _setConfig, fl
     });
 
     $btn("testOneServiceBtn").addEventListener("click", async () => {
+      const testedId = currentEditProviderId;
+      const myTestGen = ++testReqGen;
       await saveAll();
+      if (myTestGen !== testReqGen || currentEditProviderId !== testedId) return;
       const out = $id("oneTestResult");
       out.textContent = "测试中…";
       try {
-        const res = await rpc<TestServiceResult>("testService", { providerId: currentEditProviderId });
+        const res = await rpc<TestServiceResult>("testService", { providerId: testedId });
+        if (myTestGen !== testReqGen || currentEditProviderId !== testedId) return;
         out.textContent = "";
         const tag = document.createElement("span");
         tag.className = `status-tag ${res.ok ? "status-ok" : "status-err"}`;
         tag.textContent = res.ok ? `服务正常 ${res.latencyMs}ms` : `失败 ${res.latencyMs}ms`;
         out.append(tag, document.createTextNode(` ${res.ok ? (res.sample || "") : (res.error || "")}`));
       } catch (err: unknown) {
+        if (myTestGen !== testReqGen || currentEditProviderId !== testedId) return;
         out.textContent = "";
         const tag = document.createElement("span");
         tag.className = "status-tag status-err";
@@ -358,7 +368,7 @@ export function createProvidersController({ getConfig, setConfig: _setConfig, fl
         const p = config.providers[id];
         if (!p) return false;
         const type = p.type || id;
-        if (id === "ollama" || id === "lmstudio") return false;
+        if (id === "ollama" || id === "lmstudio" || type === "mock") return false;
         if (type === "chatgpt-oauth") return Boolean(oauthSt?.loggedIn);
         if (type === "custom-http") return Boolean(p.url || p.apiUrl);
         if (type === "papago") return Boolean(p.clientId && p.clientSecret);
@@ -366,7 +376,6 @@ export function createProvidersController({ getConfig, setConfig: _setConfig, fl
           type === "google-free" ||
           type === "bing-free" ||
           type === "yandex-free" ||
-          type === "mock" ||
           Boolean(p.apiKey || p.accessKeyId || p.secretId || p.appId || p.appKey || p.token)
         );
       });

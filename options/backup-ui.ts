@@ -6,9 +6,11 @@ import type { ProviderConfig, ValidationResult } from "../shared/types.ts";
 import { rpc } from "../shared/rpc.ts";
 import { $btn, $id, $input, $textarea, downloadBlob, errMsg } from "../shared/ui-utils.ts";
 
-const SECRET_FIELDS = ["apiKey", "accessKeySecret", "secretKey", "clientSecret", "token"] as const;
+const SECRET_FIELDS = ["apiKey", "accessKeySecret", "secretKey", "clientSecret", "token", "headersJson"] as const;
+const MAX_IMPORT_FILE_BYTES = 5 * 1024 * 1024;
 
 interface ParsedBackup {
+  __encrypted?: boolean;
   providers?: Record<string, Record<string, unknown>>;
   customGlobalCss?: unknown;
   remoteRules?: { enabled?: unknown; url?: unknown };
@@ -36,11 +38,19 @@ export interface BackupControllerDeps {
 }
 
 function backupHasAnySecret(parsed: ParsedBackup | null | undefined): boolean {
+  if (parsed?.__encrypted) return true;
   for (const p of Object.values(parsed?.providers || {})) {
     if (!p || typeof p !== "object") continue;
     for (const f of SECRET_FIELDS) {
       const v = p[f];
-      if (v && (typeof v === "object" ? (v as { __enc?: unknown }).__enc : String(v).trim() && v !== "ollama" && v !== "lm-studio")) {
+      if (!v) continue;
+      if (f === "headersJson") {
+        const s = String(v).trim();
+        if (s && s !== "{}") return true;
+        continue;
+      }
+      const s = String(v).trim();
+      if (s && s !== "ollama" && s !== "lm-studio") {
         return true;
       }
     }
@@ -126,8 +136,9 @@ export function createBackupController({ saveAll, flashStatus }: BackupControlle
         await saveAll();
         const includeTerms = $input("exportIncludeTerms").checked;
         const includeSecrets = $input("exportIncludeSecrets").checked;
-        const password = $input("cryptoPass").value;
-        if (includeSecrets && !password.trim()) {
+        const passEl = $input("cryptoPass");
+        const password = passEl.value.trim();
+        if (includeSecrets && !password) {
           const ok = confirm("未填写加密口令，导出的 JSON 将以明文包含 API Key / Secret 等凭据。确认继续明文导出吗？");
           if (!ok) return;
         }
@@ -137,6 +148,7 @@ export function createBackupController({ saveAll, flashStatus }: BackupControlle
           `open-translate-backup-${new Date().toISOString().slice(0, 10)}.json`,
           "application/json",
         );
+        passEl.value = "";
         flashStatus("✓ 配置备份已导出");
       } catch (err: unknown) {
         flashStatus(`导出失败：${errMsg(err)}`, true);
@@ -148,6 +160,12 @@ export function createBackupController({ saveAll, flashStatus }: BackupControlle
     importFile.addEventListener("change", async () => {
       const f = importFile.files?.[0];
       if (!f) return;
+      if (f.size > MAX_IMPORT_FILE_BYTES) {
+        flashStatus("导入失败：备份文件超过 5 MB 限制", true);
+        importFile.value = "";
+        return;
+      }
+      const passEl = $input("cryptoPass");
       try {
         const parsed = JSON.parse(await f.text()) as ParsedBackup;
         const riskNotes = summarizeImportRisks(parsed);
@@ -159,8 +177,9 @@ export function createBackupController({ saveAll, flashStatus }: BackupControlle
         if (!backupHasAnySecret(parsed)) {
           preserveLocalSecrets = confirm("该备份未包含服务密钥（已脱敏）。点击“确定”保留本机现有的 API Key / 密钥，点击“取消”清空现有密钥。");
         }
-        const password = $input("cryptoPass").value;
+        const password = passEl.value.trim();
         await rpc("importEncryptedConfig", { config: parsed, password, preserveLocalSecrets });
+        passEl.value = "";
         location.reload();
       } catch (err: unknown) {
         flashStatus(`导入失败：${errMsg(err)}`, true);

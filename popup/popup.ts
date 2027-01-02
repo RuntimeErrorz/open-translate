@@ -1,4 +1,4 @@
-import { LANGUAGES, THEMES, matchUrlPattern } from "../shared/constants.ts";
+import { LANGUAGES, THEMES, matchUrlPattern, resolveSceneProviderId } from "../shared/constants.ts";
 import { getActiveTab, rpc, sendTabMessage } from "../shared/rpc.ts";
 import { applyI18nToDom, setUiLocaleOverride, t } from "../shared/i18n.ts";
 import type { OpenTranslateConfig, TranslationArea, TranslationMode } from "../shared/types.ts";
@@ -10,7 +10,9 @@ interface OAuthStatus {
 
 interface PageStatus {
   active?: boolean;
+  mode?: TranslationMode;
   area?: TranslationArea;
+  mask?: boolean;
   translatedCount?: number;
   errorCount?: number;
   providerId?: string;
@@ -64,7 +66,7 @@ async function init(): Promise<void> {
     opt.textContent = (p.name || id) + suffix;
     providerSel.appendChild(opt);
   }
-  providerSel.value = config.activeProvider;
+  providerSel.value = resolveSceneProviderId(config, "webpage");
 
   for (const l of LANGUAGES) {
     const opt = document.createElement("option");
@@ -118,7 +120,9 @@ async function init(): Promise<void> {
   const tab = await getActiveTab();
   const renderPageState = (status: PageStatus | null | undefined): void => {
     const active = Boolean(status?.active);
+    if (status?.mode) renderMode(status.mode);
     if (status?.area) renderArea(status.area);
+    if (typeof status?.mask === "boolean") renderMask(status.mask);
     toggleBtn.classList.toggle("active", active);
     if (toggleBtnLabel) {
       toggleBtnLabel.textContent = active ? t("popup.showOriginal") : t("popup.translate");
@@ -278,7 +282,13 @@ async function init(): Promise<void> {
     }
   });
 
-  providerSel.addEventListener("change", () => saveField({ activeProvider: providerSel.value }));
+  providerSel.addEventListener("change", () => {
+    const patch: Record<string, unknown> = { activeProvider: providerSel.value };
+    if (config.sceneServices?.webpage && config.sceneServices.webpage !== "inherit") {
+      patch.sceneServices = { ...(config.sceneServices || {}), webpage: "inherit" };
+    }
+    saveField(patch);
+  });
   langSel.addEventListener("change", () => saveField({ targetLanguage: langSel.value }));
   themeSel.addEventListener("change", () => saveField({ theme: themeSel.value }));
 
@@ -384,8 +394,12 @@ async function init(): Promise<void> {
     confirmingClear = false;
     clearCacheBtn.classList.remove("danger");
     setClearLabel(t("popup.clearCache"));
-    const res = await rpc<ClearCacheResult>("clearCache").catch((): ClearCacheResult => ({ clearedCount: 0 }));
-    statsText.textContent = t("popup.cacheCleared", { count: res?.clearedCount || 0 });
+    try {
+      const res = await rpc<ClearCacheResult>("clearCache");
+      statsText.textContent = t("popup.cacheCleared", { count: res?.clearedCount || 0 });
+    } catch (err: unknown) {
+      statsText.textContent = errMsg(err) || "清空缓存失败";
+    }
     statsText.hidden = false;
   });
 }

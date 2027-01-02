@@ -128,10 +128,14 @@ export class PermitGate {
     } else {
       if (limit !== undefined && Number.isFinite(limit) && limit >= 1) {
         const nextMax = Math.floor(limit);
+        const prevEffective = bucket.effectiveLimit;
         bucket.limit = nextMax;
         if (bucket.effectiveLimit > nextMax || bucket.rateLimitHits === 0) {
           bucket.effectiveLimit = Math.min(bucket.effectiveLimit, nextMax);
           if (bucket.rateLimitHits === 0) bucket.effectiveLimit = nextMax;
+        }
+        if (bucket.effectiveLimit > prevEffective && (bucket.highQueue.length > 0 || bucket.queue.length > 0)) {
+          this._drain(bucket);
         }
       }
       if (minIntervalMs !== undefined && Number.isFinite(minIntervalMs) && minIntervalMs >= 0) {
@@ -175,10 +179,10 @@ export class PermitGate {
   ): Promise<string> {
     if (signal?.aborted) throw createAbortError(signal);
     const bucket = this._getBucket(key, limit, minIntervalMs);
-    const resolvedOwner = ownerId || `own_${this.nextOwnerSeq++}`;
+    const resolvedOwner = ownerId && !bucket.activeOwners.has(ownerId) ? ownerId : `own_${this.nextOwnerSeq++}`;
     const targetQueue = priority === "high" ? bucket.highQueue : bucket.queue;
 
-    if (bucket.inFlight >= bucket.effectiveLimit) {
+    if (bucket.inFlight >= bucket.effectiveLimit || bucket.highQueue.length > 0 || bucket.queue.length > 0) {
       await new Promise<void>((resolve, reject) => {
         const entry: QueueEntry = { resolve, reject, tabId, ownerId: resolvedOwner, signal, onAbort: null };
         if (signal) {
@@ -190,6 +194,7 @@ export class PermitGate {
           signal.addEventListener("abort", entry.onAbort, { once: true });
         }
         targetQueue.push(entry);
+        this._drain(bucket);
       });
     } else {
       bucket.inFlight += 1;
@@ -214,13 +219,17 @@ export class PermitGate {
         continue;
       }
       if (bucket.minIntervalMs > 0) {
-        const nextSlotAt = Math.max(now, bucket.lastDispatchAt + bucket.minIntervalMs);
+        const prevDispatchAt = bucket.lastDispatchAt;
+        const nextSlotAt = Math.max(now, prevDispatchAt + bucket.minIntervalMs);
         bucket.lastDispatchAt = nextSlotAt;
         const slotWait = nextSlotAt - now;
         if (slotWait > 0) {
           try {
             await abortableWait(slotWait, signal, ownerMeta);
           } catch (err) {
+            if (bucket.lastDispatchAt === nextSlotAt) {
+              bucket.lastDispatchAt = prevDispatchAt;
+            }
             this.release(key, resolvedOwner);
             throw err;
           }
@@ -293,7 +302,7 @@ export class PermitGate {
       for (const item of queue) {
         if (item.tabId === tabId) {
           if (item.signal && item.onAbort) item.signal.removeEventListener("abort", item.onAbort);
-          item.reject(new Error("Tab closed or navigated while waiting for permit"));
+          item.reject(Object.assign(new Error("Tab closed or navigated while waiting for permit"), { name: "AbortError" }));
         } else {
           remaining.push(item);
         }

@@ -280,7 +280,10 @@ export class SearchEnhancement {
       });
       if (myGen !== this.gen) return;
       const enQuery = String(res?.translations?.[0] || "").trim();
-      if (!enQuery || enQuery.toLowerCase() === page.query.toLowerCase()) return;
+      if (!enQuery || enQuery.toLowerCase() === page.query.toLowerCase()) {
+        this._removeBar();
+        return;
+      }
 
       const anchor = await this._waitForAnchor(page.mountSelector, myGen, 2000);
       if (myGen !== this.gen || !anchor) return;
@@ -328,7 +331,7 @@ export class SearchEnhancement {
       this.host = host;
       this.lastKey = nextKey;
     } catch {
-      // silent failure on network error
+      if (myGen === this.gen) this._removeBar();
     }
   }
 }

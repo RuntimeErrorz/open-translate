@@ -40,7 +40,8 @@ import type {
 } from "../shared/types.ts";
 import { translateWithChromeAI } from "./browser-translator.ts";
 import { callChatgptCodex } from "./chatgpt-oauth.ts";
-import type { HttpError } from "./http-utils.ts";
+import { decodeHtmlEntities, escapePlainForHtml, hasInlineSpanTag, type HttpError } from "./http-utils.ts";
+import { scrubErrorMessage } from "./sw-config.ts";
 import {
   LLM_PROVIDER_TYPES,
   buildLlmPrompts,
@@ -195,36 +196,47 @@ export function computeTranslationVariant(
   if (providerCfg?.deployment) {
     parts.push(`dep:${providerCfg.deployment}`);
   }
-  const customEndpoint = providerCfg?.endpoint || providerCfg?.apiUrl || "";
-  if (customEndpoint && activeId === "custom-http") {
-    parts.push(`ep:${fastStringHash(String(customEndpoint))}`);
+  if (activeId === "custom-http" || providerCfg?.type === "custom-http") {
+    const httpSig = [
+      providerCfg?.url || providerCfg?.apiUrl || providerCfg?.endpoint || "",
+      providerCfg?.method || "POST",
+      providerCfg?.requestBodyTemplate || "",
+      providerCfg?.responseJsonPath || "",
+    ].join("\u0000");
+    if (httpSig.replace(/\u0000/g, "")) {
+      parts.push(`ep:${fastStringHash(httpSig)}`);
+    }
+  } else if (isLlm && (providerCfg?.endpoint || providerCfg?.apiUrl)) {
+    parts.push(`ep:${fastStringHash(String(providerCfg.endpoint || providerCfg.apiUrl))}`);
   }
-  if (providerCfg?.temperature !== undefined && providerCfg?.temperature !== 0 && isLlm) {
-    parts.push(`tmp:${providerCfg.temperature}`);
-  }
-  if (
-    typeof providerCfg?.batchPrompt === "string" &&
-    providerCfg.batchPrompt.trim() &&
-    providerCfg.batchPrompt.trim() !== DEFAULT_BATCH_PROMPT.trim()
-  ) {
-    parts.push(`bp:${fastStringHash(providerCfg.batchPrompt.trim())}`);
-  }
-  const expert = resolveActiveExpert(config, pageUrl, matchUrlPattern);
-  const effectiveSysPrompt = resolveEffectiveSystemPrompt(providerCfg, expert, scene);
-  if (effectiveSysPrompt && effectiveSysPrompt.trim() !== DEFAULT_SYSTEM_PROMPT.trim()) {
-    parts.push(`sys:${fastStringHash(effectiveSysPrompt.trim())}`);
-  }
-  if (expert?.id && expert.id !== "general") {
-    parts.push(`exp:${expert.id}`);
-  }
-  if (isLlm && scene && scene !== "webpage" && (SCENE_SYSTEM_PROMPTS as Record<string, string>)[scene]) {
-    parts.push(`sc:${scene}`);
-  }
-  if (isLlm && (providerCfg?.placeholderStyle === "compact" || config?.llmPlaceholderStyle === "compact")) {
-    parts.push("ph:c");
-  }
-  if (providerCfg?.reasoningEffort && providerCfg.type === "chatgpt-oauth") {
-    parts.push(`eff:${providerCfg.reasoningEffort}`);
+  if (isLlm) {
+    if (providerCfg?.temperature !== undefined && providerCfg?.temperature !== 0) {
+      parts.push(`tmp:${providerCfg.temperature}`);
+    }
+    if (
+      typeof providerCfg?.batchPrompt === "string" &&
+      providerCfg.batchPrompt.trim() &&
+      providerCfg.batchPrompt.trim() !== DEFAULT_BATCH_PROMPT.trim()
+    ) {
+      parts.push(`bp:${fastStringHash(providerCfg.batchPrompt.trim())}`);
+    }
+    const expert = resolveActiveExpert(config, pageUrl, matchUrlPattern);
+    const effectiveSysPrompt = resolveEffectiveSystemPrompt(providerCfg, expert, scene);
+    if (effectiveSysPrompt && effectiveSysPrompt.trim() !== DEFAULT_SYSTEM_PROMPT.trim()) {
+      parts.push(`sys:${fastStringHash(effectiveSysPrompt.trim())}`);
+    }
+    if (expert?.id && expert.id !== "general") {
+      parts.push(`exp:${expert.id}`);
+    }
+    if (scene && scene !== "webpage" && (SCENE_SYSTEM_PROMPTS as Record<string, string>)[scene]) {
+      parts.push(`sc:${scene}`);
+    }
+    if (providerCfg?.placeholderStyle === "compact" || config?.llmPlaceholderStyle === "compact") {
+      parts.push("ph:c");
+    }
+    if (providerCfg?.reasoningEffort && providerCfg.type === "chatgpt-oauth") {
+      parts.push(`eff:${providerCfg.reasoningEffort}`);
+    }
   }
   const glossaryEntries = collectActiveGlossaryEntries(config, pageUrl, matchUrlPattern, siteRuleGlossaries);
   if (glossaryEntries.length > 0 && (isLlm || config?.enableMtGlossaries !== false)) {
@@ -235,14 +247,17 @@ export function computeTranslationVariant(
   } else if (!isLlm && glossaryEntries.length > 0 && config?.enableMtGlossaries === false) {
     parts.push("mtGlo:0");
   }
-  if (articleContext && (articleContext.theme || articleContext.styleGuide || Object.keys(articleContext.terms || {}).length)) {
-    const termSig = Object.entries(articleContext.terms || {})
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-      .map(([k, v]) => `${k}=${v}`)
-      .join("|");
-    parts.push(`ctx:${fastStringHash(`${articleContext.theme || ""}\u0000${articleContext.styleGuide || ""}\u0000${termSig}`)}`);
-  } else if (isLlm && config?.enableLightweightPageContext !== false && pageContext?.title) {
-    parts.push(`pt:${fastStringHash(String(pageContext.title).slice(0, 140))}`);
+  if (isLlm) {
+    if (articleContext && (articleContext.theme || articleContext.styleGuide || Object.keys(articleContext.terms || {}).length)) {
+      const termSig = Object.entries(articleContext.terms || {})
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([k, v]) => `${k}=${v}`)
+        .join("|");
+      parts.push(`ctx:${fastStringHash(`${articleContext.theme || ""}\u0000${articleContext.styleGuide || ""}\u0000${termSig}`)}`);
+    } else if (config?.enableLightweightPageContext !== false && (pageContext?.title || pageContext?.summary)) {
+      const ctxStr = `${String(pageContext.title || "").slice(0, 140)}\u0000${String(pageContext.summary || "").slice(0, 420)}`;
+      parts.push(`pt:${fastStringHash(ctxStr)}`);
+    }
   }
   return parts.join(";");
 }
@@ -253,7 +268,7 @@ function compileRefusalPatterns(patterns: unknown): RegExp[] {
   for (const raw of patterns) {
     if (typeof raw !== "string" || !raw.trim()) continue;
     try {
-      compiled.push(new RegExp(raw, "i"));
+      compiled.push(new RegExp(raw, "im"));
     } catch {
       // Skip malformed user pattern
     }
@@ -285,35 +300,12 @@ function isEchoedUntranslated(sourceText: unknown, translatedText: unknown, targ
   return true;
 }
 
-function decodeHtmlEntities(str: unknown): string {
-  return String(str || "")
-    .replace(/％3C/gi, "<")
-    .replace(/％3E/gi, ">")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&#x27;/gi, "'")
-    .replace(/&#34;/gi, '"')
-    .replace(/&#60;/gi, "<")
-    .replace(/&#62;/gi, ">")
-    .replace(/&#160;|&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&");
-}
-
-function escapePlainForHtml(str: unknown): string {
-  return String(str || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-}
-
 async function translateGoogleFree(
   texts: string[],
   { from = "auto", to = "zh-CN", signal }: { from?: string; to?: string; signal?: AbortSignal | null },
 ): Promise<string[]> {
   if (!texts.length) return [];
-  const spanTagRe = /<span\b[^>]*\bid="\d+"[^>]*>/i;
-  const hasHtmlTags = texts.some((t) => spanTagRe.test(t));
+  const hasHtmlTags = texts.some((t) => hasInlineSpanTag(t));
 
   const query = new URLSearchParams({
     client: "gtx",
@@ -326,7 +318,7 @@ async function translateGoogleFree(
   const formBody = new URLSearchParams();
   for (const text of texts) {
     const payloadText = hasHtmlTags
-      ? encodeHtmlNewlines(spanTagRe.test(text) ? text : escapePlainForHtml(text))
+      ? encodeHtmlNewlines(hasInlineSpanTag(text) ? text : escapePlainForHtml(text))
       : text;
     formBody.append("q", payloadText);
   }
@@ -372,7 +364,7 @@ async function translateGoogleFree(
       url.searchParams.set("dt", "t");
       url.searchParams.set(
         "q",
-        hasHtmlTags
+        hasInlineSpanTag(text)
           ? decodeHtmlEntities(text.replace(/<span\b[^>]*\bid=["']?\d+["']?[^>]*>|<\/span\s*>/gi, ""))
           : text,
       );
@@ -703,7 +695,7 @@ export async function translateTextsWithMeta(
           echoedIndices.push(i);
         }
       }
-      if (echoedIndices.length > 0) {
+      if (echoedIndices.length > 0 && supportsLanguagePair(config.providers[fallbackId]?.type || fallbackId, sourceLang, targetLang)) {
         try {
           const fbTexts = echoedIndices.map((i) => workingTexts[i]);
           const fbOut = await invokeWithPermit(fallbackId, () =>
@@ -817,6 +809,6 @@ export async function testTranslationService(providerId: string, config: OpenTra
     });
     return { ok: true, latencyMs: Date.now() - start, sample: sample || "" };
   } catch (err) {
-    return { ok: false, latencyMs: Date.now() - start, error: err instanceof Error ? err.message : String(err) };
+    return { ok: false, latencyMs: Date.now() - start, error: scrubErrorMessage(err instanceof Error ? err.message : String(err)) };
   }
 }

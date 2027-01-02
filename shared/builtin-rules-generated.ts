@@ -2,12 +2,12 @@
  * Auto-extracted clean non-video, non-ebook, non-PDF, non-manga web rules
  * synced up to Immersive Translate v1.36.7_0 + Open-Source Rewrite curated rules.
  * Strictly validated with 0 errors and 0 unknown-key warnings.
- * Total generated rules: 559
+ * Total generated rules: 558
  */
 
 export const EXTRACTED_GENERAL_DEFAULTS = Object.freeze({
   "excludeRegexps": [
-    "(&lt;\\\\/?[a-zA-Z0-9]+(?:[^&gt;]*?)&gt;)",
+    "(&lt;/?[a-zA-Z0-9]+(?:(?!&gt;)[\\s\\S])*?&gt;)",
     "(^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,})",
     "(<canvas>)"
   ],
@@ -4788,7 +4788,7 @@ export const GENERATED_SITE_RULES = [
       "page.kakao.com"
     ],
     "shadowRootSelectors": [
-      "div[style^='visibility: visible'"
+      "div[style^='visibility: visible']"
     ]
   },
   {

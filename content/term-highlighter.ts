@@ -18,6 +18,7 @@ interface CompiledTermEntry {
   src: string;
   tgt: string;
   targetStr: string;
+  targetRegex: RegExp | null;
   srcRegex: RegExp | null;
   tooltip: string;
 }
@@ -29,6 +30,12 @@ export interface TermHighlightResult {
 
 function escapeTermRegExp(str: unknown): string {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildAsciiBoundedRegex(term: string, flags: string): RegExp {
+  const lead = /^[A-Za-z0-9_]/.test(term) ? "(?<![A-Za-z0-9_])" : "";
+  const trail = /[A-Za-z0-9_]$/.test(term) ? "(?![A-Za-z0-9_])" : "";
+  return new RegExp(`${lead}${escapeTermRegExp(term)}${trail}`, flags);
 }
 
 function buildTermTooltip(src: string, tgt: string): string {
@@ -49,9 +56,16 @@ export function applyTermHighlightsToElement(
   const undo = (): void => {
     for (let i = undoOps.length - 1; i >= 0; i--) {
       const { parent, origNode, inserted } = undoOps[i];
-      if (!parent || !inserted[0]?.isConnected || inserted[0].parentNode !== parent) continue;
-      parent.insertBefore(origNode, inserted[0]);
-      for (const n of inserted) n.remove();
+      if (parent && inserted[0]?.isConnected && inserted[0].parentNode === parent) {
+        parent.insertBefore(origNode, inserted[0]);
+        for (const n of inserted) n.remove();
+      } else {
+        for (const n of inserted) {
+          if (n.isConnected && n.nodeType === 1 && (n as Element).classList?.contains("bf-term-highlight")) {
+            n.remove();
+          }
+        }
+      }
     }
     undoOps.length = 0;
   };
@@ -65,18 +79,14 @@ export function applyTermHighlightsToElement(
       const srcStr = String(src);
       const srcTrim = srcStr.trim();
       const targetStr = String(tgt).trim();
-      let srcRegex: RegExp | null = null;
-      if (srcTrim.length >= 3) {
-        const isAsciiWord = /^[A-Za-z0-9]/.test(srcTrim) && /[A-Za-z0-9]$/.test(srcTrim);
-        srcRegex = new RegExp(
-          isAsciiWord ? `(?<![A-Za-z0-9_])${escapeTermRegExp(srcTrim)}(?![A-Za-z0-9_])` : escapeTermRegExp(srcTrim),
-          "i",
-        );
-      }
+      const targetNeedsBoundary = /^[A-Za-z0-9_]/.test(targetStr) || /[A-Za-z0-9_]$/.test(targetStr);
+      const targetRegex = targetNeedsBoundary ? buildAsciiBoundedRegex(targetStr, "") : null;
+      const srcRegex = srcTrim.length >= 3 ? buildAsciiBoundedRegex(srcTrim, "i") : null;
       return {
         src: srcStr,
         tgt: String(tgt),
         targetStr,
+        targetRegex,
         srcRegex,
         tooltip: buildTermTooltip(srcStr, tgt),
       };
@@ -93,10 +103,10 @@ export function applyTermHighlightsToElement(
     if (node.nodeType === 1) {
       const el = node as Element;
       const tag = String(el.tagName || "").toUpperCase();
+      const isFallbackSpan = Boolean(el.classList?.contains("bf-translation-only-fallback"));
       if (
         el.classList?.contains("bf-term-highlight") ||
-        el.classList?.contains("notranslate") ||
-        el.getAttribute?.("translate") === "no" ||
+        (!isFallbackSpan && (el.classList?.contains("notranslate") || el.getAttribute?.("translate") === "no")) ||
         SKIP_HIGHLIGHT_TAGS.has(tag)
       ) {
         return;
@@ -112,10 +122,18 @@ export function applyTermHighlightsToElement(
     for (const entry of compiledEntries) {
       if (highlightedOnce.has(entry.targetStr)) continue;
       let matched = "";
-      let idx = text.indexOf(entry.targetStr);
-      if (idx >= 0) {
-        matched = entry.targetStr;
-      } else if (entry.srcRegex) {
+      let idx = -1;
+      if (entry.targetRegex) {
+        const tm = entry.targetRegex.exec(text);
+        if (tm) {
+          idx = tm.index;
+          matched = tm[0];
+        }
+      } else {
+        idx = text.indexOf(entry.targetStr);
+        if (idx >= 0) matched = entry.targetStr;
+      }
+      if (idx < 0 && entry.srcRegex) {
         const m = entry.srcRegex.exec(text);
         if (m) {
           idx = m.index;

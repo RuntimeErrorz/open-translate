@@ -129,7 +129,7 @@ async function init(): Promise<void> {
     renderHistory();
   }
   async function saveHistoryEntry(source: string, translated: string, to: string): Promise<void> {
-    const limit = Math.max(5, Number(config.sidePanelHistoryLimit) || 20);
+    const limit = Math.min(200, Math.max(5, Number(config.sidePanelHistoryLimit) || 20));
     const entry: HistoryEntry = {
       source: String(source || "").slice(0, MAX_HISTORY_TEXT_LEN),
       translated: String(translated || "").slice(0, MAX_HISTORY_TEXT_LEN),
@@ -188,10 +188,18 @@ async function init(): Promise<void> {
     if (!text) return;
     stopStream();
 
+    const targetLang = langSel.value;
     lastTranslation = "";
     output.textContent = "";
     statusEl.textContent = "流式生成中…";
-    const port = chrome.runtime.connect({ name: "fetchStream" });
+    let port: chrome.runtime.Port;
+    try {
+      port = chrome.runtime.connect({ name: "fetchStream" });
+    } catch (err: unknown) {
+      output.textContent = `错误：${errMsg(err) || "无法连接后台服务"}`;
+      statusEl.textContent = "失败";
+      return;
+    }
     activePort = port;
     let settled = false;
 
@@ -212,7 +220,7 @@ async function init(): Promise<void> {
         output.textContent = result;
         statusEl.textContent = "完成";
         releasePort();
-        if (result) saveHistoryEntry(text, result, langSel.value);
+        if (result) saveHistoryEntry(text, result, targetLang);
       } else if (msg.type === "error") {
         settled = true;
         lastTranslation = "";
@@ -229,12 +237,19 @@ async function init(): Promise<void> {
       }
     });
 
-    port.postMessage({
-      type: "start",
-      text,
-      providerId: providerSel.value,
-      to: langSel.value,
-    });
+    try {
+      port.postMessage({
+        type: "start",
+        text,
+        providerId: providerSel.value,
+        to: targetLang,
+      });
+    } catch (err: unknown) {
+      settled = true;
+      releasePort();
+      output.textContent = `错误：${errMsg(err) || "发送翻译请求失败"}`;
+      statusEl.textContent = "失败";
+    }
   }
 
   $btn("translateBtn").addEventListener("click", startTranslate);
@@ -394,7 +409,19 @@ async function init(): Promise<void> {
     chatLog.scrollTop = chatLog.scrollHeight;
     statusEl.textContent = "AI 思考中…";
 
-    const port = chrome.runtime.connect({ name: "fetchStream" });
+    let port: chrome.runtime.Port;
+    try {
+      port = chrome.runtime.connect({ name: "fetchStream" });
+    } catch (err: unknown) {
+      chatInFlight = false;
+      activeStreamingMsg = null;
+      activeStreamingDiv = null;
+      assistantMsg.content = `错误：${errMsg(err) || "无法连接后台服务"}`;
+      assistantMsg.ephemeral = true;
+      renderChat();
+      statusEl.textContent = "失败";
+      return;
+    }
     activePort = port;
     let settled = false;
 
@@ -453,13 +480,22 @@ async function init(): Promise<void> {
       }
     });
 
-    port.postMessage({
-      type: "start",
-      mode: "chat",
-      providerId: providerSel.value,
-      messages: requestHistory,
-      pageContext,
-    });
+    try {
+      port.postMessage({
+        type: "start",
+        mode: "chat",
+        providerId: providerSel.value,
+        messages: requestHistory,
+        pageContext,
+      });
+    } catch (err: unknown) {
+      settled = true;
+      assistantMsg.content = `错误：${errMsg(err) || "发送消息失败"}`;
+      assistantMsg.ephemeral = true;
+      releasePort();
+      renderChat();
+      statusEl.textContent = "失败";
+    }
   }
 
   $btn("chatSendBtn").addEventListener("click", () => {
@@ -503,14 +539,18 @@ async function init(): Promise<void> {
   // --- Tab 3: Page Status & AI Refined Context ---
   const pageInfo = $id("pageInfo");
   const aiRefinedBody = $id("aiRefinedBody");
+  let pageRefreshGen = 0;
 
   async function refreshPageTab(): Promise<void> {
+    const myRefreshGen = ++pageRefreshGen;
     const tab = await getActiveTab().catch(() => null);
+    if (myRefreshGen !== pageRefreshGen) return;
     if (!tab?.id) {
       pageInfo.textContent = t("side.loadFailed");
       return;
     }
     const res = await sendTabMessage<SidePanelPageStatus>(tab.id, "getPageStatus", {}, { frameId: 0 });
+    if (myRefreshGen !== pageRefreshGen) return;
     if (!res.ok) {
       pageInfo.textContent = "当前页面不可读（系统页或尚未加载）。";
       aiRefinedBody.textContent = t("side.aiRefinedEmpty");
@@ -600,7 +640,8 @@ async function init(): Promise<void> {
     refreshPageTab();
   });
   chrome.tabs.onUpdated?.addListener((_tabId, info, updatedTab) => {
-    if (activeTabName !== "page" || info.status !== "complete" || !updatedTab?.active) return;
+    if (activeTabName !== "page" || !updatedTab?.active) return;
+    if (info.status !== "complete" && !info.url) return;
     if (currentWindowId !== null && typeof updatedTab.windowId === "number" && updatedTab.windowId !== currentWindowId) return;
     refreshPageTab();
   });

@@ -5,6 +5,8 @@
  * keyed by `origin + pathname + search + lang + hash` (with in-memory fallback for Node tests).
  */
 
+import { rpc } from "../shared/rpc.ts";
+
 export const EDIT_OVERRIDES_STORAGE_KEY = "bilingualFlowEditOverrides";
 const MAX_STORED_OVERRIDES = 400;
 const OVERRIDE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
@@ -16,7 +18,9 @@ export interface EditOverrideEntry {
 
 let memCache: Map<string, EditOverrideEntry> | null = null;
 let loadPromise: Promise<Map<string, EditOverrideEntry>> | null = null;
-let storageListenerAttached = false;
+let storageListenerFn: ((changes: Record<string, chrome.storage.StorageChange>, areaName: string) => void) | null = null;
+
+const SENSITIVE_QUERY_PARAM_RE = /(?:^|[_-])(token|code|auth|key|apikey|secret|sig|signature|session|ticket|jwt|password|passwd|access|refresh|credential|nonce)(?:$|[_-])/i;
 
 function syncMemCacheFromRaw(raw: unknown): Map<string, EditOverrideEntry> {
   const map = new Map<string, EditOverrideEntry>();
@@ -33,14 +37,45 @@ function syncMemCacheFromRaw(raw: unknown): Map<string, EditOverrideEntry> {
 }
 
 function attachStorageChangeListener(): void {
-  if (storageListenerAttached) return;
+  if (storageListenerFn) return;
   const onChanged = globalThis.chrome?.storage?.onChanged;
   if (typeof onChanged?.addListener !== "function") return;
-  storageListenerAttached = true;
-  onChanged.addListener((changes, areaName) => {
+  storageListenerFn = (changes, areaName) => {
     if (areaName !== "local" || !changes || !(EDIT_OVERRIDES_STORAGE_KEY in changes)) return;
     syncMemCacheFromRaw(changes[EDIT_OVERRIDES_STORAGE_KEY]?.newValue);
-  });
+  };
+  onChanged.addListener(storageListenerFn);
+}
+
+export function detachEditStoreListener(): void {
+  if (!storageListenerFn) return;
+  try {
+    globalThis.chrome?.storage?.onChanged?.removeListener?.(storageListenerFn);
+  } catch {}
+  storageListenerFn = null;
+}
+
+export function applyEditOverridesUpdate(update: {
+  cleared?: boolean;
+  key?: string;
+  value?: string | null;
+  at?: number;
+} | null | undefined): void {
+  if (!update || typeof update !== "object") return;
+  if (update.cleared) {
+    memCache = new Map();
+    return;
+  }
+  if (!memCache || typeof update.key !== "string" || !update.key) return;
+  if (update.value === null || update.value === undefined) {
+    memCache.delete(update.key);
+  } else {
+    if (memCache.has(update.key)) memCache.delete(update.key);
+    memCache.set(update.key, {
+      value: String(update.value),
+      at: typeof update.at === "number" && Number.isFinite(update.at) ? update.at : Date.now(),
+    });
+  }
 }
 
 function hashText(text: unknown): string {
@@ -63,26 +98,43 @@ export function buildEditOverrideKey(
   let routePart = "/";
   try {
     const u = new URL(href || "http://localhost/");
-    routePart = `${u.origin}${u.pathname}${u.search}`;
+    const safeParams = new URLSearchParams();
+    for (const [k, v] of u.searchParams.entries()) {
+      if (!SENSITIVE_QUERY_PARAM_RE.test(k)) safeParams.append(k, v);
+    }
+    const qs = safeParams.toString();
+    routePart = `${u.origin}${u.pathname}${qs ? `?${qs}` : ""}`;
   } catch {
-    routePart = String(href || "/").split("#")[0];
+    routePart = String(href || "/").split("#")[0].split("?")[0];
   }
   return `${routePart}|${targetLang || "zh-CN"}|${hashText(sourceText)}`;
 }
 
+function canUseSwRpc(): boolean {
+  return Boolean(globalThis.chrome?.runtime?.id && typeof globalThis.chrome?.runtime?.sendMessage === "function");
+}
+
 async function ensureLoaded(): Promise<Map<string, EditOverrideEntry>> {
-  attachStorageChangeListener();
+  if (!canUseSwRpc()) attachStorageChangeListener();
   if (memCache) return memCache;
   if (loadPromise) return loadPromise;
   loadPromise = (async () => {
     let raw: unknown = null;
-    try {
-      const storage = globalThis.chrome?.storage?.local;
-      if (storage?.get) {
-        const data = await storage.get(EDIT_OVERRIDES_STORAGE_KEY);
-        raw = data?.[EDIT_OVERRIDES_STORAGE_KEY];
+    if (canUseSwRpc()) {
+      try {
+        raw = await rpc("getEditOverrides");
+      } catch {
+        raw = null;
       }
-    } catch {}
+    } else {
+      try {
+        const storage = globalThis.chrome?.storage?.local;
+        if (storage?.get) {
+          const data = await storage.get(EDIT_OVERRIDES_STORAGE_KEY);
+          raw = data?.[EDIT_OVERRIDES_STORAGE_KEY];
+        }
+      } catch {}
+    }
     return syncMemCacheFromRaw(raw);
   })();
   try {
@@ -92,7 +144,7 @@ async function ensureLoaded(): Promise<Map<string, EditOverrideEntry>> {
   }
 }
 
-function persistMap(map: Map<string, EditOverrideEntry>): void {
+function persistEntryOrMap(map: Map<string, EditOverrideEntry>, changedKey?: string, changedVal?: string | null): void {
   const now = Date.now();
   for (const [k, v] of map.entries()) {
     if (now - (v?.at || 0) > OVERRIDE_TTL_MS) map.delete(k);
@@ -101,6 +153,10 @@ function persistMap(map: Map<string, EditOverrideEntry>): void {
     const oldest = map.keys().next().value;
     if (oldest === undefined) break;
     map.delete(oldest);
+  }
+  if (canUseSwRpc() && changedKey) {
+    rpc("setEditOverride", { key: changedKey, value: changedVal ?? null }).catch(() => {});
+    return;
   }
   try {
     const storage = globalThis.chrome?.storage?.local;
@@ -146,13 +202,18 @@ export async function saveEditOverride(
 ): Promise<void> {
   const map = await ensureLoaded();
   const key = buildEditOverrideKey(sourceText, targetLang, href);
+  const val = String(editedText || "");
   if (map.has(key)) map.delete(key);
-  map.set(key, { value: String(editedText || ""), at: Date.now() });
-  persistMap(map);
+  map.set(key, { value: val, at: Date.now() });
+  persistEntryOrMap(map, key, val);
 }
 
 export async function clearAllEditOverrides(): Promise<void> {
   memCache = new Map();
+  if (canUseSwRpc()) {
+    await rpc("clearEditOverrides").catch(() => {});
+    return;
+  }
   try {
     const storage = globalThis.chrome?.storage?.local;
     if (storage?.remove) await storage.remove(EDIT_OVERRIDES_STORAGE_KEY);

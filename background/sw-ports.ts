@@ -58,6 +58,7 @@ export function registerPortHandlers(): void {
         return;
       }
       const reqControllers = new Map<string, AbortController>();
+      let disconnected = false;
       const abortAll = (reason: Error) => {
         for (const ctrl of reqControllers.values()) {
           try {
@@ -66,8 +67,12 @@ export function registerPortHandlers(): void {
         }
         reqControllers.clear();
       };
-      port.onDisconnect.addListener(() => abortAll(new Error("Port disconnected")));
+      port.onDisconnect.addListener(() => {
+        disconnected = true;
+        abortAll(new Error("Port disconnected"));
+      });
       port.onMessage.addListener(async (rawMsg: unknown) => {
+        if (disconnected) return;
         const msg = rawMsg as FetchStreamMessage | null | undefined;
         if (msg?.type === "abort") {
           if (msg.requestId && reqControllers.has(msg.requestId)) {
@@ -79,6 +84,7 @@ export function registerPortHandlers(): void {
           return;
         }
         if (msg?.type !== "start") return;
+        const reqIdProp = msg.requestId ? { requestId: msg.requestId } : {};
         const reqKey = msg.requestId || `fetch-${crypto.randomUUID()}`;
         if (reqControllers.has(reqKey)) {
           try {
@@ -89,7 +95,9 @@ export function registerPortHandlers(): void {
         reqControllers.set(reqKey, controller);
         try {
           await syncScopedDnrRules();
+          if (disconnected || controller.signal.aborted) return;
           const config = await getConfig();
+          if (disconnected || controller.signal.aborted) return;
           if (msg.mode === "chat") {
             const full = await completeAssistantChat({
               messages: msg.messages || [],
@@ -98,9 +106,9 @@ export function registerPortHandlers(): void {
               providerId: msg.providerId,
               config,
               signal: controller.signal,
-              onDelta: (delta, acc) => safePostPort(port, controller, { type: "delta", delta, full: acc }),
+              onDelta: (delta, acc) => safePostPort(port, controller, { type: "delta", ...reqIdProp, delta, full: acc }),
             });
-            safePostPort(port, controller, { type: "done", full });
+            safePostPort(port, controller, { type: "done", ...reqIdProp, full });
             return;
           }
           const { translations } = await translateTextsWithMeta([msg.text || ""], config, {
@@ -110,14 +118,15 @@ export function registerPortHandlers(): void {
             to: msg.to,
             signal: controller.signal,
             onDelta: (delta, full) => {
-              safePostPort(port, controller, { type: "delta", delta, full });
+              safePostPort(port, controller, { type: "delta", ...reqIdProp, delta, full });
             },
           });
-          safePostPort(port, controller, { type: "done", full: translations[0] || "" });
+          safePostPort(port, controller, { type: "done", ...reqIdProp, full: translations[0] || "" });
         } catch (err) {
-          if (!controller.signal.aborted) {
+          if (!disconnected && !controller.signal.aborted) {
             safePostPort(port, controller, {
               type: "error",
+              ...reqIdProp,
               error: scrubErrorMessage(err instanceof Error ? err.message : String(err)),
             });
           }
@@ -130,6 +139,7 @@ export function registerPortHandlers(): void {
 
     if (port.name === "translateStream") {
       const reqControllers = new Map<string, AbortController>();
+      let disconnected = false;
       const abortAll = (reason: Error) => {
         for (const ctrl of reqControllers.values()) {
           try {
@@ -138,8 +148,12 @@ export function registerPortHandlers(): void {
         }
         reqControllers.clear();
       };
-      port.onDisconnect.addListener(() => abortAll(new Error("Port disconnected")));
+      port.onDisconnect.addListener(() => {
+        disconnected = true;
+        abortAll(new Error("Port disconnected"));
+      });
       port.onMessage.addListener(async (rawMsg: unknown) => {
+        if (disconnected) return;
         const msg = rawMsg as TranslateStreamMessage | null | undefined;
         if (msg?.type === "abort") {
           if (msg.requestId && reqControllers.has(msg.requestId)) {
@@ -165,7 +179,7 @@ export function registerPortHandlers(): void {
           });
           safePostPort(port, controller, { type: "done", requestId: msg.requestId, value: res });
         } catch (err) {
-          if (!controller.signal.aborted) {
+          if (!disconnected && !controller.signal.aborted) {
             safePostPort(port, controller, {
               type: "error",
               requestId: msg.requestId,
@@ -176,6 +190,11 @@ export function registerPortHandlers(): void {
           if (reqControllers.get(reqKey) === controller) reqControllers.delete(reqKey);
         }
       });
+      return;
     }
+
+    try {
+      port.disconnect();
+    } catch {}
   });
 }

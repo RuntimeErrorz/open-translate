@@ -65,21 +65,25 @@ describe("content interaction modules & lifecycle", () => {
     shot.destroy();
   });
 
-  it("content/guard.js wires teardownFn retirement, Shadow DOM frame lookup, and about: iframe support", () => {
+  it("content/guard.js wires teardownFn retirement, Shadow DOM frame lookup, SW registry, and about: iframe support", () => {
     const src = fs.readFileSync(path.join(WORKSPACE, "content/guard.ts"), "utf8");
     assert.match(src, /let teardownFn = null/);
     assert.match(src, /teardownFn\?\.\(\)/);
     assert.match(src, /findFrameByWindow/);
     assert.match(src, /el\.shadowRoot/);
     assert.match(src, /location\.protocol === "about:"/);
+    assert.match(src, /registerGuardInstance/);
+    assert.match(src, /retireGuardInstance/);
+    assert.doesNotMatch(src, /new BroadcastChannel/);
   });
 
-  it("content/main.js returns AbortController-backed destroy() and supports setTranslationArea", () => {
+  it("content/main.js returns AbortController-backed destroy() and supports setTranslationArea & SW configUpdated", () => {
     const src = fs.readFileSync(path.join(WORKSPACE, "content/main.ts"), "utf8");
     assert.match(src, /new AbortController\(\)/);
     assert.match(src, /return function destroy\(\)/);
     assert.match(src, /case "setTranslationArea":/);
-    assert.match(src, /chrome\.storage\?\.onChanged\?\.removeListener/);
+    assert.match(src, /case "configUpdated":/);
+    assert.match(src, /detachEditStoreListener/);
     assert.match(src, /chrome\.runtime\?\.onMessage\?\.removeListener/);
   });
 });

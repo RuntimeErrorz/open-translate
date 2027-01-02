@@ -4,6 +4,7 @@
  */
 
 let dnrReadyPromise: Promise<void> | null = null;
+let dnrSyncChain: Promise<void> = Promise.resolve();
 
 // Register extension-scoped DNR session rules (initiatorDomains = [chrome.runtime.id])
 // so local LLM Origin rewrites NEVER apply to arbitrary third-party webpages (CSRF protection).
@@ -87,19 +88,18 @@ export async function syncScopedDnrRules({ force = false }: { force?: boolean } 
         },
       },
     ];
-    try {
-      await chrome.declarativeNetRequest.updateSessionRules({
-        removeRuleIds: [1001, 1002, 1003],
-        addRules: rules,
-      });
-    } catch {
-      // Ignore on browsers without session DNR support
-    }
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [1001, 1002, 1003],
+      addRules: rules,
+    });
   };
-  dnrReadyPromise = run().catch(() => {
-    dnrReadyPromise = null;
+  const task = dnrSyncChain.then(run, run);
+  dnrSyncChain = task.catch(() => {});
+  const pending = task.catch(() => {
+    if (dnrReadyPromise === pending) dnrReadyPromise = null;
   });
-  return dnrReadyPromise;
+  dnrReadyPromise = pending;
+  return pending;
 }
 
 // Per-tab PageBadge helper

@@ -139,6 +139,7 @@ export class ScreenshotAreaTranslator {
   }
 
   _closeResultCard(): void {
+    this.reqGen += 1;
     clearTimeout(this._copyResetTimer);
     this._copyResetTimer = undefined;
     if (this._resultAbort) {
@@ -178,10 +179,12 @@ export class ScreenshotAreaTranslator {
     this.holdKeyDown = false;
 
     const canvas = document.createElement("canvas");
-    canvas.width = window.innerWidth;
-    canvas.height = window.innerHeight;
+    const initVw = document.documentElement?.clientWidth || window.innerWidth;
+    const initVh = document.documentElement?.clientHeight || window.innerHeight;
+    canvas.width = initVw;
+    canvas.height = initVh;
     canvas.style.cssText =
-      "position:fixed;inset:0;width:100vw;height:100vh;z-index:2147483647;cursor:crosshair;background:rgba(15,23,42,0.16);";
+      "position:fixed;inset:0;width:100%;height:100%;z-index:2147483647;cursor:crosshair;background:rgba(15,23,42,0.16);";
     document.documentElement.appendChild(canvas);
     this.activeOverlay = canvas;
 
@@ -210,7 +213,7 @@ export class ScreenshotAreaTranslator {
     const cleanup = (): void => {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
-      window.removeEventListener("keydown", onEsc);
+      window.removeEventListener("keydown", onEsc, true);
       window.removeEventListener("blur", cleanup);
       window.removeEventListener("contextmenu", onCancel);
       canvas.remove();
@@ -250,11 +253,16 @@ export class ScreenshotAreaTranslator {
 
     const onUp = async (): Promise<void> => {
       if (!dragging) return;
-      const viewport: ScreenshotViewport = { vw: window.innerWidth, vh: window.innerHeight };
-      const cx0 = Math.max(0, Math.min(viewport.vw, x0));
-      const cx1 = Math.max(0, Math.min(viewport.vw, x1));
-      const cy0 = Math.max(0, Math.min(viewport.vh, y0));
-      const cy1 = Math.max(0, Math.min(viewport.vh, y1));
+      const vv = window.visualViewport;
+      const vw = vv && vv.scale > 1.01 ? vv.width : document.documentElement?.clientWidth || window.innerWidth;
+      const vh = vv && vv.scale > 1.01 ? vv.height : document.documentElement?.clientHeight || window.innerHeight;
+      const offX = vv && vv.scale > 1.01 ? vv.offsetLeft : 0;
+      const offY = vv && vv.scale > 1.01 ? vv.offsetTop : 0;
+      const viewport: ScreenshotViewport = { vw, vh };
+      const cx0 = Math.max(0, Math.min(viewport.vw, x0 - offX));
+      const cx1 = Math.max(0, Math.min(viewport.vw, x1 - offX));
+      const cy0 = Math.max(0, Math.min(viewport.vh, y0 - offY));
+      const cy1 = Math.max(0, Math.min(viewport.vh, y1 - offY));
       const bounds: ScreenshotBounds = {
         left: Math.min(cx0, cx1),
         top: Math.min(cy0, cy1),
@@ -269,12 +277,15 @@ export class ScreenshotAreaTranslator {
     canvas.addEventListener("mousedown", onDown);
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
-    window.addEventListener("keydown", onEsc);
+    window.addEventListener("keydown", onEsc, true);
     window.addEventListener("blur", cleanup);
     window.addEventListener("contextmenu", onCancel);
   }
 
   async _captureAndTranslate(bounds: ScreenshotBounds, viewport: ScreenshotViewport | null = null): Promise<void> {
+    // Wait 2 frames so the translucent overlay is completely gone before captureVisibleTab
+    // (and NEVER render the loading card before captureVisibleTab, or it would cover the screenshot!)
+    this._closeResultCard();
     const myGen = ++this.reqGen;
     const anchorRect: AnchorRectInput = {
       left: bounds.left,
@@ -283,9 +294,6 @@ export class ScreenshotAreaTranslator {
       bottom: bounds.top + bounds.height,
     };
     try {
-      // Wait 2 frames so the translucent overlay is completely gone before captureVisibleTab
-      // (and NEVER render the loading card before captureVisibleTab, or it would cover the screenshot!)
-      this._closeResultCard();
       await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
       if (myGen !== this.reqGen || this._destroyed) return;
       const fullDataUrl = await this.rpcCall<string>("captureVisibleTab");
@@ -437,8 +445,8 @@ export function cropScreenshotDataUrl(
   viewport: ScreenshotViewport | null = null,
 ): Promise<string> {
   return new Promise<string>((resolve, reject) => {
-    const vw = Number(viewport?.vw) || window.innerWidth;
-    const vh = Number(viewport?.vh) || window.innerHeight;
+    const vw = Number(viewport?.vw) || document.documentElement?.clientWidth || window.innerWidth;
+    const vh = Number(viewport?.vh) || document.documentElement?.clientHeight || window.innerHeight;
     if (!vw || !vh) {
       reject(new Error("无效的视口尺寸"));
       return;

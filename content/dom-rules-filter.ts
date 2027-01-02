@@ -248,13 +248,14 @@ export function findMatchingSelectorRegexDetail(el: Element | null | undefined, 
   if (typeof regexSpec === "object") {
     const text = (el.textContent || "").trim();
     for (const [sel, patterns] of Object.entries(regexSpec)) {
-      if (!Array.isArray(patterns) || !patterns.length) continue;
+      const list = Array.isArray(patterns) ? patterns : typeof patterns === "string" && patterns ? [patterns] : [];
+      if (!list.length) continue;
       let matched = false;
       try {
         matched = Boolean(el.matches?.(sel) || el.closest?.(sel));
       } catch {}
       if (!matched) continue;
-      for (const raw of patterns) {
+      for (const raw of list) {
         const re = getCachedRegex(raw, "");
         if (re?.test(text)) return `${sel} ~ ${raw}`;
       }
@@ -429,6 +430,16 @@ export function isExcludedElement(
   // <pre>, [contenteditable], excludeSelectors) protect elements rendered inside ShadowRoots.
   const shadowHost = (el.getRootNode?.() as ShadowRoot | undefined)?.host;
   if (shadowHost && shadowHost.nodeType === 1 && shadowHost !== el) {
+    if (rescuedBySkipIgnore) {
+      return isExcludedElement(shadowHost, [], [], {
+        allowPre,
+        excludeSelectorsRegexes: [],
+        excludeTagSet,
+        allowNotranslate: true,
+        includeSelectors,
+        skipIgnoreSelectors,
+      });
+    }
     return isExcludedElement(shadowHost, excludeSelectors, stayOriginalSelectors, {
       allowPre,
       excludeSelectorsRegexes,
@@ -695,7 +706,24 @@ export function waitForRuleSelectors(
     });
 
     try {
-      obs.observe(target as Node, { childList: true, subtree: true });
+      const observer = obs;
+      observer.observe(target as Node, { childList: true, subtree: true });
+      const observeOpenShadowRoots = (rootNode: ParentNode, budget: { remaining: number }): void => {
+        if (budget.remaining <= 0) return;
+        const els = typeof (rootNode as Element).querySelectorAll === "function" ? (rootNode as Element).querySelectorAll("*") : [];
+        for (const node of els) {
+          if (budget.remaining <= 0) break;
+          budget.remaining -= 1;
+          const sr = (node as Element).shadowRoot;
+          if (sr && !isOwnExtensionShadowHost(node as Element)) {
+            try {
+              observer.observe(sr, { childList: true, subtree: true });
+              observeOpenShadowRoots(sr, budget);
+            } catch {}
+          }
+        }
+      };
+      observeOpenShadowRoots(target, { remaining: 500 });
     } catch {
       finish({ matched: false, timedOut: false, aborted: false });
       return;

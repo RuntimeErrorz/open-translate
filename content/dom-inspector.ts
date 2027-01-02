@@ -4,7 +4,14 @@
  */
 
 import type { LanguagePairSpec } from "../shared/lang.ts";
-import type { OpenTranslateConfig, SiteRule, TranslationArea } from "../shared/types.ts";
+import type {
+  OpenTranslateConfig,
+  SiteRule,
+  SiteRuleLayer,
+  SiteRuleMatchTrace,
+  SiteRuleTrace,
+  TranslationArea,
+} from "../shared/types.ts";
 import {
   MAIN_AREA_CHROME_SELECTOR,
   TRANSLATED_ATTR,
@@ -39,6 +46,13 @@ export interface DiagnoseElementConfig extends Partial<OpenTranslateConfig> {
 export interface DiagnoseElementOptions {
   translationArea?: TranslationArea | string;
   root?: QueryScope | null;
+  trace?: SiteRuleTrace | null;
+}
+
+export interface MatchedRuleSource {
+  ruleId: string;
+  layer: SiteRuleLayer;
+  field: string;
 }
 
 export interface ElementDiagnosisResult {
@@ -47,12 +61,27 @@ export interface ElementDiagnosisResult {
   status: string;
   reason: string;
   matchedSelector: string | null;
+  matchedRuleSource: MatchedRuleSource | null;
+  activeRuleChain: SiteRuleMatchTrace[];
   siteRuleId: string;
   effectiveArea: TranslationArea | string;
   suggestedSelector: string;
   matchCount: number;
   tagName: string;
   sampleText: string;
+}
+
+export interface RuleDiffSimulationOptions {
+  translationArea?: TranslationArea | string;
+  maxElements?: number;
+}
+
+export interface RuleDiffSimulationResult {
+  newlyTranslated: Element[];
+  newlyExcluded: Element[];
+  unchangedCount: number;
+  scannedCount: number;
+  truncated: boolean;
 }
 
 function escapeCssToken(str: unknown): string {
@@ -154,17 +183,42 @@ export function generateRuleSelector(el: Element | null | undefined): string {
   return direct;
 }
 
+function lookupRuleSource(
+  trace: SiteRuleTrace | null | undefined,
+  fields: string[],
+  selector?: string | null,
+): MatchedRuleSource | null {
+  if (!trace) return null;
+  if (selector) {
+    for (const field of fields) {
+      const owner = trace.selectorOwners?.[field]?.[selector];
+      if (owner) {
+        return { ruleId: owner.ruleId, layer: owner.layer, field };
+      }
+    }
+  }
+  for (const field of fields) {
+    const list = trace.fieldContributions?.[field];
+    const contrib = Array.isArray(list) && list.length ? list[list.length - 1] : null;
+    if (contrib) {
+      return { ruleId: contrib.ruleId, layer: contrib.layer, field };
+    }
+  }
+  return null;
+}
+
 /**
  * Explains exactly why an element will or will not be translated under the active SiteRule & config.
- * Powers the zero-code visual Rule Inspector & Picker.
+ * Powers the zero-code visual Rule Inspector & Studio v2.
  */
 export function diagnoseElement(
   el: Element | null | undefined,
   siteRule: SiteRule | null = null,
   config: DiagnoseElementConfig = {},
-  { translationArea = "all", root = null }: DiagnoseElementOptions = {},
+  { translationArea = "all", root = null, trace = null }: DiagnoseElementOptions = {},
 ): ElementDiagnosisResult {
   const siteRuleId = siteRule?.id || "general";
+  const activeRuleChain = trace?.matchedRules ? [...trace.matchedRules] : [];
   if (!el || el.nodeType !== 1) {
     return {
       eligible: false,
@@ -172,6 +226,8 @@ export function diagnoseElement(
       status: "invalid",
       reason: "非有效 DOM 元素",
       matchedSelector: null,
+      matchedRuleSource: null,
+      activeRuleChain,
       siteRuleId,
       effectiveArea: translationArea,
       suggestedSelector: "",
@@ -200,12 +256,15 @@ export function diagnoseElement(
     status: string,
     reason: string,
     matchedSelector: string | null = null,
+    matchedRuleSource: MatchedRuleSource | null = null,
   ): ElementDiagnosisResult => ({
     eligible,
     alreadyTranslated,
     status,
     reason,
     matchedSelector,
+    matchedRuleSource,
+    activeRuleChain,
     siteRuleId,
     effectiveArea: translationArea,
     suggestedSelector,
@@ -234,7 +293,13 @@ export function diagnoseElement(
     return makeResult(false, "excluded_tag", "位于 SVG / MathML 容器内", "svg, math");
   }
   if (!(isPreLike && tagUpper === "PRE") && ctx.excludeTagSet.has(tagUpper)) {
-    return makeResult(false, "excluded_tag", `标签 <${tagName}> 默认排除翻译`, tagName);
+    return makeResult(
+      false,
+      "excluded_tag",
+      `标签 <${tagName}> 默认排除翻译`,
+      tagName,
+      lookupRuleSource(trace, ["excludeTags", "stayOriginalTags"], tagName),
+    );
   }
   if (htmlEl.isContentEditable || el.closest?.(CONTENTEDITABLE_SELECTOR)) {
     return makeResult(false, "excluded_editable", "处于可编辑输入区域 (contenteditable)", CONTENTEDITABLE_SELECTOR);
@@ -263,15 +328,28 @@ export function diagnoseElement(
   if (!rescuedBySkipIgnore) {
     const stayHit = findMatchingSelectorDetail(el, ctx.stayOriginalSelectors);
     if (stayHit) {
-      return makeResult(false, "stay_original", `命中保持原文选择器: ${stayHit.selector}`, stayHit.selector);
+      return makeResult(
+        false,
+        "stay_original",
+        `命中保持原文选择器: ${stayHit.selector}`,
+        stayHit.selector,
+        lookupRuleSource(trace, ["stayOriginalSelectors"], stayHit.selector),
+      );
     }
     const regexMatchDetail = findMatchingSelectorRegexDetail(el, ctx.excludeSelectorsRegexes);
     if (regexMatchDetail !== null) {
-      return makeResult(false, "excluded_by_rule", "命中站点排除正则 (excludeSelectorsRegexes)", regexMatchDetail);
+      return makeResult(
+        false,
+        "excluded_by_rule",
+        "命中站点排除正则 (excludeSelectorsRegexes)",
+        regexMatchDetail,
+        lookupRuleSource(trace, ["excludeSelectorsRegexes"], regexMatchDetail),
+      );
     }
   }
 
   if (ctx.excludeSelectors?.length) {
+    const excludeFields = translationArea !== "main" ? ["coreExcludeSelectors", "excludeSelectors"] : ["excludeSelectors"];
     for (const sel of ctx.excludeSelectors) {
       let direct = false;
       let ancestorHit: Element | null = null;
@@ -294,14 +372,26 @@ export function diagnoseElement(
           (ctx.skipIgnoreSelectors?.length && matchesSelectorDirect(ancestorHit, ctx.skipIgnoreSelectors)) ||
           (ctx.includeSelectors?.length && matchesSelectorDirect(ancestorHit, ctx.includeSelectors));
         if (!ancestorRescued && !rescuedBySkipIgnore) {
-          return makeResult(false, "excluded_by_rule", `祖先节点命中排除规则: ${sel}`, sel);
+          return makeResult(
+            false,
+            "excluded_by_rule",
+            `祖先节点命中排除规则: ${sel}`,
+            sel,
+            lookupRuleSource(trace, excludeFields, sel),
+          );
         }
       }
       if (direct) {
         const selfRescued =
           rescuedBySkipIgnore || (ctx.includeSelectors?.length && matchesSelectorDirect(el, ctx.includeSelectors));
         if (!selfRescued) {
-          return makeResult(false, "excluded_by_rule", `命中排除规则选择器: ${sel}`, sel);
+          return makeResult(
+            false,
+            "excluded_by_rule",
+            `命中排除规则选择器: ${sel}`,
+            sel,
+            lookupRuleSource(trace, excludeFields, sel),
+          );
         }
       }
     }
@@ -311,7 +401,7 @@ export function diagnoseElement(
     return makeResult(false, "invisible", "元素当前不可见（display:none / hidden / 零尺寸）");
   }
 
-  if (translationArea === "main" && el.matches?.(MAIN_AREA_CHROME_SELECTOR)) {
+  if (translationArea === "main" && el.closest?.(MAIN_AREA_CHROME_SELECTOR)) {
     return makeResult(false, "outside_main_area", "仅正文区模式下跳过了导航/侧栏/页眉页脚", MAIN_AREA_CHROME_SELECTOR);
   }
 
@@ -328,16 +418,126 @@ export function diagnoseElement(
   }
 
   if (!isTranslatableText(rawText, ctx.minTextCount, ctx.noTranslateRegexes, ctx.minWordCount)) {
-    return makeResult(false, "non_translatable_text", "文本过短、纯数字/符号或命中忽略正则");
+    return makeResult(
+      false,
+      "non_translatable_text",
+      "文本过短、纯数字/符号或命中忽略正则",
+      null,
+      lookupRuleSource(trace, ["noTranslateRegexp", "excludeRegexps", "minTextCount", "minWordCount"]),
+    );
   }
 
   if (!ctx.skipTargetLangCheck && isAlreadyTargetLanguage(rawText, targetLanguage, ctx.configuredPairs)) {
     return makeResult(false, "already_target_lang", `文本已被识别为目标语言 (${targetLanguage})`);
   }
 
+  let positiveSource: MatchedRuleSource | null = null;
+  let positiveSel: string | null = null;
+  if (rescuedBySkipIgnore) {
+    const skipHit = findMatchingSelectorDetail(el, ctx.skipIgnoreSelectors);
+    if (skipHit) {
+      positiveSel = skipHit.selector;
+      positiveSource = lookupRuleSource(trace, ["skipIgnoreSelectors"], skipHit.selector);
+    }
+  }
+  if (!positiveSource && ctx.includeSelectors?.length) {
+    const incHit = findMatchingSelectorDetail(el, ctx.includeSelectors);
+    if (incHit) {
+      positiveSel = incHit.selector;
+      positiveSource = lookupRuleSource(trace, ["selectors"], incHit.selector);
+    }
+  }
+  if (!positiveSource && ctx.atomicBlockSelectors?.length) {
+    const atomicHit = findMatchingSelectorDetail(el, ctx.atomicBlockSelectors);
+    if (atomicHit) {
+      positiveSel = atomicHit.selector;
+      positiveSource = lookupRuleSource(trace, ["atomicBlockSelectors"], atomicHit.selector);
+    }
+  }
+
   return makeResult(
     true,
     "eligible",
     alreadyTranslated ? "已翻译（符合当前规则，可按需排除或调整）" : "可翻译（将被引擎纳入翻译队列）",
+    positiveSel,
+    positiveSource,
   );
+}
+
+const DIFF_SKIP_TAGS = new Set([
+  "HTML",
+  "HEAD",
+  "BODY",
+  "SCRIPT",
+  "STYLE",
+  "NOSCRIPT",
+  "TEMPLATE",
+  "META",
+  "LINK",
+  "TITLE",
+  "SVG",
+  "PATH",
+  "MATH",
+  "BR",
+  "HR",
+  "IMG",
+  "VIDEO",
+  "AUDIO",
+  "CANVAS",
+  "IFRAME",
+]);
+
+/**
+ * Pure, bounded Dry-Run rule impact simulation for Rule Studio v2.
+ * Compares element eligibility under `currentRule` vs `candidateRule` without modifying storage or DOM.
+ */
+export function simulateRuleDiff(
+  root: QueryScope | null | undefined,
+  currentRule: SiteRule | null,
+  candidateRule: SiteRule | null,
+  config: DiagnoseElementConfig = {},
+  { translationArea = "all", maxElements = 400 }: RuleDiffSimulationOptions = {},
+): RuleDiffSimulationResult {
+  const newlyTranslated: Element[] = [];
+  const newlyExcluded: Element[] = [];
+  let unchangedCount = 0;
+  let scannedCount = 0;
+  let truncated = false;
+  if (!root || typeof root.querySelectorAll !== "function") {
+    return { newlyTranslated, newlyExcluded, unchangedCount, scannedCount, truncated };
+  }
+
+  const limit = Math.max(20, Math.min(2000, Number(maxElements) || 400));
+  const queryBase: QueryScope =
+    "body" in root && root.body ? (root.body as Element) : root;
+  const all = queryBase.querySelectorAll("*");
+
+  for (let i = 0; i < all.length; i++) {
+    if (scannedCount >= limit) {
+      truncated = true;
+      break;
+    }
+    const el = all[i];
+    if (!el || el.nodeType !== 1) continue;
+    const tag = upperTagOf(el);
+    if (DIFF_SKIP_TAGS.has(tag)) continue;
+    if (isOwnExtensionShadowHost(el) || el.classList?.contains(WRAPPER_CLASS) || el.closest?.(`.${WRAPPER_CLASS}`)) {
+      continue;
+    }
+    const txt = ((el as HTMLElement).innerText ?? el.textContent ?? "").trim();
+    if (!txt) continue;
+
+    scannedCount += 1;
+    const before = diagnoseElement(el, currentRule, config, { translationArea, root });
+    const after = diagnoseElement(el, candidateRule, config, { translationArea, root });
+    if (!before.eligible && after.eligible) {
+      newlyTranslated.push(el);
+    } else if (before.eligible && !after.eligible) {
+      newlyExcluded.push(el);
+    } else {
+      unchangedCount += 1;
+    }
+  }
+
+  return { newlyTranslated, newlyExcluded, unchangedCount, scannedCount, truncated };
 }

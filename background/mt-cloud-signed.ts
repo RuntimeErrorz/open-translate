@@ -50,7 +50,9 @@ export async function translateAzureTranslator(
     { signal, timeoutMs: Number(cfg.timeoutMs) || 25000 },
   );
   const data = (await parseMtJson(res, "Azure Translator")) as unknown;
-  if (!Array.isArray(data)) throw new Error("Azure Translator returned invalid response");
+  if (!Array.isArray(data) || data.length !== texts.length) {
+    throw new Error("Azure Translator returned invalid response");
+  }
   return (data as Array<{ translations?: Array<{ text?: string }> }>).map((item, idx) => {
     const raw = item?.translations?.[0]?.text;
     if (typeof raw !== "string") return texts[idx];
@@ -66,7 +68,9 @@ export async function translateVolcengine(
 ): Promise<string[]> {
   if (!cfg.accessKeyId || !cfg.secretKey) throw new Error("Volcengine requires AccessKey ID and SecretKey.");
   const base = (cfg.apiUrl || "https://open.volcengineapi.com").replace(/\/+$/, "");
-  const host = new URL(base).host;
+  const parsedBase = new URL(base);
+  const host = parsedBase.host;
+  const canonicalUri = parsedBase.pathname || "/";
   const query = "Action=TranslateText&Version=2020-06-01";
   const body = JSON.stringify({
     SourceLanguage: LANGUAGE_MAPS.volcengine[from] ?? "",
@@ -80,7 +84,7 @@ export async function translateVolcengine(
   const bodyHash = await sha256Hex(body);
   const signedHeaders = "content-type;host;x-content-sha256;x-date";
   const canonicalHeaders = `content-type:${contentType}\nhost:${host}\nx-content-sha256:${bodyHash}\nx-date:${xDate}\n`;
-  const canonicalRequest = `POST\n/\n${query}\n${canonicalHeaders}\n${signedHeaders}\n${bodyHash}`;
+  const canonicalRequest = `POST\n${canonicalUri}\n${query}\n${canonicalHeaders}\n${signedHeaders}\n${bodyHash}`;
   const scope = `${shortDate}/${region}/translate/request`;
   const stringToSign = `HMAC-SHA256\n${xDate}\n${scope}\n${await sha256Hex(canonicalRequest)}`;
   const kDate = await hmac("SHA-256", cfg.secretKey, shortDate);
@@ -119,7 +123,9 @@ export async function translateTencent(
 ): Promise<string[]> {
   if (!cfg.secretId || !cfg.secretKey) throw new Error("Tencent TMT requires SecretId and SecretKey.");
   const base = cfg.apiUrl || "https://tmt.tencentcloudapi.com";
-  const host = new URL(base).host;
+  const parsedBase = new URL(base);
+  const host = parsedBase.host;
+  const canonicalUri = parsedBase.pathname || "/";
   const results: string[] = [];
   for (const text of texts) {
     const body = JSON.stringify({
@@ -133,7 +139,7 @@ export async function translateTencent(
     const contentType = "application/json; charset=utf-8";
     const signedHeaders = "content-type;host;x-tc-action";
     const canonicalHeaders = `content-type:${contentType}\nhost:${host}\nx-tc-action:texttranslate\n`;
-    const canonicalRequest = `POST\n/\n\n${canonicalHeaders}\n${signedHeaders}\n${await sha256Hex(body)}`;
+    const canonicalRequest = `POST\n${canonicalUri}\n\n${canonicalHeaders}\n${signedHeaders}\n${await sha256Hex(body)}`;
     const scope = `${date}/tmt/tc3_request`;
     const stringToSign = `TC3-HMAC-SHA256\n${timestamp}\n${scope}\n${await sha256Hex(canonicalRequest)}`;
     const kDate = await hmac("SHA-256", `TC3${cfg.secretKey}`, date);
@@ -157,8 +163,12 @@ export async function translateTencent(
       { signal, timeoutMs: Number(cfg.timeoutMs) || 25000 },
     );
     const json = await parseMtJson(res, "Tencent TMT");
-    const resp = json?.Response as { Error?: { Message?: string }; TargetText?: string } | undefined;
-    if (resp?.Error) throw new Error(resp.Error.Message || "Tencent TMT error");
+    const resp = json?.Response as { Error?: { Code?: string; Message?: string }; TargetText?: string } | undefined;
+    if (resp?.Error) {
+      const err: HttpError = new Error(resp.Error.Message || "Tencent TMT error");
+      if (resp.Error.Code === "RequestLimitExceeded") err.status = 429;
+      throw err;
+    }
     results.push(resp?.TargetText ?? text);
   }
   return results;
@@ -241,7 +251,11 @@ export async function translateYoudao(
       { signal, timeoutMs: Number(cfg.timeoutMs) || 20000 },
     );
     const json = await parseMtJson(res, "Youdao");
-    if (json?.errorCode && json.errorCode !== "0") throw new Error(`Youdao error ${json.errorCode}`);
+    if (json?.errorCode && json.errorCode !== "0") {
+      const err: HttpError = new Error(`Youdao error ${json.errorCode}`);
+      if (String(json.errorCode) === "411") err.status = 429;
+      throw err;
+    }
     const translation = Array.isArray(json?.translation) ? (json.translation as string[]) : undefined;
     results.push(translation?.[0] ?? text);
   }
@@ -254,6 +268,8 @@ export async function translateAliyun(
   { from = "auto", to = "zh-CN", signal }: MtTranslateOptions = {},
 ): Promise<string[]> {
   if (!cfg.accessKeyId || !cfg.accessKeySecret) throw new Error("Aliyun requires accessKeyId and accessKeySecret.");
+  const region = cfg.region || "cn-hangzhou";
+  const endpoint = cfg.apiUrl || `https://mt.${region}.aliyuncs.com/`;
   const results: string[] = [];
   for (const text of texts) {
     const params: Record<string, string> = {
@@ -261,7 +277,7 @@ export async function translateAliyun(
       Action: "TranslateGeneral",
       Format: "JSON",
       FormatType: "text",
-      RegionId: cfg.region || "cn-hangzhou",
+      RegionId: region,
       Scene: "general",
       SignatureMethod: "HMAC-SHA1",
       SignatureNonce: crypto.randomUUID(),
@@ -278,7 +294,7 @@ export async function translateAliyun(
       .join("&");
     params.Signature = toBase64(await hmac("SHA-1", `${cfg.accessKeySecret}&`, `POST&%2F&${percentEncode(canonical)}`));
     const res = await fetchMtWithRetry(
-      cfg.apiUrl || "https://mt.cn-hangzhou.aliyuncs.com/",
+      endpoint,
       {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -288,6 +304,12 @@ export async function translateAliyun(
     );
     const json = await parseMtJson(res, "Aliyun");
     const dataObj = json?.Data as { Translated?: string } | undefined;
+    const codeStr = json?.Code !== undefined ? String(json.Code) : "";
+    if (codeStr && codeStr !== "200") {
+      const err: HttpError = new Error((typeof json?.Message === "string" && json.Message) || `Aliyun error ${codeStr}`);
+      if (codeStr === "10008") err.status = 429;
+      throw err;
+    }
     if (typeof json?.Message === "string" && json.Message && dataObj?.Translated === undefined) {
       throw new Error(json.Message);
     }

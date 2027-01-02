@@ -3,6 +3,8 @@
  * Used across Content Scripts, Popup, SidePanel, and Options to eliminate duplicated wrappers.
  */
 
+import type { RpcMethodMap, TabActionMap } from "./types.ts";
+
 const RPC_NAMESPACE = "bilingualFlow";
 
 export interface RpcOptions {
@@ -20,6 +22,16 @@ export interface TabMessageResult<T = unknown> {
   error?: string;
 }
 
+export function rpc<K extends keyof RpcMethodMap>(
+  method: K,
+  data?: RpcMethodMap[K]["req"] | Record<string, unknown>,
+  opts?: RpcOptions,
+): Promise<RpcMethodMap[K]["res"]>;
+export function rpc<T = unknown>(
+  method: string,
+  data?: Record<string, unknown>,
+  opts?: RpcOptions,
+): Promise<T>;
 export function rpc<T = unknown>(
   method: string,
   data: Record<string, unknown> = {},
@@ -66,6 +78,18 @@ export async function getActiveTab(): Promise<chrome.tabs.Tab | null> {
   return tab || null;
 }
 
+export function sendTabMessage<K extends keyof TabActionMap>(
+  tabId: number | null | undefined,
+  action: K,
+  payload?: TabActionMap[K]["req"] | Record<string, unknown>,
+  opts?: TabMessageOptions,
+): Promise<TabMessageResult<TabActionMap[K]["res"]>>;
+export function sendTabMessage<T = unknown>(
+  tabId: number | null | undefined,
+  action: string,
+  payload?: Record<string, unknown>,
+  opts?: TabMessageOptions,
+): Promise<TabMessageResult<T>>;
 export function sendTabMessage<T = unknown>(
   tabId: number | null | undefined,
   action: string,

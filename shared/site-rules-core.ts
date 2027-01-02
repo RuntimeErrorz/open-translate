@@ -5,7 +5,17 @@
  */
 
 import { CURATED_HAND_TUNED_RULES, GENERAL_DEFAULTS_OVERLAY } from "./curated-rules.ts";
-import type { OpenTranslateConfig, SiteRule, TranslationArea, ValidationResult } from "./types.ts";
+import type {
+  MergedSiteRuleResult,
+  OpenTranslateConfig,
+  SiteRule,
+  SiteRuleFieldContribution,
+  SiteRuleLayer,
+  SiteRuleMatchTrace,
+  SiteRuleTrace,
+  TranslationArea,
+  ValidationResult,
+} from "./types.ts";
 
 export { CURATED_HAND_TUNED_RULES, GENERAL_DEFAULTS_OVERLAY };
 
@@ -22,36 +32,42 @@ export interface ResolveSiteRuleOptions {
   includeGeneral?: boolean;
 }
 
-const ADDITIONAL_FIELD_MAP = Object.freeze({
-  additionalExcludeSelectors: "excludeSelectors",
-  additionalStayOriginalSelectors: "stayOriginalSelectors",
-  additionalAtomicBlockSelectors: "atomicBlockSelectors",
-  additionalExtraInlineSelectors: "extraInlineSelectors",
-  additionalExtraBlockSelectors: "extraBlockSelectors",
-  additionalInlineSelectors: "extraInlineSelectors",
-  additionalShadowRootSelectors: "shadowRootSelectors",
-  additionalMutationExcludeSelectors: "mutationExcludeSelectors",
-  additionalMouseHoverExcludeSelectors: "mouseHoverExcludeSelectors",
-  additionalLikePreSelectors: "likePreSelectors",
-  additionalIgnoreRichSelectors: "ignoreRichSelectors",
-  additionalExcludeSelectorsRegexes: "excludeSelectorsRegexes",
-  additionalInjectedCss: "injectedCss",
-  additionalGlobalStyles: "globalStyles",
-  additionalInitialGlobalAttributes: "initialGlobalAttributes",
-  additionalGlossaries: "glossaries",
-  additionalSelectors: "selectors",
-});
+const UNSAFE_RULE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
-const REMOVE_FIELD_MAP = Object.freeze({
-  removeSelectors: "selectors",
-  removeExcludeSelectors: "excludeSelectors",
-  removeStayOriginalSelectors: "stayOriginalSelectors",
-  removeAtomicBlockSelectors: "atomicBlockSelectors",
-  removeExtraBlockSelectors: "extraBlockSelectors",
-  removeExcludeTags: "excludeTags",
-  removeStayOriginalTags: "stayOriginalTags",
-  removeInjectedCss: "injectedCss",
-});
+const ADDITIONAL_FIELD_MAP: Readonly<Record<string, string>> = Object.freeze(
+  Object.assign(Object.create(null), {
+    additionalExcludeSelectors: "excludeSelectors",
+    additionalStayOriginalSelectors: "stayOriginalSelectors",
+    additionalAtomicBlockSelectors: "atomicBlockSelectors",
+    additionalExtraInlineSelectors: "extraInlineSelectors",
+    additionalExtraBlockSelectors: "extraBlockSelectors",
+    additionalInlineSelectors: "extraInlineSelectors",
+    additionalShadowRootSelectors: "shadowRootSelectors",
+    additionalMutationExcludeSelectors: "mutationExcludeSelectors",
+    additionalMouseHoverExcludeSelectors: "mouseHoverExcludeSelectors",
+    additionalLikePreSelectors: "likePreSelectors",
+    additionalIgnoreRichSelectors: "ignoreRichSelectors",
+    additionalExcludeSelectorsRegexes: "excludeSelectorsRegexes",
+    additionalInjectedCss: "injectedCss",
+    additionalGlobalStyles: "globalStyles",
+    additionalInitialGlobalAttributes: "initialGlobalAttributes",
+    additionalGlossaries: "glossaries",
+    additionalSelectors: "selectors",
+  }),
+);
+
+const REMOVE_FIELD_MAP: Readonly<Record<string, string>> = Object.freeze(
+  Object.assign(Object.create(null), {
+    removeSelectors: "selectors",
+    removeExcludeSelectors: "excludeSelectors",
+    removeStayOriginalSelectors: "stayOriginalSelectors",
+    removeAtomicBlockSelectors: "atomicBlockSelectors",
+    removeExtraBlockSelectors: "extraBlockSelectors",
+    removeExcludeTags: "excludeTags",
+    removeStayOriginalTags: "stayOriginalTags",
+    removeInjectedCss: "injectedCss",
+  }),
+);
 
 const DEFAULT_EXCLUDE_TAGS = [
   "TITLE", "LINK", "SCRIPT", "STYLE", "TEXTAREA", "SVG", "G", "NOSCRIPT",
@@ -67,6 +83,42 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
   const proto = Object.getPrototypeOf(v);
   return proto === Object.prototype || proto === null;
+}
+
+const NESTED_ATTR_MAP_FIELDS = new Set([
+  "initialGlobalAttributes",
+  "globalAttributes",
+]);
+
+function cloneSafePlainObject(
+  obj: Record<string, unknown>,
+  deepOneLevel = false,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (UNSAFE_RULE_KEYS.has(k) || v === undefined) continue;
+    out[k] = deepOneLevel && isPlainObject(v) ? cloneSafePlainObject(v, false) : v;
+  }
+  return out;
+}
+
+function mergeSafePlainObjects(
+  baseObj: Record<string, unknown>,
+  nextObj: Record<string, unknown>,
+  deepOneLevel = false,
+): Record<string, unknown> {
+  const out = cloneSafePlainObject(baseObj, deepOneLevel);
+  for (const [k, v] of Object.entries(nextObj)) {
+    if (UNSAFE_RULE_KEYS.has(k) || v === undefined) continue;
+    if (deepOneLevel && isPlainObject(out[k]) && isPlainObject(v)) {
+      out[k] = mergeSafePlainObjects(out[k] as Record<string, unknown>, v, false);
+    } else if (deepOneLevel && isPlainObject(v)) {
+      out[k] = cloneSafePlainObject(v, false);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
 }
 
 const PROTECTED_BASELINE_ARRAY_FIELDS = new Set([
@@ -141,16 +193,18 @@ export function mergeSiteRules(base: SiteRule | null | undefined, ...overrides: 
     for (const [key, value] of Object.entries(rule)) {
       if (
         value === undefined ||
+        UNSAFE_RULE_KEYS.has(key) ||
         key === "coreExcludeSelectors" ||
-        key in ADDITIONAL_FIELD_MAP ||
-        key in REMOVE_FIELD_MAP ||
+        Object.prototype.hasOwnProperty.call(ADDITIONAL_FIELD_MAP, key) ||
+        Object.prototype.hasOwnProperty.call(REMOVE_FIELD_MAP, key) ||
         key === "additionalMainFrameSelector"
       ) {
         continue;
       }
       const existing = result[key];
+      const deepAttr = NESTED_ATTR_MAP_FIELDS.has(key);
       if (isPlainObject(existing) && isPlainObject(value)) {
-        result[key] = { ...existing, ...value };
+        result[key] = mergeSafePlainObjects(existing, value, deepAttr);
       } else if (Array.isArray(value)) {
         if (rule.id !== "general" && generalBaselines.has(key)) {
           result[key] = unionUniqueItems(generalBaselines.get(key), value);
@@ -158,7 +212,7 @@ export function mergeSiteRules(base: SiteRule | null | undefined, ...overrides: 
           result[key] = [...value];
         }
       } else if (isPlainObject(value)) {
-        result[key] = { ...value };
+        result[key] = cloneSafePlainObject(value, deepAttr);
       } else {
         result[key] = value;
       }
@@ -170,10 +224,16 @@ export function mergeSiteRules(base: SiteRule | null | undefined, ...overrides: 
     }
 
     for (const [key, value] of Object.entries(rule)) {
-      const target = (ADDITIONAL_FIELD_MAP as Record<string, string>)[key];
+      if (!Object.prototype.hasOwnProperty.call(ADDITIONAL_FIELD_MAP, key)) continue;
+      const target = ADDITIONAL_FIELD_MAP[key];
       if (!target) continue;
       if (isPlainObject(value)) {
-        result[target] = { ...(isPlainObject(result[target]) ? (result[target] as Record<string, unknown>) : {}), ...value };
+        const deepAttr = NESTED_ATTR_MAP_FIELDS.has(target);
+        result[target] = mergeSafePlainObjects(
+          isPlainObject(result[target]) ? (result[target] as Record<string, unknown>) : {},
+          value,
+          deepAttr,
+        );
         continue;
       }
       if (!Array.isArray(value)) continue;
@@ -194,7 +254,8 @@ export function mergeSiteRules(base: SiteRule | null | undefined, ...overrides: 
     }
 
     for (const [key, value] of Object.entries(rule)) {
-      const target = (REMOVE_FIELD_MAP as Record<string, string>)[key];
+      if (!Object.prototype.hasOwnProperty.call(REMOVE_FIELD_MAP, key)) continue;
+      const target = REMOVE_FIELD_MAP[key];
       if (!target || !Array.isArray(value)) continue;
       if (key === "removeExcludeSelectors") {
         removeCoreExclude(value);
@@ -495,7 +556,7 @@ export function matchUrlPattern(url: string | null | undefined, patterns?: reado
   let href = "";
   try {
     parsedUrl = new URL(url);
-    host = parsedUrl.hostname.toLowerCase();
+    host = parsedUrl.hostname.toLowerCase().replace(/\.$/, "");
     effPort = effectivePortFromParts(parsedUrl.protocol, parsedUrl.port);
     href = parsedUrl.href;
   } catch {
@@ -534,9 +595,16 @@ export function matchUrlPattern(url: string | null | undefined, patterns?: reado
       const slashIdx = cleanBare.indexOf("/");
       const rawAuth = slashIdx < 0 ? cleanBare.slice(2) : cleanBare.slice(2, slashIdx);
       const { host: base, port: patPort } = splitHostPort(rawAuth);
-      const matchesHost = Boolean(host && (host === base || host.endsWith(`.${base}`)));
+      const matchesHost = Boolean(
+        host &&
+          (base.includes("*")
+            ? matchWildcardLinear(host, base) || matchWildcardLinear(host, `*.${base}`)
+            : host === base || host.endsWith(`.${base}`)),
+      );
       if (!matchesHost) return false;
-      if (patPort && (!effPort || effPort !== patPort)) return false;
+      if (patPort && (!effPort || (patPort.includes("*") ? !matchWildcardLinear(effPort, patPort) : effPort !== patPort))) {
+        return false;
+      }
       if (slashIdx < 0) return true;
       const tail = cleanBare.slice(slashIdx);
       if (tail.includes("*")) return matchUrlGlobLinear(href, `*://${lp}`);
@@ -616,33 +684,250 @@ export function resolveEffectiveTranslationArea(
   return config?.translationArea === "main" ? "main" : "all";
 }
 
-export function matchesRuleEntry(url: string, rule: SiteRule | null | undefined, doc: QueryDocLike | null = null): boolean {
-  if (!rule) return false;
-  const hasMatches = Array.isArray(rule.matches) && rule.matches.length > 0;
-  const hasSelectorMatches = Array.isArray(rule.selectorMatches) && rule.selectorMatches.length > 0;
-  if (!hasMatches && !hasSelectorMatches) return false;
-  if (hasMatches && !matchUrlPattern(url, rule.matches)) return false;
-  if (rule.excludeMatches?.length && matchUrlPattern(url, rule.excludeMatches)) return false;
+export function computePatternSpecificity(rawPattern: unknown): number {
+  const lp = String(rawPattern || "").trim().toLowerCase();
+  if (!lp) return 0;
+  if (lp === "*" || lp === "*://*/*" || lp === "<all_urls>") return 10;
 
-  if (hasSelectorMatches && rule.selectorMatches) {
-    if (!doc || typeof doc.querySelector !== "function") return false;
-    const qs = doc.querySelector.bind(doc);
-    return rule.selectorMatches.some((sel) => {
-      try {
-        return qs(sel) !== null;
-      } catch {
-        return false;
-      }
-    });
+  let rest = lp;
+  const schemeIdx = rest.indexOf("://");
+  if (schemeIdx >= 0) rest = rest.slice(schemeIdx + 3);
+  const clean = rest.replace(/\/+$/, "");
+  if (!clean) return 10;
+
+  const slashIdx = clean.indexOf("/");
+  const hostPart = slashIdx < 0 ? clean : clean.slice(0, slashIdx);
+  const pathPart = slashIdx < 0 ? "" : clean.slice(slashIdx);
+  const nonStarHostLen = hostPart.replace(/\*/g, "").length;
+
+  let score = 0;
+  if (hostPart === "*") {
+    score = 20;
+  } else if (hostPart.startsWith("*.")) {
+    const base = hostPart.slice(2);
+    score = base.includes("*") ? 100 + nonStarHostLen : 200 + nonStarHostLen;
+  } else if (hostPart.includes("*")) {
+    score = 100 + nonStarHostLen;
+  } else {
+    score = 300 + nonStarHostLen;
   }
-  return true;
+
+  if (pathPart) {
+    const nonStarPathLen = pathPart.replace(/\*/g, "").length;
+    const exactPathBonus = pathPart.includes("*") ? 0 : 80;
+    score += 200 + exactPathBonus + Math.min(200, nonStarPathLen * 2);
+  }
+  return score;
 }
 
-/**
- * Resolve & merge rules using an explicitly supplied `generatedRules` slice (from SW bootstrap)
- * so content scripts never load the 230KB full corpus.
- */
-export function resolveMergedSiteRuleWithGenerated(
+export function computeRuleMatchDetail(
+  url: string,
+  rule: SiteRule | null | undefined,
+  doc: QueryDocLike | null = null,
+): { matched: boolean; specificity: number; matchedBy: string } {
+  if (!rule) return { matched: false, specificity: 0, matchedBy: "" };
+  const hasMatches = Array.isArray(rule.matches) && rule.matches.length > 0;
+  const hasSelectorMatches = Array.isArray(rule.selectorMatches) && rule.selectorMatches.length > 0;
+  if (!hasMatches && !hasSelectorMatches) return { matched: false, specificity: 0, matchedBy: "" };
+
+  let bestUrlScore = 0;
+  let bestUrlPat = "";
+  if (hasMatches) {
+    for (const pat of rule.matches || []) {
+      if (!matchUrlPattern(url, [pat])) continue;
+      const sc = computePatternSpecificity(pat);
+      if (sc >= bestUrlScore) {
+        bestUrlScore = sc;
+        bestUrlPat = String(pat);
+      }
+    }
+    if (!bestUrlPat) return { matched: false, specificity: 0, matchedBy: "" };
+  }
+  if (rule.excludeMatches?.length && matchUrlPattern(url, rule.excludeMatches)) {
+    return { matched: false, specificity: 0, matchedBy: "" };
+  }
+
+  let matchedSelector = "";
+  if (hasSelectorMatches && rule.selectorMatches) {
+    if (!doc || typeof doc.querySelector !== "function") {
+      return { matched: false, specificity: 0, matchedBy: "" };
+    }
+    const qs = doc.querySelector.bind(doc);
+    for (const sel of rule.selectorMatches) {
+      try {
+        if (qs(sel) !== null) {
+          matchedSelector = sel;
+          break;
+        }
+      } catch {}
+    }
+    if (!matchedSelector) return { matched: false, specificity: 0, matchedBy: "" };
+  }
+
+  let specificity = bestUrlScore;
+  if (matchedSelector) {
+    specificity = hasMatches
+      ? bestUrlScore + 150 + Math.min(100, matchedSelector.length)
+      : 400 + Math.min(100, matchedSelector.length);
+  }
+  const matchedBy = [bestUrlPat, matchedSelector ? `selector:${matchedSelector}` : ""].filter(Boolean).join(" + ");
+  return { matched: true, specificity, matchedBy };
+}
+
+export function matchesRuleEntry(url: string, rule: SiteRule | null | undefined, doc: QueryDocLike | null = null): boolean {
+  return computeRuleMatchDetail(url, rule, doc).matched;
+}
+
+interface MatchedLayerItem {
+  rule: SiteRule;
+  layer: SiteRuleLayer;
+  specificity: number;
+  matchedBy: string;
+  origIdx: number;
+}
+
+function collectSortedLayerMatches(
+  url: string,
+  rules: readonly SiteRule[],
+  layer: SiteRuleLayer,
+  doc: QueryDocLike | null,
+  reverseTieBreak: boolean,
+): MatchedLayerItem[] {
+  const items: MatchedLayerItem[] = [];
+  for (let i = 0; i < rules.length; i++) {
+    const rule = rules[i];
+    const detail = computeRuleMatchDetail(url, rule, doc);
+    if (!detail.matched) continue;
+    items.push({
+      rule,
+      layer,
+      specificity: detail.specificity,
+      matchedBy: detail.matchedBy,
+      origIdx: i,
+    });
+  }
+  items.sort((a, b) => {
+    if (a.specificity !== b.specificity) return a.specificity - b.specificity;
+    return reverseTieBreak ? b.origIdx - a.origIdx : a.origIdx - b.origIdx;
+  });
+  return items;
+}
+
+const TRACEABLE_SELECTOR_FIELDS = new Set([
+  "selectors",
+  "excludeSelectors",
+  "stayOriginalSelectors",
+  "atomicBlockSelectors",
+  "skipIgnoreSelectors",
+  "extraInlineSelectors",
+  "extraBlockSelectors",
+  "likePreSelectors",
+  "mutationExcludeSelectors",
+  "mouseHoverExcludeSelectors",
+  "ignoreRichSelectors",
+  "shadowRootSelectors",
+]);
+
+function buildRuleTrace(orderedItems: readonly MatchedLayerItem[]): SiteRuleTrace {
+  const matchedRules: SiteRuleMatchTrace[] = [];
+  const fieldContributions: Record<string, SiteRuleFieldContribution[]> = {};
+  const selectorOwners: Record<string, Record<string, { ruleId: string; layer: SiteRuleLayer }>> = {};
+
+  const recordContribution = (field: string, entry: SiteRuleFieldContribution): void => {
+    if (!fieldContributions[field]) fieldContributions[field] = [];
+    fieldContributions[field].push(entry);
+  };
+
+  for (const item of orderedItems) {
+    const rule = item.rule;
+    const ruleId = String(rule.id || `${item.layer}-rule`);
+    const touchedFields: string[] = [];
+
+    for (const [key, value] of Object.entries(rule)) {
+      if (value === undefined || UNSAFE_RULE_KEYS.has(key) || key === "id" || key === "name" || key === "description" || key === "matches" || key === "excludeMatches" || key === "selectorMatches") {
+        continue;
+      }
+      touchedFields.push(key);
+
+      if (Object.prototype.hasOwnProperty.call(ADDITIONAL_FIELD_MAP, key)) {
+        const target = ADDITIONAL_FIELD_MAP[key];
+        recordContribution(target, {
+          ruleId,
+          layer: item.layer,
+          op: "add",
+          detail: Array.isArray(value) ? `+${value.length}` : "merge",
+        });
+        if (TRACEABLE_SELECTOR_FIELDS.has(target) && Array.isArray(value)) {
+          if (!selectorOwners[target]) selectorOwners[target] = {};
+          for (const sel of value) {
+            if (typeof sel === "string" && sel.trim()) {
+              selectorOwners[target][sel] = { ruleId, layer: item.layer };
+            }
+          }
+        }
+        continue;
+      }
+
+      if (Object.prototype.hasOwnProperty.call(REMOVE_FIELD_MAP, key)) {
+        const target = REMOVE_FIELD_MAP[key];
+        recordContribution(target, {
+          ruleId,
+          layer: item.layer,
+          op: "remove",
+          detail: Array.isArray(value) ? `-${value.length}` : "remove",
+        });
+        if (TRACEABLE_SELECTOR_FIELDS.has(target) && Array.isArray(value) && selectorOwners[target]) {
+          for (const sel of value) {
+            if (typeof sel === "string") delete selectorOwners[target][sel];
+          }
+        }
+        continue;
+      }
+
+      if (TRACEABLE_SELECTOR_FIELDS.has(key) && Array.isArray(value)) {
+        recordContribution(key, {
+          ruleId,
+          layer: item.layer,
+          op: "set",
+          detail: `${value.length} items`,
+        });
+        const nextOwners: Record<string, { ruleId: string; layer: SiteRuleLayer }> = {};
+        if (item.layer !== "general" && selectorOwners[key]) {
+          // General baseline selectors remain preserved by mergeSiteRules for excludeSelectors/etc.
+          for (const [sel, owner] of Object.entries(selectorOwners[key])) {
+            if (owner.layer === "general") nextOwners[sel] = owner;
+          }
+        }
+        for (const sel of value) {
+          if (typeof sel === "string" && sel.trim()) {
+            nextOwners[sel] = { ruleId, layer: item.layer };
+          }
+        }
+        selectorOwners[key] = nextOwners;
+        continue;
+      }
+
+      recordContribution(key, {
+        ruleId,
+        layer: item.layer,
+        op: typeof value === "object" && value !== null && !Array.isArray(value) ? "merge" : "set",
+        detail: typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value) : undefined,
+      });
+    }
+
+    matchedRules.push({
+      id: ruleId,
+      layer: item.layer,
+      specificity: item.specificity,
+      matchedBy: item.matchedBy,
+      fields: touchedFields,
+    });
+  }
+
+  return { matchedRules, fieldContributions, selectorOwners };
+}
+
+function collectOrderedRuleItems(
   url: string,
   generatedRules: readonly SiteRule[] = [],
   {
@@ -652,35 +937,85 @@ export function resolveMergedSiteRuleWithGenerated(
     baseOverrides = {},
     includeGeneral = true,
   }: ResolveSiteRuleOptions = {},
-): SiteRule | null {
+): { ordered: MatchedLayerItem[]; hasSiteMatches: boolean } {
   const genList = Array.isArray(generatedRules) ? generatedRules : [];
-  const generatedMatches = genList.filter((r) => matchesRuleEntry(url, r, doc));
-  const portedGenerated = generatedMatches.filter((r) => String(r.id || "").startsWith("ported-"));
-  const officialGenerated = generatedMatches
-    .filter((r) => !String(r.id || "").startsWith("ported-"))
-    .reverse();
-  const curatedMatches = (CURATED_HAND_TUNED_RULES as readonly SiteRule[]).filter((r) => matchesRuleEntry(url, r, doc));
-  const remoteMatches = (Array.isArray(remoteRules) ? remoteRules : []).filter((r) => matchesRuleEntry(url, r, doc));
-  const customMatches = (Array.isArray(customRules) ? customRules : []).filter((r) => matchesRuleEntry(url, r, doc));
+  const portedList = genList.filter((r) => String(r.id || "").startsWith("ported-"));
+  const officialList = genList.filter((r) => !String(r.id || "").startsWith("ported-"));
 
-  const layers: SiteRule[] = [
-    ...portedGenerated,
-    ...officialGenerated,
+  const portedMatches = collectSortedLayerMatches(url, portedList, "builtin", doc, false);
+  const officialMatches = collectSortedLayerMatches(url, officialList, "builtin", doc, true);
+  const curatedMatches = collectSortedLayerMatches(url, CURATED_HAND_TUNED_RULES as readonly SiteRule[], "builtin", doc, false);
+  const remoteMatches = collectSortedLayerMatches(url, Array.isArray(remoteRules) ? remoteRules : [], "remote", doc, false);
+  const customMatches = collectSortedLayerMatches(url, Array.isArray(customRules) ? customRules : [], "custom", doc, false);
+
+  const siteLayers: MatchedLayerItem[] = [
+    ...portedMatches,
+    ...officialMatches,
     ...curatedMatches,
     ...remoteMatches,
     ...customMatches,
   ];
-  if (!includeGeneral && layers.length === 0) return null;
 
-  return mergeSiteRules(
-    includeGeneral ? GENERAL_RULE : {},
-    baseOverrides && Object.keys(baseOverrides).length ? baseOverrides : {},
-    ...layers,
-  );
+  const ordered: MatchedLayerItem[] = [];
+  if (includeGeneral) {
+    ordered.push({
+      rule: GENERAL_RULE,
+      layer: "general",
+      specificity: 0,
+      matchedBy: "<all_urls>",
+      origIdx: 0,
+    });
+  }
+  if (baseOverrides && Object.keys(baseOverrides).length > 0) {
+    ordered.push({
+      rule: { id: "general-extracted", ...baseOverrides },
+      layer: "general",
+      specificity: 1,
+      matchedBy: "<all_urls>",
+      origIdx: 1,
+    });
+  }
+  ordered.push(...siteLayers);
+
+  return { ordered, hasSiteMatches: siteLayers.length > 0 };
+}
+
+/**
+ * Resolve & merge rules using an explicitly supplied `generatedRules` slice (from SW bootstrap)
+ * so content scripts never load the 230KB full corpus.
+ */
+export function resolveMergedSiteRuleWithGenerated(
+  url: string,
+  generatedRules: readonly SiteRule[] = [],
+  opts: ResolveSiteRuleOptions = {},
+): SiteRule | null {
+  const includeGeneral = opts.includeGeneral !== false;
+  const { ordered, hasSiteMatches } = collectOrderedRuleItems(url, generatedRules, opts);
+  if (!includeGeneral && !hasSiteMatches) return null;
+  return mergeSiteRules({}, ...ordered.map((item) => item.rule));
+}
+
+/**
+ * Resolve merged rule together with full provenance trace (matched rule chain + field & selector owners).
+ * Used by Rule Studio v2 and DOM diagnostics without adding overhead to the hot translation path.
+ */
+export function resolveMergedSiteRuleWithGeneratedAndTrace(
+  url: string,
+  generatedRules: readonly SiteRule[] = [],
+  opts: ResolveSiteRuleOptions = {},
+): MergedSiteRuleResult {
+  const { ordered } = collectOrderedRuleItems(url, generatedRules, { ...opts, includeGeneral: true });
+  const rule = mergeSiteRules({}, ...ordered.map((item) => item.rule));
+  const trace = buildRuleTrace(ordered);
+  return { rule, trace };
 }
 
 export function resolveMergedSiteRule(url: string, opts: ResolveSiteRuleOptions = {}): SiteRule {
   return resolveMergedSiteRuleWithGenerated(url, opts.generatedRules || [], opts) || GENERAL_RULE;
+}
+
+export function resolveMergedSiteRuleWithTrace(url: string, opts: ResolveSiteRuleOptions = {}): MergedSiteRuleResult {
+  return resolveMergedSiteRuleWithGeneratedAndTrace(url, opts.generatedRules || [], opts);
 }
 
 export function findSiteRule(
@@ -832,10 +1167,39 @@ export function validateSiteRules(input: unknown, { strict = false }: { strict?:
       errors.push(`${prefix}.matches: must be a non-empty array of URL pattern strings (or selectorMatches).`);
     }
     for (const key of Object.keys(rule)) {
+      if (UNSAFE_RULE_KEYS.has(key)) {
+        errors.push(`${prefix}.${key}: disallowed prototype key.`);
+        continue;
+      }
       if (!KNOWN_RULE_KEYS.has(key)) {
         const msg = `${prefix}.${key}: unknown rule key (check spelling).`;
         warnings.push(msg);
         if (strict) errors.push(msg);
+      }
+    }
+    for (const cssListField of ["injectedCss", "additionalInjectedCss", "immediatelyInjectedCss"]) {
+      const cssList = rule[cssListField];
+      if (Array.isArray(cssList)) {
+        for (const item of cssList) {
+          if (typeof item === "string" && isDangerousRuleCss(item)) {
+            errors.push(`${prefix}.${cssListField}: contains disallowed CSS directive (@import/url/expression/behavior).`);
+          }
+        }
+      }
+    }
+    for (const styleObjField of ["globalStyles", "additionalGlobalStyles"]) {
+      const styleMap = rule[styleObjField];
+      if (!isPlainObject(styleMap)) continue;
+      for (const [sel, decl] of Object.entries(styleMap)) {
+        if (UNSAFE_RULE_KEYS.has(sel)) {
+          errors.push(`${prefix}.${styleObjField}["${sel}"]: disallowed prototype key.`);
+          continue;
+        }
+        if (typeof decl !== "string") {
+          errors.push(`${prefix}.${styleObjField}["${sel}"]: style declaration must be a string.`);
+        } else if (isDangerousRuleCss(decl)) {
+          errors.push(`${prefix}.${styleObjField}["${sel}"]: contains disallowed CSS directive.`);
+        }
       }
     }
     for (const field of KNOWN_VALID_RULE_ARRAY_FIELDS) {
@@ -900,12 +1264,16 @@ export function validateSiteRules(input: unknown, { strict = false }: { strict?:
       const attrFieldVal = rule[attrField];
       if (!isPlainObject(attrFieldVal)) continue;
       for (const [sel, attrMap] of Object.entries(attrFieldVal)) {
+        if (UNSAFE_RULE_KEYS.has(sel)) {
+          errors.push(`${prefix}.${attrField}["${sel}"]: disallowed prototype key.`);
+          continue;
+        }
         if (!isPlainObject(attrMap)) {
           errors.push(`${prefix}.${attrField}["${sel}"]: must be an object of attribute pairs.`);
           continue;
         }
         for (const [attrName, attrVal] of Object.entries(attrMap)) {
-          if (!isSafeRuleAttribute(attrName, attrVal)) {
+          if (UNSAFE_RULE_KEYS.has(attrName) || !isSafeRuleAttribute(attrName, attrVal)) {
             errors.push(`${prefix}.${attrField}["${sel}"].${attrName}: unsafe or disallowed DOM attribute.`);
           }
         }
@@ -917,6 +1285,9 @@ export function validateSiteRules(input: unknown, { strict = false }: { strict?:
     if (rule.translationArea !== undefined && rule.translationArea !== "all" && rule.translationArea !== "main") {
       errors.push(`${prefix}.translationArea: must be "all" or "main".`);
     }
+    if (rule.paragraphStableWindow !== undefined && typeof rule.paragraphStableWindow !== "boolean") {
+      errors.push(`${prefix}.paragraphStableWindow: must be a boolean.`);
+    }
     for (const numField of [
       "paragraphMinTextCount",
       "paragraphMinWordCount",
@@ -927,7 +1298,6 @@ export function validateSiteRules(input: unknown, { strict = false }: { strict?:
       "domCheckTimeout",
       "mutationChangeDelay",
       "urlChangeDelay",
-      "paragraphStableWindow",
       "paragraphStableWindowMs",
     ]) {
       const nv = rule[numField];

@@ -13,7 +13,7 @@
       <img src="../icons/128.png" alt="Open Translate" />
       <span data-i18n="app.name">双语翻译</span>
     </div>
-    <span id="streamStatus" class="status-text" role="status" aria-live="polite">就绪</span>
+    <span id="streamStatus" class="status-text" role="status" aria-live="polite" data-i18n="side.ready">就绪</span>
   </div>
 
   <div class="tabs" role="tablist">
@@ -31,25 +31,25 @@
     <textarea id="inputText" data-i18n-placeholder="side.sourceText" placeholder="输入或粘贴需要翻译的文本，按 Ctrl+Enter 开始翻译…"></textarea>
     <div class="btn-row">
       <button id="translateBtn" class="btn-primary" type="button" data-i18n="side.translateAction">流式翻译</button>
-      <button id="stopBtn" type="button">停止</button>
+      <button id="stopBtn" type="button" data-i18n="side.stop">停止</button>
       <button id="copyBtn" type="button" data-i18n="common.copy">复制</button>
     </div>
-    <div id="output" class="box output">译文将显示在此处…</div>
+    <div id="output" class="box output" data-i18n="side.outputPlaceholder">译文将显示在此处…</div>
 
     <div class="box">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
         <span class="section-title" style="margin:0;" data-i18n="side.history">翻译历史</span>
-        <button id="clearHistoryBtn" class="btn-xs" type="button">清空</button>
+        <button id="clearHistoryBtn" class="btn-xs" type="button" data-i18n="side.clear">清空</button>
       </div>
       <div id="historyList" class="history-list"></div>
     </div>
 
     <div class="box">
-      <div class="section-title">自定义术语表</div>
+      <div class="section-title" data-i18n="side.customGlossary">自定义术语表</div>
       <div class="glossary-add">
-        <input id="gSource" placeholder="原文，如 LLM" />
-        <input id="gTarget" placeholder="译文，如 大模型" />
-        <button id="gAddBtn" type="button" title="添加术语">+</button>
+        <input id="gSource" data-i18n-placeholder="side.glossarySourcePlaceholder" placeholder="原文，如 LLM" />
+        <input id="gTarget" data-i18n-placeholder="side.glossaryTargetPlaceholder" placeholder="译文，如 大模型" />
+        <button id="gAddBtn" type="button" data-i18n-title="side.glossaryAddTitle" title="添加术语">+</button>
       </div>
       <div id="glossaryList" class="glossary-list"></div>
     </div>
@@ -65,13 +65,13 @@
         </svg>
         <span data-i18n="side.explainSelection">解释网页选中内容</span>
       </button>
-      <button id="clearChatBtn" type="button">清空</button>
+      <button id="clearChatBtn" type="button" data-i18n="side.clear">清空</button>
     </div>
     <div id="chatLog" class="box chat-log"></div>
     <textarea id="chatInput" style="min-height:68px;" data-i18n-placeholder="side.ask" placeholder="向 AI 助手提问，按 Ctrl+Enter 发送…"></textarea>
     <div class="btn-row">
       <button id="chatSendBtn" class="btn-primary" data-i18n="side.send" type="button">发送</button>
-      <button id="chatStopBtn" type="button">停止</button>
+      <button id="chatStopBtn" type="button" data-i18n="side.stop">停止</button>
     </div>
   </div>
 
@@ -79,15 +79,15 @@
   <div class="pane" id="pane-page" role="tabpanel">
     <div class="box">
       <div class="section-title" data-i18n="side.pageState">页面翻译状态</div>
-      <div id="pageInfo" style="font-size:13px;margin-bottom:10px;color:var(--text-secondary);">正在读取当前标签页…</div>
+      <div id="pageInfo" style="font-size:13px;margin-bottom:10px;color:var(--text-secondary);" data-i18n="side.readingPage">正在读取当前标签页…</div>
       <div class="btn-row" style="flex-wrap:wrap;">
-        <button id="pageToggleBtn" class="btn-primary" type="button">切换翻译与原文</button>
+        <button id="pageToggleBtn" class="btn-primary" type="button" data-i18n="side.toggleTranslate">切换翻译与原文</button>
         <button id="pageImmediateBtn" type="button">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L3 14h7l-1 8 10-12h-7l1-8z" /></svg>
-          <span>全页翻译</span>
+          <span data-i18n="side.fullPage">全页翻译</span>
         </button>
         <button id="pageRulePickerBtn" type="button" data-i18n="side.rulePicker">元素诊断 / 拾取规则</button>
-        <button id="pageRefreshBtn" type="button">刷新</button>
+        <button id="pageRefreshBtn" type="button" data-i18n="side.refresh">刷新</button>
       </div>
     </div>
     <div class="box" style="flex:1;">

@@ -11,10 +11,9 @@
  */
 
 import {
-  CONFIG_STORAGE_KEY,
-  DEFAULT_LOCAL_SHORTCUTS,
   mergeConfig,
   resolveMergedSiteRule,
+  resolveMergedSiteRuleWithTrace,
 } from "../shared/constants.ts";
 import { rpc as rpcCall } from "../shared/rpc.ts";
 import { setUiLocaleOverride } from "../shared/i18n.ts";
@@ -35,8 +34,12 @@ import { SelectionTranslator } from "./selection-translator.ts";
 import { ScreenshotAreaTranslator } from "./screenshot-area.ts";
 import { InputBoxTranslator } from "./input-translator.ts";
 import { SearchEnhancement } from "./search-enhancement.ts";
+import { applyEditOverridesUpdate, detachEditStoreListener } from "./edit-store.ts";
+import { bindShortcutRouter, matchesShortcut } from "./shortcut-router.ts";
 import type { RulePicker } from "./rule-picker.ts";
-import { getDeepActiveElement, isEditableElement, isExtensionEnabledOnPage } from "./ui-utils.ts";
+import { getDeepActiveElement, isExtensionEnabledOnPage } from "./ui-utils.ts";
+
+export { matchesShortcut };
 
 interface FrameStateSnapshot {
   active?: boolean;
@@ -63,6 +66,11 @@ interface RuntimeTabMessage {
   active?: boolean;
   mode?: TranslationMode;
   mask?: boolean;
+  config?: Partial<OpenTranslateConfig>;
+  cleared?: boolean;
+  key?: string;
+  value?: string | null;
+  at?: number;
   articleContext?: ArticleContext | null;
   _fromFrameBroadcast?: boolean;
   _senderFrameToken?: string;
@@ -90,44 +98,6 @@ interface PageTranslatorInstance {
   _effectiveArea(config: OpenTranslateConfig | null, siteRule?: SiteRule | null): TranslationArea;
   getStats(): Record<string, unknown>;
   getPageTextSnapshot(maxChars?: number): string;
-}
-
-export function matchesShortcut(ev: KeyboardEvent, combo: unknown): boolean {
-  if (!combo || typeof combo !== "string") return false;
-  const parts = combo
-    .split("+")
-    .map((p) => p.trim().toLowerCase())
-    .filter(Boolean);
-  if (!parts.length) return false;
-
-  const needAlt = parts.includes("alt") || parts.includes("option");
-  const needCtrl = parts.includes("ctrl") || parts.includes("control");
-  const needShift = parts.includes("shift");
-  const needMeta = parts.includes("meta") || parts.includes("cmd") || parts.includes("command");
-  const keyPart = parts.find(
-    (p) => !["alt", "option", "ctrl", "control", "shift", "meta", "cmd", "command"].includes(p),
-  );
-  if (!keyPart) return false;
-
-  if (ev.altKey !== needAlt || ev.ctrlKey !== needCtrl || ev.shiftKey !== needShift || ev.metaKey !== needMeta) {
-    return false;
-  }
-
-  const code = String(ev.code || "").toLowerCase();
-  const key = String(ev.key || "").toLowerCase();
-  if (keyPart === "space") {
-    return code === "space" || key === " ";
-  }
-  if (keyPart === "plus") {
-    return key === "+" || code === "numpadadd";
-  }
-  if (keyPart.length === 1 && /^[a-z]$/.test(keyPart)) {
-    return code === `key${keyPart}` || key === keyPart;
-  }
-  if (keyPart.length === 1 && /^[0-9]$/.test(keyPart)) {
-    return code === `digit${keyPart}` || key === keyPart;
-  }
-  return key === keyPart || code === keyPart;
 }
 
 export function shouldAutoTranslatePage(
@@ -263,6 +233,10 @@ export async function runContentMain(): Promise<() => void> {
           floatBallBlockUrls: next,
         }));
       ui.setBallVisibility(false);
+    },
+    onTopPctChange: (pct: number) => {
+      config = { ...config, floatBallTopPct: pct };
+      rpcCall<Partial<OpenTranslateConfig>>("saveConfig", { floatBallTopPct: pct }).catch(() => {});
     },
   });
 
@@ -452,7 +426,8 @@ export async function runContentMain(): Promise<() => void> {
     try {
       const transp = typeof config.floatBallTransparency === "number" ? config.floatBallTransparency : 30;
       const pos = typeof config.floatBallPosition === "string" && config.floatBallPosition ? config.floatBallPosition : "right";
-      ui.mount(shouldShowBall(), transp, pos);
+      const topPct = typeof config.floatBallTopPct === "number" ? config.floatBallTopPct : 68;
+      ui.mount(shouldShowBall(), transp, pos, topPct);
     } catch {}
     try { syncUi(translator); } catch {}
     try { selectionTool.mount(signal); } catch {}
@@ -515,18 +490,23 @@ export async function runContentMain(): Promise<() => void> {
     return next;
   }
 
-  async function handleToggleMode(syncFrames = true): Promise<void> {
-    const nextMode: TranslationMode = config.translationMode === "dual" ? "translation" : "dual";
-    config = await rpcCall<Partial<OpenTranslateConfig>>("saveConfig", { translationMode: nextMode })
-      .then((c) => mergeConfig(c))
-      .catch(() => ({
-        ...config,
-        translationMode: nextMode,
-      }));
-    translator.setMode(nextMode);
-    syncUi(translator);
-    syncTopFrameBridge({ mode: nextMode });
-    if (syncFrames) broadcastToFrames("syncFrameState", { mode: nextMode });
+  function handleToggleMode(syncFrames = true): Promise<void> {
+    const run = async (): Promise<void> => {
+      const nextMode: TranslationMode = config.translationMode === "dual" ? "translation" : "dual";
+      config = await rpcCall<Partial<OpenTranslateConfig>>("saveConfig", { translationMode: nextMode })
+        .then((c) => mergeConfig(c))
+        .catch(() => ({
+          ...config,
+          translationMode: nextMode,
+        }));
+      translator.setMode(nextMode);
+      syncUi(translator);
+      syncTopFrameBridge({ mode: nextMode });
+      if (syncFrames) broadcastToFrames("syncFrameState", { mode: nextMode });
+    };
+    const next = toggleQueue.then(run, run);
+    toggleQueue = next.catch(() => {});
+    return next;
   }
 
   function handleToggleArea(syncFrames = true): Promise<TranslationArea> {
@@ -552,18 +532,23 @@ export async function runContentMain(): Promise<() => void> {
     return next;
   }
 
-  async function handleToggleMask(syncFrames = true): Promise<void> {
-    const nextMask = !config.translationMask;
-    config = await rpcCall<Partial<OpenTranslateConfig>>("saveConfig", { translationMask: nextMask })
-      .then((c) => mergeConfig(c))
-      .catch(() => ({
-        ...config,
-        translationMask: nextMask,
-      }));
-    translator.setMask(nextMask);
-    syncUi(translator);
-    syncTopFrameBridge({ mask: nextMask });
-    if (syncFrames) broadcastToFrames("syncFrameState", { mask: nextMask });
+  function handleToggleMask(syncFrames = true): Promise<void> {
+    const run = async (): Promise<void> => {
+      const nextMask = !config.translationMask;
+      config = await rpcCall<Partial<OpenTranslateConfig>>("saveConfig", { translationMask: nextMask })
+        .then((c) => mergeConfig(c))
+        .catch(() => ({
+          ...config,
+          translationMask: nextMask,
+        }));
+      translator.setMask(nextMask);
+      syncUi(translator);
+      syncTopFrameBridge({ mask: nextMask });
+      if (syncFrames) broadcastToFrames("syncFrameState", { mask: nextMask });
+    };
+    const next = toggleQueue.then(run, run);
+    toggleQueue = next.catch(() => {});
+    return next;
   }
 
   function handleImmediateEnd(syncFrames = true): Promise<void> {
@@ -590,124 +575,6 @@ export async function runContentMain(): Promise<() => void> {
     toggleQueue = next.catch(() => {});
     return next;
   }
-
-  // Local in-page shortcuts
-  let modifierChordUsed = false;
-  const ALL_MODIFIER_FLAGS = ["altKey", "ctrlKey", "shiftKey", "metaKey"] as const;
-  type ModifierFlag = (typeof ALL_MODIFIER_FLAGS)[number];
-  const MODIFIER_FLAG_MAP: Record<string, ModifierFlag> = {
-    Alt: "altKey",
-    Control: "ctrlKey",
-    Shift: "shiftKey",
-    Meta: "metaKey",
-  };
-  const getHoverModFlag = (): ModifierFlag => {
-    const k = typeof config.hoverModifierKey === "string" ? config.hoverModifierKey : "Alt";
-    return MODIFIER_FLAG_MAP[k] || "altKey";
-  };
-  const isOtherModifierDown = (ev: KeyboardEvent, modFlag: ModifierFlag): boolean =>
-    ALL_MODIFIER_FLAGS.some((flag) => flag !== modFlag && Boolean(ev[flag]));
-  const isEditableActive = (): boolean => isEditableElement(getDeepActiveElement());
-  const shortcutAllowedInInput = (combo: unknown): boolean => {
-    if (!combo) return false;
-    const lower = String(combo).toLowerCase();
-    // Require Ctrl or Meta when focused inside an editable field (avoid hijacking typing or macOS Option dead-keys)
-    return lower.includes("ctrl") || lower.includes("control") || lower.includes("meta") || lower.includes("cmd");
-  };
-
-  document.addEventListener("pointerdown", (ev: PointerEvent) => {
-    const modFlag = getHoverModFlag();
-    if (ev[modFlag]) {
-      modifierChordUsed = true;
-    }
-  }, { passive: true, signal });
-
-  document.addEventListener("keydown", (ev: KeyboardEvent) => {
-    if (ev.isComposing || ev.keyCode === 229 || ev.repeat) return;
-    if (!isExtensionEnabledOnPage(config)) return;
-    const modKey = typeof config.hoverModifierKey === "string" && config.hoverModifierKey ? config.hoverModifierKey : "Alt";
-    const modFlag = getHoverModFlag();
-    if (ev.key === modKey) {
-      modifierChordUsed = isOtherModifierDown(ev, modFlag);
-    }
-
-    const sc = { ...DEFAULT_LOCAL_SHORTCUTS, ...((config.localShortcuts as Record<string, string>) || {}) };
-    const inEditable = isEditableActive();
-
-    if (matchesShortcut(ev, sc.translateInputBox)) {
-      if (inEditable) {
-        ev.preventDefault();
-        if (ev[modFlag]) modifierChordUsed = true;
-        if (guardDuplicateShortcut("translateInputBox")) inputTool.translateActiveInput();
-        return;
-      }
-    }
-
-    if (matchesShortcut(ev, sc.toggleTranslatePage) && (!inEditable || shortcutAllowedInInput(sc.toggleTranslatePage))) {
-      ev.preventDefault();
-      if (ev[modFlag]) modifierChordUsed = true;
-      if (guardDuplicateShortcut("toggleTranslatePage")) handleTogglePage(true);
-      return;
-    }
-    if (matchesShortcut(ev, sc.toggleTranslationMode) && (!inEditable || shortcutAllowedInInput(sc.toggleTranslationMode))) {
-      ev.preventDefault();
-      if (ev[modFlag]) modifierChordUsed = true;
-      if (guardDuplicateShortcut("toggleTranslationMode")) handleToggleMode(true);
-      return;
-    }
-    if (matchesShortcut(ev, sc.toggleTranslationArea) && (!inEditable || shortcutAllowedInInput(sc.toggleTranslationArea))) {
-      ev.preventDefault();
-      if (ev[modFlag]) modifierChordUsed = true;
-      if (guardDuplicateShortcut("toggleTranslationArea")) handleToggleArea(true);
-      return;
-    }
-    if (matchesShortcut(ev, sc.toggleTranslationMask) && (!inEditable || shortcutAllowedInInput(sc.toggleTranslationMask))) {
-      ev.preventDefault();
-      if (ev[modFlag]) modifierChordUsed = true;
-      if (guardDuplicateShortcut("toggleTranslationMask")) handleToggleMask(true);
-      return;
-    }
-    if (matchesShortcut(ev, sc.toggleImmediateEnd) && (!inEditable || shortcutAllowedInInput(sc.toggleImmediateEnd))) {
-      ev.preventDefault();
-      if (ev[modFlag]) modifierChordUsed = true;
-      if (guardDuplicateShortcut("immediateTranslateToEnd")) handleImmediateEnd(true);
-      return;
-    }
-    if (matchesShortcut(ev, sc.toggleHoverDirect) && (!inEditable || shortcutAllowedInInput(sc.toggleHoverDirect))) {
-      ev.preventDefault();
-      if (ev[modFlag]) modifierChordUsed = true;
-      if (guardDuplicateShortcut("toggleHoverDirect")) {
-        directHoverActive = !directHoverActive;
-        ui.showToast(directHoverActive ? "已开启鼠标直接悬停翻译" : "已关闭鼠标直接悬停翻译", 1500);
-      }
-      return;
-    }
-    if (matchesShortcut(ev, sc.screenshotAreaTranslate) && (!inEditable || shortcutAllowedInInput(sc.screenshotAreaTranslate))) {
-      ev.preventDefault();
-      if (ev[modFlag]) modifierChordUsed = true;
-      if (guardDuplicateShortcut("startScreenshotArea") && config.enableScreenshotArea !== false) {
-        if (window === window.top) screenshotTool.startSelection();
-        else broadcastToFrames("startScreenshotArea");
-      }
-      return;
-    }
-    if (matchesShortcut(ev, sc.toggleSidePanel) && (!inEditable || shortcutAllowedInInput(sc.toggleSidePanel))) {
-      ev.preventDefault();
-      if (ev[modFlag]) modifierChordUsed = true;
-      if (guardDuplicateShortcut("toggleSidePanel")) rpcCall("openSidePanel").catch(() => {});
-      return;
-    }
-    if (matchesShortcut(ev, sc.searchBilingual) && (!inEditable || shortcutAllowedInInput(sc.searchBilingual))) {
-      ev.preventDefault();
-      if (ev[modFlag]) modifierChordUsed = true;
-      if (guardDuplicateShortcut("searchBilingual")) searchTool.triggerCurrentSearch();
-      return;
-    }
-
-    if (ev[modFlag] && (ev.key !== modKey || isOtherModifierDown(ev, modFlag))) {
-      modifierChordUsed = true;
-    }
-  }, { signal });
 
   // Mouse Hover Paragraph Translation (modifier tap OR direct-hover mode across arbitrary DOM & Shadow DOM)
   let lastHoverLeaf: Element | null = null;
@@ -744,13 +611,59 @@ export async function runContentMain(): Promise<() => void> {
     });
   };
 
+  const shortcutRouter = bindShortcutRouter({
+    signal,
+    getConfig,
+    guardDuplicateShortcut,
+    onTranslateInputBox: () => {
+      inputTool.translateActiveInput();
+    },
+    onTogglePage: () => {
+      handleTogglePage(true);
+    },
+    onToggleMode: () => {
+      handleToggleMode(true);
+    },
+    onToggleArea: () => {
+      handleToggleArea(true);
+    },
+    onToggleMask: () => {
+      handleToggleMask(true);
+    },
+    onImmediateEnd: () => {
+      handleImmediateEnd(true);
+    },
+    onToggleHoverDirect: () => {
+      directHoverActive = !directHoverActive;
+      ui.showToast(directHoverActive ? "已开启鼠标直接悬停翻译" : "已关闭鼠标直接悬停翻译", 1500);
+    },
+    onStartScreenshotArea: () => {
+      if (config.enableScreenshotArea === false) return;
+      if (window === window.top) screenshotTool.startSelection();
+      else broadcastToFrames("startScreenshotArea");
+    },
+    onToggleSidePanel: () => {
+      rpcCall("openSidePanel").catch(() => {});
+    },
+    onSearchBilingual: () => {
+      searchTool.triggerCurrentSearch();
+    },
+    onHoverModifierTap: () => {
+      if (!lastHoverLeaf || !lastHoverLeaf.isConnected) return;
+      if (!config.enableHoverTranslate || !isExtensionEnabledOnPage(config)) return;
+      const block = resolveHoverBlock(lastHoverLeaf);
+      if (block) translator.translateSingleElement(block, config, "mouseHover");
+    },
+  });
+
   document.addEventListener(
     "mousemove",
     (ev: MouseEvent) => {
+      if (!config.enableHoverTranslate || !isExtensionEnabledOnPage(config)) return;
       const leaf = extractPointerLeaf(ev);
       if (!leaf || leaf === lastHoverLeaf) return;
       lastHoverLeaf = leaf;
-      if (!config.enableHoverTranslate || !directHoverActive || !isExtensionEnabledOnPage(config)) return;
+      if (!directHoverActive) return;
       const block = resolveHoverBlock(leaf);
       if (!block) {
         clearTimeout(directHoverTimer);
@@ -772,7 +685,7 @@ export async function runContentMain(): Promise<() => void> {
   window.addEventListener("blur", () => {
     lastHoverLeaf = null;
     lastDirectBlock = null;
-    modifierChordUsed = false;
+    shortcutRouter.resetChordState();
     clearTimeout(directHoverTimer);
   }, { signal });
 
@@ -790,31 +703,15 @@ export async function runContentMain(): Promise<() => void> {
     }, { signal });
   }
 
-  document.addEventListener("keyup", (ev: KeyboardEvent) => {
-    const modKey = typeof config.hoverModifierKey === "string" && config.hoverModifierKey ? config.hoverModifierKey : "Alt";
-    if (ev.key !== modKey) return;
-    if (modifierChordUsed) {
-      modifierChordUsed = false;
-      return;
-    }
-    if (!lastHoverLeaf || !lastHoverLeaf.isConnected) return;
-
-    if (!config.enableHoverTranslate || !isExtensionEnabledOnPage(config)) return;
-    const block = resolveHoverBlock(lastHoverLeaf);
-    if (block) {
-      translator.translateSingleElement(block, config, "mouseHover");
-    }
-  }, { signal });
-
-  // Live config sync from Popup / Options
-  const onStorageChanged = (changes: Record<string, chrome.storage.StorageChange>, area: string): void => {
-    if (signal.aborted || area !== "local" || !changes[CONFIG_STORAGE_KEY]) return;
+  // Live sanitized config sync pushed by Service Worker (TRUSTED_CONTEXTS compatible; no direct storage access)
+  const applyLiveConfigUpdate = (nextRawCfg: Partial<OpenTranslateConfig> | null | undefined): void => {
+    if (signal.aborted || !nextRawCfg || typeof nextRawCfg !== "object") return;
     const prevCfg = config;
     const prevDomains = JSON.stringify(prevCfg?.autoTranslateDomains || []);
-    config = mergeConfig(changes[CONFIG_STORAGE_KEY].newValue as Record<string, unknown> | null | undefined);
+    config = mergeConfig(nextRawCfg as Record<string, unknown>);
     cachedHoverRule = null;
     setUiLocaleOverride(config.uiLanguage);
-    // Only overwrite local Alt+H directHoverActive toggle when hoverDirectMode itself changed in storage
+    // Only overwrite local Alt+H directHoverActive toggle when hoverDirectMode itself changed
     if (Boolean(prevCfg?.hoverDirectMode) !== Boolean(config.hoverDirectMode)) {
       directHoverActive = Boolean(config.hoverDirectMode);
     }
@@ -844,6 +741,7 @@ export async function runContentMain(): Promise<() => void> {
       shouldShowBall(),
       typeof config.floatBallTransparency === "number" ? config.floatBallTransparency : 30,
       typeof config.floatBallPosition === "string" && config.floatBallPosition ? config.floatBallPosition : "right",
+      typeof config.floatBallTopPct === "number" ? config.floatBallTopPct : undefined,
     );
     if (!config.enableHoverTranslate) {
       clearTimeout(directHoverTimer);
@@ -880,7 +778,6 @@ export async function runContentMain(): Promise<() => void> {
       checkAutoTranslate();
     }
   };
-  chrome.storage.onChanged.addListener(onStorageChanged);
 
   const TOP_FRAME_ONLY_ACTIONS = new Set([
     "getPageStatus",
@@ -898,6 +795,7 @@ export async function runContentMain(): Promise<() => void> {
     "translateInputBox",
     "translateSelection",
     "syncFrameState",
+    "configUpdated",
   ]);
 
   // Commands from Service Worker / Popup / SidePanel / Parent Frame
@@ -915,7 +813,7 @@ export async function runContentMain(): Promise<() => void> {
     // Prevent multi-frame fan-out double-toggles and subframe hijacking of top-frame replies
     if (TOP_FRAME_ONLY_ACTIONS.has(msg.action) && !isTop) return false;
     if (msg.action === "immediateTranslateToEnd" && !msg._fromFrameBroadcast && !isTop) return false;
-    if (msg.action === "translateInputBox" && !document.hasFocus()) return false;
+    if (msg.action === "translateInputBox" && (!document.hasFocus() || !inputTool._normalizeEditable(getDeepActiveElement()))) return false;
 
     (async () => {
       switch (msg.action) {
@@ -997,27 +895,35 @@ export async function runContentMain(): Promise<() => void> {
                 .then(({ RulePicker: RulePickerClass }: { RulePicker: typeof RulePicker }) => {
                   if (signal.aborted) return null;
                   if (!rulePicker) {
+                    const resolvePickerRuleWithTrace = () =>
+                      resolveMergedSiteRuleWithTrace(location.href, {
+                        generatedRules,
+                        customRules: config.customSiteRules || [],
+                        remoteRules,
+                        doc: document,
+                      });
+                    const resolvePickerRule = (): SiteRule | null => resolvePickerRuleWithTrace().rule;
                     rulePicker = new RulePickerClass({
                       getConfig,
-                      getSiteRule: () =>
-                        resolveMergedSiteRule(location.href, {
-                          generatedRules,
-                          customRules: config.customSiteRules || [],
-                          remoteRules,
-                          doc: document,
-                        }),
-                      getEffectiveArea: () => translator._effectiveArea(config),
+                      getSiteRule: resolvePickerRule,
+                      getSiteRuleWithTrace: resolvePickerRuleWithTrace,
+                      getEffectiveArea: () => translator._effectiveArea(config, resolvePickerRule()),
                       rpcCall,
                       onRuleChanged: async () => {
-                        config = await rpcCall<Partial<OpenTranslateConfig>>("getConfig")
-                          .then((c) => mergeConfig(c))
-                          .catch(() => config);
-                        cachedHoverRule = null;
-                        if (translator.active) {
-                          translator.restore();
-                          await translator.start(config);
-                          syncUi(translator);
-                        }
+                        const runRuleRefresh = async (): Promise<void> => {
+                          config = await rpcCall<Partial<OpenTranslateConfig>>("getConfig")
+                            .then((c) => mergeConfig(c))
+                            .catch(() => config);
+                          cachedHoverRule = null;
+                          if (translator.active) {
+                            translator.restore();
+                            await translator.start(config);
+                            syncUi(translator);
+                          }
+                        };
+                        const queued = toggleQueue.then(runRuleRefresh, runRuleRefresh);
+                        toggleQueue = queued.catch(() => {});
+                        await queued;
                       },
                       onToast: (m: string) => ui.showToast(m, 2200),
                     });
@@ -1085,6 +991,12 @@ export async function runContentMain(): Promise<() => void> {
           await queued;
           return true;
         }
+        case "configUpdated":
+          applyLiveConfigUpdate(msg.config);
+          return true;
+        case "editOverridesUpdated":
+          applyEditOverridesUpdate(msg);
+          return true;
         default:
           return false;
       }
@@ -1113,8 +1025,8 @@ export async function runContentMain(): Promise<() => void> {
     lastDirectBlock = null;
     for (const id of pendingTimers) clearTimeout(id);
     pendingTimers.clear();
-    try { chrome.storage?.onChanged?.removeListener?.(onStorageChanged); } catch {}
     try { chrome.runtime?.onMessage?.removeListener?.(onRuntimeMessage); } catch {}
+    try { detachEditStoreListener(); } catch {}
     try { translator.restore(); } catch {}
     try { translator.urlUnsub?.(); translator.urlUnsub = null; } catch {}
     try { ui.destroy(); } catch {}

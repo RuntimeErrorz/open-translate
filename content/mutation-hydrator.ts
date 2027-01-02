@@ -6,6 +6,8 @@
 
 import type { LanguagePairSpec } from "../shared/lang.ts";
 import type { SiteRule, TranslationArea } from "../shared/types.ts";
+import { isOwnExtensionShadowHost, nextParentOrShadowHost } from "./dom-style-cache.ts";
+import { matchesAnySelector } from "./dom-rules-filter.ts";
 import {
   INLINE_RUN_CLASS,
   QUEUED_ATTR,
@@ -59,6 +61,18 @@ export interface ScopedMutationTargetsResult {
  * Deduplicate nested descendants and scope mutation roots against active main-area roots.
  * Shared between async `flushMutations` and synchronous pre-paint cache hydration.
  */
+function containsPiercingShadow(ancestor: Element, descendant: Element): boolean {
+  if (ancestor === descendant) return true;
+  if (ancestor.contains?.(descendant)) return true;
+  let cur: Element | null = nextParentOrShadowHost(descendant);
+  while (cur) {
+    if (cur === ancestor) return true;
+    if (ancestor.contains?.(cur)) return true;
+    cur = nextParentOrShadowHost(cur);
+  }
+  return false;
+}
+
 export function resolveScopedMutationTargets(
   nodes: readonly Element[],
   area: TranslationArea | string,
@@ -72,14 +86,14 @@ export function resolveScopedMutationTargets(
   const eligibleSet = new Set(eligible);
   const deduped: Element[] = [];
   for (const n of eligibleSet) {
-    let cur = n.parentElement;
+    let cur: Element | null = nextParentOrShadowHost(n);
     let nested = false;
     while (cur) {
       if (eligibleSet.has(cur)) {
         nested = true;
         break;
       }
-      cur = cur.parentElement;
+      cur = nextParentOrShadowHost(cur);
     }
     if (!nested) deduped.push(n);
   }
@@ -102,12 +116,12 @@ export function resolveScopedMutationTargets(
       pushTarget(node);
       continue;
     }
-    if (activeRoots.some((r) => r === node || r.contains(node))) {
+    if (activeRoots.some((r) => containsPiercingShadow(r, node))) {
       pushTarget(node);
       continue;
     }
     for (const r of activeRoots) {
-      if (node.contains?.(r)) pushTarget(r);
+      if (containsPiercingShadow(node, r)) pushTarget(r);
     }
   }
   return { deduped, scanTargets };
@@ -133,11 +147,7 @@ export class MutationHydrator {
 
     const matchesMoIgnore = (el: Element | null | undefined, selectors: readonly string[]): boolean => {
       if (!el || el.nodeType !== 1) return false;
-      for (const sel of selectors) {
-        try {
-          if (el.matches?.(sel) || el.closest?.(sel)) return true;
-        } catch {}
-      }
+      if (matchesAnySelector(el, selectors)) return true;
       const containsExcludes = host.siteRule?.mutationExcludeContainsSelectors;
       if (Array.isArray(containsExcludes) && containsExcludes.length) {
         for (const sel of containsExcludes) {
@@ -246,6 +256,8 @@ export class MutationHydrator {
             translationArea: area,
             onShadowRoot: (sr) => host._registerShadowRoot(sr),
             onHiddenSkipped: (el) => host.hiddenSkippedElements.add(el),
+            isAborted: () => !host.active || moGen !== host.generation,
+            onBeforeMutate: (el) => host._markPluginMutation(el),
             configuredPairs,
             enablePreLineTranslation: host.config?.enablePreLineTranslation !== false,
             lineBreakMaxTextCount: host.config?.lineBreakMaxTextCount || 0,
@@ -340,10 +352,7 @@ export class MutationHydrator {
           }
           const el = node as Element;
           if (
-            el.id === "bilingual-flow-shadow-host" ||
-            el.id === "bf-selection-shadow-host" ||
-            el.id === "bf-input-bar-host" ||
-            el.id === "bf-translate-area-root" ||
+            isOwnExtensionShadowHost(el) ||
             el.getAttribute?.("data-bf-search") === "1" ||
             el.classList?.contains("bf-br-segment") ||
             el.classList?.contains(INLINE_RUN_CLASS) ||

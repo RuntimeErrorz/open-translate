@@ -176,22 +176,43 @@ export function pairTextNodesStructurally(
 
   // Pass 0: Exact original-element identity match via tagMap (never confused by emotes/mentions/stayOriginal siblings)
   if (targetToOriginalEl) {
-    const byOrigEl = new Map<Element, Text[]>();
-    for (const s of sourceNodes) {
-      const parent = s.parentElement;
-      if (!parent || parent === sourceRoot) continue;
-      const list = byOrigEl.get(parent) || [];
-      list.push(s);
-      byOrigEl.set(parent, list);
-    }
+    const targetOrigMap = new Map<Text, Element>();
+    const origElSet = new Set<Element>();
     for (const t of targetNodes) {
-      const origParent = t.parentElement ? targetToOriginalEl.get(t.parentElement) : null;
-      if (!origParent) continue;
-      const bucket = byOrigEl.get(origParent);
-      if (bucket && bucket.length > 0) {
-        const s = bucket.shift()!;
-        matchedByTarget.set(t, s);
-        usedSources.add(s);
+      let cur = t.parentElement;
+      while (cur && cur !== targetRoot) {
+        const mapped = targetToOriginalEl.get(cur);
+        if (mapped) {
+          targetOrigMap.set(t, mapped);
+          origElSet.add(mapped);
+          break;
+        }
+        cur = cur.parentElement;
+      }
+    }
+    if (origElSet.size > 0) {
+      const byOrigEl = new Map<Element, Text[]>();
+      for (const s of sourceNodes) {
+        let cur = s.parentElement;
+        while (cur && cur !== sourceRoot) {
+          if (origElSet.has(cur)) {
+            const list = byOrigEl.get(cur) || [];
+            list.push(s);
+            byOrigEl.set(cur, list);
+            break;
+          }
+          cur = cur.parentElement;
+        }
+      }
+      for (const t of targetNodes) {
+        const origParent = targetOrigMap.get(t);
+        if (!origParent) continue;
+        const bucket = byOrigEl.get(origParent);
+        if (bucket && bucket.length > 0) {
+          const s = bucket.shift()!;
+          matchedByTarget.set(t, s);
+          usedSources.add(s);
+        }
       }
     }
   }
@@ -542,19 +563,54 @@ export function applyInPlaceTextReplacement(
         : null;
 
     if (translatedLines && translatedLines.length > 1) {
-      for (let i = 0; i < sourceNodes.length; i++) {
-        const n = sourceNodes[i];
-        const orig = n.nodeValue || "";
-        let nextVal = "";
-        if (i < sourceNodes.length - 1) {
-          nextVal = i < translatedLines.length ? preserveEdgeAndNewlines(orig, translatedLines[i]) : "";
-        } else if (i < translatedLines.length) {
-          nextVal = preserveEdgeAndNewlines(orig, translatedLines.slice(i).join(" "));
+      const sourceSet = new Set<Text>(sourceNodes);
+      const rawBuckets: Text[][] = [[]];
+      let visited = 0;
+      const collectBuckets = (node: Node): void => {
+        const children = node.childNodes;
+        if (!children || typeof children[Symbol.iterator] !== "function") return;
+        for (const child of children) {
+          if (child.nodeType === 3) {
+            if (sourceSet.has(child as Text)) {
+              rawBuckets[rawBuckets.length - 1].push(child as Text);
+              visited += 1;
+            }
+          } else if (child.nodeType === 1) {
+            if (String((child as Element).tagName || "").toUpperCase() === "BR") {
+              if (rawBuckets[rawBuckets.length - 1].length > 0) rawBuckets.push([]);
+            } else {
+              collectBuckets(child);
+            }
+          }
         }
-        n.nodeValue = nextVal;
-        backup.items.push({ node: n, original: orig, mapped: nextVal });
+      };
+      collectBuckets(el);
+      const lineBuckets =
+        visited === sourceNodes.length
+          ? rawBuckets.filter((b) => b.length > 0)
+          : sourceNodes.map((n) => [n]);
+
+      if (lineBuckets.length > 1) {
+        for (let i = 0; i < lineBuckets.length; i++) {
+          const bucket = lineBuckets[i];
+          const primary = bucket[0];
+          const orig = primary.nodeValue || "";
+          let nextVal = "";
+          if (i < lineBuckets.length - 1) {
+            nextVal = i < translatedLines.length ? preserveEdgeAndNewlines(orig, translatedLines[i]) : "";
+          } else if (i < translatedLines.length) {
+            nextVal = preserveEdgeAndNewlines(orig, translatedLines.slice(i).join(" "));
+          }
+          primary.nodeValue = nextVal;
+          backup.items.push({ node: primary, original: orig, mapped: nextVal });
+          for (let j = 1; j < bucket.length; j++) {
+            const extra = bucket[j];
+            backup.items.push({ node: extra, original: extra.nodeValue || "", mapped: "" });
+            extra.nodeValue = "";
+          }
+        }
+        return backup;
       }
-      return backup;
     }
 
     const first = sourceNodes[0];

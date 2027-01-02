@@ -217,7 +217,7 @@ export function createWrapper(targetLang: string, doc: Document = globalThis.doc
   wrapper.className = `notranslate ${WRAPPER_CLASS}`;
   wrapper.setAttribute("translate", "no");
   wrapper.setAttribute("lang", targetLang);
-  if (RTL_LANGS.has(String(targetLang || "").split("-")[0])) {
+  if (RTL_LANGS.has(String(targetLang || "").split("-")[0].toLowerCase())) {
     wrapper.setAttribute("dir", "rtl");
   }
   return wrapper;
@@ -509,22 +509,37 @@ export function applyRecordsBatch(
   let activeItems = allActive;
   if (!forceMount && host._isDeferredRenderEnabled() && host.deferredIo) {
     const immediateItems: ApplyRecordItem[] = [];
+    const deferredItems: ApplyRecordItem[] = [];
+    // Pure read pass (avoid interleaved layout reads and DOM writes)
     for (const it of allActive) {
-      if (isNearViewport(it.rec.el)) {
-        it.rec.deferred = false;
-        immediateItems.push(it);
-      } else {
-        if (it.rec.inPlaceBackup) {
-          revertInPlaceTextReplacement(it.rec.el, it.rec.inPlaceBackup);
-          it.rec.inPlaceBackup = null;
-        }
-        if (it.rec.wrapper?.isConnected) {
-          it.rec.wrapper.remove();
-          it.rec.wrapper = null;
-        }
-        it.rec.deferred = true;
-        host.deferredIo.observe(it.rec.el);
+      if (isNearViewport(it.rec.el)) immediateItems.push(it);
+      else deferredItems.push(it);
+    }
+    for (const it of immediateItems) it.rec.deferred = false;
+    for (const it of deferredItems) {
+      host._markPluginMutation(it.rec.el);
+      if (it.rec.undoHighlights) {
+        it.rec.undoHighlights();
+        it.rec.undoHighlights = null;
       }
+      host._clearClampTargets(it.rec);
+      if (it.rec.preFormattedAdded && it.rec.el?.classList) {
+        it.rec.el.classList.remove("bf-preformatted", "bf-preserve-whitespace");
+        it.rec.preFormattedAdded = false;
+      }
+      if (it.rec.inPlaceBackup) {
+        revertInPlaceTextReplacement(it.rec.el, it.rec.inPlaceBackup);
+        it.rec.inPlaceBackup = null;
+        it.rec.el.removeAttribute("data-bf-theme");
+        it.rec.el.removeAttribute("data-bf-position");
+        it.rec.el.removeAttribute("data-bf-mask");
+      }
+      if (it.rec.wrapper?.isConnected) {
+        it.rec.wrapper.remove();
+        it.rec.wrapper = null;
+      }
+      it.rec.deferred = true;
+      host.deferredIo.observe(it.rec.el);
     }
     activeItems = immediateItems;
     if (!activeItems.length) return;
@@ -545,6 +560,9 @@ export function applyRecordsBatch(
     if (rec.inPlaceBackup) {
       revertInPlaceTextReplacement(rec.el, rec.inPlaceBackup);
       rec.inPlaceBackup = null;
+      rec.el.removeAttribute("data-bf-theme");
+      rec.el.removeAttribute("data-bf-position");
+      rec.el.removeAttribute("data-bf-mask");
     }
     if (rec.wrapper?.isConnected) {
       host._markPluginMutation(rec.el);

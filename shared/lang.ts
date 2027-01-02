@@ -111,7 +111,12 @@ const LATIN_STOPWORDS: Readonly<Record<string, Set<string>>> = Object.freeze({
 });
 
 const LATIN_LANGS = Object.keys(LATIN_STOPWORDS);
-const VIETNAMESE_CHAR_RE = /[ăâđêôơưĂÂĐÊÔƠƯàảãáạằẳẵắặầẩẫấậèẻẽéẹềểễếệìỉĩíịòỏõóọồổỗốộờởỡớợùủũúụừửữứựỳỷỹýỵ]/u;
+const VIETNAMESE_CHAR_RE =
+  /[ăơưđĂƠƯĐảạằẳẵắặầẩẫấậẻẽẹềểễếệỉĩịỏọồổỗốộờởỡớợủũụừửữứựỳỷỹỵẢẠẰẲẴẮẶẦẨẪẤẬẺẼẸỀỂỄẾỆỈĨỊỎỌỒỔỖỐỘỜỞỠỚỢỦŨỤỪỬỮỨỰỲỶỸỴ]/u;
+const TRADITIONAL_HAN_RE =
+  /[這為體語學國點發經時說關與對過機業現會來個們開門問間聽見視訊資訊軟體網路網站翻譯繁體書畫寫讀買賣車馬風雲電長門雙萬億應當實際問題處理設計開發測試運行]/g;
+const SIMPLIFIED_HAN_RE =
+  /[这为体语学国点发经时说关与对过机业现会来个们开门问间听见视讯资讯软件网路网站翻译繁体书画写读买卖车马风云电长门双万亿应当实际问题处理设计开发测试运行]/g;
 
 /**
  * Convert common BCP-47 variants and aliases to a canonical language code.
@@ -188,7 +193,7 @@ function countScripts(text: string) {
 
 /**
  * Detect a text's language purely locally via Unicode scripts + Latin stopwords.
- * Supports all 13 non-variant languages (plus Traditional Chinese alias via zh-CN).
+ * Supports all 14 languages including Simplified vs Traditional Chinese discrimination.
  */
 export function detectLang(text: unknown): string {
   if (!text || typeof text !== "string") return "auto";
@@ -209,7 +214,12 @@ export function detectLang(text: unknown): string {
 
   if (counts.kana / total >= 0.03) return "ja";
   if (counts.hangul / total >= 0.2) return "ko";
-  if (counts.han / total >= 0.35) return "zh-CN";
+  if (counts.han / total >= 0.35) {
+    const tradCount = trimmed.match(TRADITIONAL_HAN_RE)?.length ?? 0;
+    const simpCount = trimmed.match(SIMPLIFIED_HAN_RE)?.length ?? 0;
+    if (tradCount > simpCount && tradCount >= 1) return "zh-TW";
+    return "zh-CN";
+  }
   if (counts.cyrillic / total >= 0.45) return "ru";
   if (counts.arabic / total >= 0.45) return "ar";
   if (counts.thai / total >= 0.45) return "th";

@@ -69,7 +69,7 @@ import {
   unwrapInlineRuns,
   unwrapSingleInlineRun,
 } from "./inline-run-splitter.ts";
-import { diagnoseElement, generateRuleSelector } from "./dom-inspector.ts";
+import { diagnoseElement, generateRuleSelector, simulateRuleDiff } from "./dom-inspector.ts";
 import {
   decodeHtmlEntitiesText,
   renderTranslatedIntoFragment,
@@ -88,6 +88,8 @@ export interface WalkOptions {
   onShadowRoot?: ((sr: ShadowRoot) => void) | null;
   onHiddenSkipped?: ((el: Element) => void) | null;
   onStats?: ((stats: { skippedByPattern: number }) => void) | null;
+  isAborted?: (() => boolean) | null;
+  onBeforeMutate?: ((el: Element) => void) | null;
   sliceBudgetMs?: number;
   schedulerPriority?: "user-blocking" | "user-visible" | "background";
 }
@@ -132,6 +134,7 @@ export {
   diagnoseElement,
   expandBrSegmentsIfNeeded,
   generateRuleSelector,
+  simulateRuleDiff,
   hasTranslationBoundaryAncestor,
   hasTranslationBoundaryDescendant,
   isAlreadyTargetLanguage,
@@ -304,12 +307,20 @@ function finalizeDeferredWalkEntries(
   ctx: RuleWalkerContext,
   tracker: SeenTracker,
   onStats: ((stats: { skippedByPattern: number }) => void) | null = null,
+  onBeforeMutate: ((el: Element) => void) | null = null,
 ): Element[] {
   // Phase 2a: pure read-only planning (zero DOM mutations while reading styles!)
   const plannedWrites: PlannedWriteJob[] = [];
+  const canTranslateMixedText = (plain: string): boolean => {
+    if (!plain) return false;
+    if (ctx.noTranslateRegexes.length > 0 && ctx.noTranslateRegexes.some((re) => re.test(plain))) return false;
+    if (!ctx.skipTargetLangCheck && isAlreadyTargetLanguage(plain, ctx.targetLanguage, ctx.configuredPairs)) return false;
+    return true;
+  };
   withStyleCache(() => {
     const planOpts = {
       ...ctx.mixedOpts,
+      canTranslateText: canTranslateMixedText,
       styleCache: getActiveStyleCache(),
       blockDescendantCache: getActiveBlockDescendantCache(),
     };
@@ -334,7 +345,10 @@ function finalizeDeferredWalkEntries(
   const createdBySlot = new Map<number, HTMLElement[]>();
   const createdSet = new Set<Element>();
   const swallowedByCreated = new Set<Element>();
+  const swallowedByRun = new Map<Element, Element[]>();
   for (const job of plannedWrites) {
+    if (!job.el?.isConnected) continue;
+    onBeforeMutate?.(job.el);
     const created =
       job.kind === "mixed"
         ? applyMixedBlockInlineRuns(job.el, job.runs)
@@ -353,6 +367,9 @@ function finalizeDeferredWalkEntries(
       while (cur && cur.nodeType === 1) {
         if (createdSet.has(cur)) {
           swallowedByCreated.add(s);
+          const list = swallowedByRun.get(cur) || [];
+          list.push(s);
+          swallowedByRun.set(cur, list);
           tracker.seen.delete(s);
           break;
         }
@@ -422,9 +439,23 @@ function finalizeDeferredWalkEntries(
   }
 
   // Immediately unwrap any newly created <font class="bf-inline-run|bf-br-segment"> wrappers
-  // that were rejected or pattern-skipped so zero orphaned wrappers remain in live DOM.
+  // that were rejected or pattern-skipped so zero orphaned wrappers remain in live DOM,
+  // and restore any eligible child elements that had been swallowed by those rejected wrappers.
+  const rescuedChildren: Element[] = [];
   for (const node of toUnwrap) {
+    if (node.parentElement) onBeforeMutate?.(node.parentElement);
     unwrapSingleInlineRun(node);
+    const absorbed = swallowedByRun.get(node);
+    if (absorbed?.length) {
+      for (const child of absorbed) {
+        if (child.isConnected && !finalResults.includes(child)) {
+          rescuedChildren.push(child);
+        }
+      }
+    }
+  }
+  if (rescuedChildren.length) {
+    finalResults = [...finalResults, ...rescuedChildren];
   }
 
   return finalResults;
@@ -527,7 +558,8 @@ async function runTimeSlicedWalk(
   state: WalkState,
   sliceBudgetMs: number,
   schedulerPriority: "user-blocking" | "user-visible" | "background",
-): Promise<void> {
+  isAborted: (() => boolean) | null = null,
+): Promise<boolean> {
   const stack: Element[] = [];
   for (let i = initialNodes.length - 1; i >= 0; i--) stack.push(initialNodes[i]);
   const pushChildren = (kids: Element[]): void => {
@@ -535,12 +567,14 @@ async function runTimeSlicedWalk(
   };
 
   while (stack.length > 0) {
+    if (isAborted?.()) return false;
     withStyleCache(() => {
       const sliceStart = typeof performance !== "undefined" ? performance.now() : Date.now();
       state.ctx.styleCache = getActiveStyleCache();
       state.ctx.blockDescendantCache = getActiveBlockDescendantCache();
       try {
         while (stack.length > 0) {
+          if (isAborted?.()) return;
           processWalkNode(stack.pop(), state, pushChildren);
           const now = typeof performance !== "undefined" ? performance.now() : Date.now();
           if (now - sliceStart >= sliceBudgetMs && stack.length > 0) {
@@ -552,10 +586,12 @@ async function runTimeSlicedWalk(
         state.ctx.blockDescendantCache = null;
       }
     });
+    if (isAborted?.()) return false;
     if (stack.length > 0) {
       await yieldToHostScheduler(schedulerPriority);
     }
   }
+  return !isAborted?.();
 }
 
 function runSyncWalk(initialNodes: Element[], state: WalkState): void {
@@ -583,7 +619,7 @@ export function collectTranslatableElements(
   opts: WalkOptions = {},
 ): Element[] {
   if (!root) return [];
-  const { onShadowRoot = null, onHiddenSkipped = null, onStats = null } = opts;
+  const { onShadowRoot = null, onHiddenSkipped = null, onStats = null, onBeforeMutate = null } = opts;
   const ctx = createRuleWalkerContext(siteRule, targetLanguage, opts);
 
   if (ctx.useRuleSelectors) {
@@ -601,7 +637,7 @@ export function collectTranslatableElements(
         onHiddenSkipped,
         checkAncestorsAll: true,
       });
-      const finalized = finalizeDeferredWalkEntries(orderedEntries, ctx, tracker, onStats);
+      const finalized = finalizeDeferredWalkEntries(orderedEntries, ctx, tracker, onStats, onBeforeMutate);
       if (finalized.length > 0 || opts.strictSelectors) return finalized;
     } else if (opts.strictSelectors) {
       onStats?.({ skippedByPattern: 0 });
@@ -627,7 +663,7 @@ export function collectTranslatableElements(
       onHiddenSkipped,
       checkAncestorsAll: false,
     });
-    return finalizeDeferredWalkEntries(fallbackEntries, fallbackCtx, fallbackTracker, onStats);
+    return finalizeDeferredWalkEntries(fallbackEntries, fallbackCtx, fallbackTracker, onStats, onBeforeMutate);
   }
 
   const tracker = createSeenTracker();
@@ -644,7 +680,7 @@ export function collectTranslatableElements(
       checkAncestorsAll: false,
     });
   }
-  return finalizeDeferredWalkEntries(orderedEntries, ctx, tracker, onStats);
+  return finalizeDeferredWalkEntries(orderedEntries, ctx, tracker, onStats, onBeforeMutate);
 }
 
 /**
@@ -662,9 +698,17 @@ export async function collectTranslatableElementsAsync(
     onShadowRoot = null,
     onHiddenSkipped = null,
     onStats = null,
+    isAborted = null,
+    onBeforeMutate = null,
     sliceBudgetMs = 14,
     schedulerPriority = "user-visible",
   } = opts;
+  if (isAborted?.()) return [];
+  const guardedOnShadowRoot = onShadowRoot
+    ? (sr: ShadowRoot) => {
+        if (!isAborted?.()) onShadowRoot(sr);
+      }
+    : null;
   const ctx = createRuleWalkerContext(siteRule, targetLanguage, opts);
   const tracker = createSeenTracker();
   const orderedEntries: WalkEntry[] = [];
@@ -674,7 +718,7 @@ export async function collectTranslatableElementsAsync(
   let walkedFullRoot = false;
 
   if (ctx.useRuleSelectors) {
-    const targets = collectUniqueSelectorTargets(root, siteRule?.selectors || [], onShadowRoot);
+    const targets = collectUniqueSelectorTargets(root, siteRule?.selectors || [], guardedOnShadowRoot);
     if (targets.length > 0) {
       initialNodes.push(...targets);
       checkAncestorsAll = true;
@@ -694,7 +738,7 @@ export async function collectTranslatableElementsAsync(
     walkedFullRoot = true;
   }
 
-  await runTimeSlicedWalk(
+  const completed = await runTimeSlicedWalk(
     initialNodes,
     {
       root,
@@ -702,27 +746,30 @@ export async function collectTranslatableElementsAsync(
       siteRule,
       tracker,
       orderedEntries,
-      onShadowRoot,
+      onShadowRoot: guardedOnShadowRoot,
       onHiddenSkipped,
       checkAncestorsAll,
     },
     sliceBudgetMs,
     schedulerPriority,
+    isAborted,
   );
+  if (!completed || isAborted?.()) return [];
 
-  const finalized = finalizeDeferredWalkEntries(orderedEntries, activeCtx, tracker, onStats);
+  const finalized = finalizeDeferredWalkEntries(orderedEntries, activeCtx, tracker, onStats, onBeforeMutate);
   if (
     !walkedFullRoot &&
     finalized.length === 0 &&
     ctx.useRuleSelectors &&
     !opts.strictSelectors &&
-    !hasTranslationBoundaryAncestor(root)
+    !hasTranslationBoundaryAncestor(root) &&
+    !isAborted?.()
   ) {
     const fallbackEntries: WalkEntry[] = [];
     const fallbackTracker = createSeenTracker();
     const fallbackRule = siteRule ? { ...siteRule, selectors: [] } : null;
     const fallbackCtx = createRuleWalkerContext(fallbackRule, targetLanguage, opts);
-    await runTimeSlicedWalk(
+    const fbCompleted = await runTimeSlicedWalk(
       [root],
       {
         root,
@@ -730,14 +777,16 @@ export async function collectTranslatableElementsAsync(
         siteRule,
         tracker: fallbackTracker,
         orderedEntries: fallbackEntries,
-        onShadowRoot,
+        onShadowRoot: guardedOnShadowRoot,
         onHiddenSkipped,
         checkAncestorsAll: false,
       },
       sliceBudgetMs,
       schedulerPriority,
+      isAborted,
     );
-    return finalizeDeferredWalkEntries(fallbackEntries, fallbackCtx, fallbackTracker, onStats);
+    if (!fbCompleted || isAborted?.()) return [];
+    return finalizeDeferredWalkEntries(fallbackEntries, fallbackCtx, fallbackTracker, onStats, onBeforeMutate);
   }
   return finalized;
 }

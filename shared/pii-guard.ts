@@ -36,6 +36,8 @@ function isValidGb11643Id(id: string): boolean {
   return id[17].toUpperCase() === GB_ID_CHECK_CHARS[sum % 11];
 }
 
+const RETINA_ASSET_RE = /@[1-4]x\.(?:png|jpe?g|webp|gif|svg|avif|ico)$/i;
+
 const PII_RULES: readonly PiiRule[] = [
   {
     type: "KEY",
@@ -44,24 +46,35 @@ const PII_RULES: readonly PiiRule[] = [
   },
   {
     type: "EMAIL",
-    regex: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
-    validate: (_m, offset, fullStr) => {
+    regex: /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,}\b/g,
+    validate: (m, offset, fullStr) => {
+      if (RETINA_ASSET_RE.test(m)) return false;
       const before = fullStr.slice(Math.max(0, offset - 128), offset);
       const tokenStart = before.search(/\S+$/);
       const tokenPrefix = tokenStart >= 0 ? before.slice(tokenStart) : "";
-      if (tokenPrefix.includes("://")) return false;
+      const schemeIdx = tokenPrefix.indexOf("://");
+      if (schemeIdx >= 0) {
+        const afterScheme = tokenPrefix.slice(schemeIdx + 3);
+        if (!/[/?#]/.test(afterScheme)) return false;
+      }
       return true;
     },
   },
   {
     type: "IPV4",
-    regex: /\b(?:(?:25[0-5]|2[0-4]\d|1?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|1?\d\d?)\b/g,
+    regex: /(?<![.\d])(?:(?:25[0-5]|2[0-4]\d|1?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|1?\d\d?)(?![.\d])/g,
     validate: (m, offset, fullStr) => {
       const prefix = fullStr.slice(Math.max(0, offset - 16), offset);
       if (VERSION_PREFIX_RE.test(prefix)) return false;
       if (/^0\./.test(m)) return false;
+      if (m.split(".").some((oct) => oct.length > 1 && oct.startsWith("0"))) return false;
       return true;
     },
+  },
+  {
+    type: "ID",
+    regex: /\b[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]\b/g,
+    validate: (m) => isValidGb11643Id(m),
   },
   {
     type: "CARD",
@@ -83,11 +96,6 @@ const PII_RULES: readonly PiiRule[] = [
       }
       return sum % 10 === 0;
     },
-  },
-  {
-    type: "ID",
-    regex: /\b[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]\b/g,
-    validate: (m) => isValidGb11643Id(m),
   },
   {
     type: "PHONE",
@@ -114,7 +122,7 @@ export function maskPiiText(text: string): PiiMaskResult {
   const tokens: PiiToken[] = [];
   let result = text;
   let counter = 0;
-  for (const existing of text.matchAll(/\[\[PII_[A-Z0-9]+_(\d+)\]\]/gi)) {
+  for (const existing of text.matchAll(/PII[_\s–—-]+[A-Z0-9]+[_\s–—-]*(\d+)/gi)) {
     const n = Number(existing[1]);
     if (Number.isFinite(n) && n >= counter) counter = n + 1;
   }
@@ -138,8 +146,8 @@ export function restorePiiText(translatedText: string, tokens?: readonly PiiToke
     if (output.includes(placeholder)) {
       output = output.split(placeholder).join(original);
     } else {
-      const inner = placeholder.slice(2, -2).replace(/_/g, "[_\\s-]+");
-      const fuzzy = new RegExp(`(?:\\[|［|【){1,2}\\s*${inner}\\s*(?:\\]|］|】){1,2}`, "gi");
+      const inner = placeholder.slice(2, -2).replace(/_/g, "[_\\s–—-]*");
+      const fuzzy = new RegExp(`(?:\\[|［|【|\\(|（|「|《){1,2}\\s*${inner}\\s*(?:\\]|］|】|\\)|）|」|》){1,2}`, "gi");
       output = output.replace(fuzzy, () => original);
     }
   }

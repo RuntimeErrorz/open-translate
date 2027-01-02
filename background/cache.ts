@@ -29,6 +29,7 @@ const MAX_MEM_ENTRIES = 2000;
 let knownDbs: Set<string> | null = null;
 let knownDbsPromise: Promise<Set<string>> | null = null;
 let clearingPromise: Promise<boolean> | null = null;
+let clearGeneration = 0;
 const dbPool = new Map<string, Promise<IDBDatabase>>(); // dbName -> Promise<IDBDatabase>
 const memCache = new Map<string, CacheEntry>(); // `${dbName}:${key}` -> { key, translatedText, detectedLanguage, updatedAt }
 const shardWriteCounters = new Map<string, number>(); // dbName -> count since last quota check
@@ -88,6 +89,7 @@ const CACHE_DB_VERSION = 2;
 function openDbRaw(name: string, storeName: string, keyPath: string): Promise<IDBDatabase> {
   const version = storeName === CACHE_STORE ? CACHE_DB_VERSION : 1;
   return new Promise<IDBDatabase>((resolve, reject) => {
+    let settled = false;
     const req = indexedDB.open(name, version);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -103,9 +105,24 @@ function openDbRaw(name: string, storeName: string, keyPath: string): Promise<ID
         } catch {}
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-    req.onblocked = () => reject(new Error(`IndexedDB open blocked (${name})`));
+    req.onsuccess = () => {
+      if (settled) {
+        try { req.result.close(); } catch {}
+        return;
+      }
+      settled = true;
+      resolve(req.result);
+    };
+    req.onerror = () => {
+      if (settled) return;
+      settled = true;
+      reject(req.error);
+    };
+    req.onblocked = () => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`IndexedDB open blocked (${name})`));
+    };
   });
 }
 
@@ -311,6 +328,7 @@ export async function setParagraphCacheBatch({
 }): Promise<boolean> {
   if (!entries?.length) return false;
   await waitForClearBarrier();
+  const writeGen = clearGeneration;
   const name = dbNameFor(service, from, to);
   const keyed: CacheEntry[] = await Promise.all(
     entries.map(async (e) => ({
@@ -320,16 +338,20 @@ export async function setParagraphCacheBatch({
       updatedAt: Date.now(),
     })),
   );
+  if (writeGen !== clearGeneration || clearingPromise) return false;
 
   for (const item of keyed) memSet(name, item.key, item);
 
   if (typeof indexedDB === "undefined") return true;
 
+  let db: IDBDatabase | null = null;
   try {
     await registerDbName(name);
-    const db = await getPooledDb(name, CACHE_STORE, "key");
+    if (writeGen !== clearGeneration || clearingPromise) return false;
+    db = await getPooledDb(name, CACHE_STORE, "key");
+    if (writeGen !== clearGeneration || clearingPromise) return false;
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction([CACHE_STORE], "readwrite");
+      const tx = db!.transaction([CACHE_STORE], "readwrite");
       const store = tx.objectStore(CACHE_STORE);
       for (const item of keyed) store.put(item);
       tx.oncomplete = () => resolve();
@@ -344,7 +366,10 @@ export async function setParagraphCacheBatch({
       shardWriteCounters.set(name, writes);
     }
     return true;
-  } catch {
+  } catch (err) {
+    if (db && (err as { name?: string } | null)?.name === "QuotaExceededError") {
+      enforceShardQuota(db, name).catch(() => {});
+    }
     return true; // Cached in in-memory fallback
   }
 }
@@ -417,16 +442,31 @@ export async function pruneExpiredCache(maxAgeDays = 30): Promise<number> {
           let count = 0;
           const tx = db.transaction([CACHE_STORE], "readwrite");
           const store = tx.objectStore(CACHE_STORE);
-          const req = store.openCursor();
-          req.onsuccess = () => {
-            const cursor = req.result;
-            if (!cursor) return;
-            if (((cursor.value as CacheEntry | undefined)?.updatedAt || 0) < cutoff) {
-              cursor.delete();
+          if (
+            store.indexNames?.contains?.("updatedAt") &&
+            typeof IDBKeyRange !== "undefined" &&
+            typeof store.index("updatedAt")?.openKeyCursor === "function"
+          ) {
+            const req = store.index("updatedAt").openKeyCursor(IDBKeyRange.upperBound(cutoff, true));
+            req.onsuccess = () => {
+              const cursor = req.result;
+              if (!cursor) return;
+              store.delete(cursor.primaryKey);
               count += 1;
-            }
-            cursor.continue();
-          };
+              cursor.continue();
+            };
+          } else {
+            const req = store.openCursor();
+            req.onsuccess = () => {
+              const cursor = req.result;
+              if (!cursor) return;
+              if (((cursor.value as CacheEntry | undefined)?.updatedAt || 0) < cutoff) {
+                cursor.delete();
+                count += 1;
+              }
+              cursor.continue();
+            };
+          }
           tx.oncomplete = () => resolve(count);
           tx.onerror = () => resolve(count);
           tx.onabort = () => resolve(count);
@@ -469,6 +509,7 @@ export async function getCacheStats(): Promise<CacheStats> {
 
 export async function clearAllCache(): Promise<boolean> {
   if (clearingPromise) return clearingPromise;
+  clearGeneration += 1;
   let pending: Promise<boolean>;
   const run = (async () => {
     memCache.clear();

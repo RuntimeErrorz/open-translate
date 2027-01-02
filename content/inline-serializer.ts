@@ -68,24 +68,35 @@ export function escapeHtmlText(str: unknown): string {
     .replace(/>/g, "&gt;");
 }
 
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: "\u00A0",
+  amp: "&",
+};
+
 export function decodeHtmlEntitiesText(str: unknown): string {
   const s = String(str || "");
   if (!s.includes("&")) return s;
-  return s
-    .replace(/&#x([0-9a-f]+);/gi, (_m, hex: string) => {
-      const cp = parseInt(hex, 16);
-      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : _m;
-    })
-    .replace(/&#(\d+);/g, (_m, dec: string) => {
-      const cp = parseInt(dec, 10);
-      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : _m;
-    })
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&apos;/gi, "'")
-    .replace(/&nbsp;/gi, "\u00A0")
-    .replace(/&amp;/gi, "&");
+  return s.replace(
+    /&(?:#x([0-9a-f]+)|#(\d+)|(lt|gt|quot|apos|nbsp|amp));/gi,
+    (m, hex?: string, dec?: string, named?: string) => {
+      if (hex) {
+        const cp = parseInt(hex, 16);
+        return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+      }
+      if (dec) {
+        const cp = parseInt(dec, 10);
+        return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+      }
+      if (named) {
+        return NAMED_HTML_ENTITIES[named.toLowerCase()] ?? m;
+      }
+      return m;
+    },
+  );
 }
 
 export function renderTranslatedIntoFragment(

@@ -243,7 +243,6 @@ export async function getChatgptOauthStatus(now = Date.now()): Promise<ChatgptOa
 }
 
 export async function startChatgptOauth(fetchImpl: typeof fetch = fetch): Promise<ChatgptOauthStatus> {
-  const previous = await readState();
   await clearPoll();
   let response: Response;
   try {
@@ -253,19 +252,21 @@ export async function startChatgptOauth(fetchImpl: typeof fetch = fetch): Promis
       body: JSON.stringify({ client_id: CODEX_OAUTH_CLIENT_ID }),
     });
   } catch (err) {
-    return storeError(err instanceof Error && err.message ? err.message : "Failed to request ChatGPT device code.", previous.tokens);
+    const latest = await readState();
+    return storeError(err instanceof Error && err.message ? err.message : "Failed to request ChatGPT device code.", latest.tokens);
   }
+  const latest = await readState();
   if (!response.ok) {
     return storeError(
       await responseMessage(response, `Device code request failed (HTTP ${response.status}).`),
-      previous.tokens,
+      latest.tokens,
     );
   }
   const payload = (await response.json().catch(() => null)) as Record<string, unknown> | null;
   const deviceAuthId = nonEmpty(payload?.device_auth_id);
   const userCode = nonEmpty(payload?.user_code);
   if (!deviceAuthId || !userCode) {
-    return storeError("Invalid device code response from OpenAI Auth.", previous.tokens);
+    return storeError("Invalid device code response from OpenAI Auth.", latest.tokens);
   }
   const interval = Math.max(3, Number(payload?.interval) || 5);
   const startedAt = Date.now();
@@ -276,7 +277,7 @@ export async function startChatgptOauth(fetchImpl: typeof fetch = fetch): Promis
     startedAt,
     nextPollAt: startedAt + interval * 1000,
   };
-  const nextState: ChatgptAuthState = { ...(previous.tokens ? { tokens: previous.tokens } : {}), pending };
+  const nextState: ChatgptAuthState = { ...(latest.tokens ? { tokens: latest.tokens } : {}), pending };
   await writeState(nextState);
   await schedulePoll(pending);
   return statusFromState(nextState);
@@ -404,11 +405,11 @@ export async function pollChatgptOauth(fetchImpl: typeof fetch = fetch): Promise
     return exchangeAuthorizationCode(authCode, codeVerifier, latest, fetchImpl);
   };
   if (fetchImpl !== fetch) return run();
-  const task = run();
-  pollInFlight = task.finally(() => {
-    if (pollInFlight === task) pollInFlight = null;
+  const pending = run().finally(() => {
+    if (pollInFlight === pending) pollInFlight = null;
   });
-  return pollInFlight;
+  pollInFlight = pending;
+  return pending;
 }
 
 export async function cancelChatgptOauth(): Promise<ChatgptOauthStatus> {
@@ -422,6 +423,7 @@ export async function cancelChatgptOauth(): Promise<ChatgptOauthStatus> {
 export async function logoutChatgptOauth(): Promise<ChatgptOauthStatus> {
   await clearPoll();
   await writeState({});
+  await chrome.storage?.local?.remove?.(CHATGPT_MODELS_STORAGE_KEY).catch?.(() => {});
   return statusFromState({});
 }
 
@@ -493,7 +495,7 @@ export async function refreshChatgptOauthTokens(
     if (!response.ok) {
       throw new Error(await responseMessage(response, `ChatGPT token refresh failed (HTTP ${response.status}).`));
     }
-    const payload = (await response.json()) as Record<string, unknown> | null;
+    const payload = (await response.json().catch(() => null)) as Record<string, unknown> | null;
     const accessToken = nonEmpty(payload?.access_token);
     if (!accessToken) throw new Error("Token refresh response missing access_token.");
     const refreshed: ChatgptTokens = {
@@ -504,9 +506,9 @@ export async function refreshChatgptOauthTokens(
       obtainedAt: Date.now(),
     };
     const latest = await readState();
-    // Do not resurrect login if user logged out while refresh was in flight; preserve any active pending login
-    if (!latest.tokens?.refreshToken) {
-      throw new Error("Logged out during token refresh.");
+    // Do not resurrect login if user logged out or switched accounts while refresh was in flight
+    if (!latest.tokens?.refreshToken || latest.tokens.refreshToken !== tokens.refreshToken) {
+      throw new Error("Logged out or switched account during token refresh.");
     }
     await writeState({ ...latest, tokens: refreshed });
     return refreshed;
@@ -576,8 +578,10 @@ export async function getChatgptModels(force = false): Promise<string[]> {
         .sort((a, b) => (a.priority ?? 9999) - (b.priority ?? 9999))
         .map((m) => m.slug.trim())
         .filter((v, i, arr) => v && arr.indexOf(v) === i);
-      if (models.length && globalThis.chrome?.storage?.local) {
-        await chrome.storage.local.set({ [CHATGPT_MODELS_STORAGE_KEY]: { models, fetchedAt: now } });
+      if (models.length) {
+        if (globalThis.chrome?.storage?.local) {
+          await chrome.storage.local.set({ [CHATGPT_MODELS_STORAGE_KEY]: { models, fetchedAt: now } });
+        }
         return models;
       }
     }

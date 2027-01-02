@@ -49,13 +49,14 @@ export class SelectionTranslator {
   metaEl: HTMLElement | null;
   langSel: HTMLSelectElement | null;
   currentText: string;
-  currentAnchor: { x: number; y: number };
+  currentAnchor: { left: number; right: number; top: number; bottom: number };
   selTimer: ReturnType<typeof setTimeout> | undefined;
   hoverOpenTimer: ReturnType<typeof setTimeout> | undefined;
   ttsTimer: ReturnType<typeof setTimeout> | undefined;
   eventsBound: boolean;
   _abortController: AbortController | null;
   _speaking: boolean;
+  _activeUtterance: SpeechSynthesisUtterance | null;
   reqGen: number;
 
   constructor(rpcCall: SelectionRpcFn, getConfig: ConfigGetter) {
@@ -72,13 +73,14 @@ export class SelectionTranslator {
     this.metaEl = null;
     this.langSel = null;
     this.currentText = "";
-    this.currentAnchor = { x: 0, y: 0 };
+    this.currentAnchor = { left: 0, right: 0, top: 0, bottom: 0 };
     this.selTimer = undefined;
     this.hoverOpenTimer = undefined;
     this.ttsTimer = undefined;
     this.eventsBound = false;
     this._abortController = null;
     this._speaking = false;
+    this._activeUtterance = null;
     this.reqGen = 0;
   }
 
@@ -298,7 +300,7 @@ export class SelectionTranslator {
       e.stopPropagation();
       clearTimeout(this.hoverOpenTimer);
       iconBtn.style.display = "none";
-      this.openCard(this.currentText, this.currentAnchor.x, this.currentAnchor.y);
+      this.openCard(this.currentText, this.currentAnchor);
     });
     iconBtn.addEventListener("mouseenter", () => {
       const cfg = this.getConfig();
@@ -307,7 +309,7 @@ export class SelectionTranslator {
       clearTimeout(this.hoverOpenTimer);
       this.hoverOpenTimer = setTimeout(() => {
         iconBtn.style.display = "none";
-        this.openCard(this.currentText, this.currentAnchor.x, this.currentAnchor.y);
+        this.openCard(this.currentText, this.currentAnchor);
       }, 160);
     });
     iconBtn.addEventListener("mouseleave", () => clearTimeout(this.hoverOpenTimer));
@@ -367,7 +369,13 @@ export class SelectionTranslator {
       clearTimeout(this.selTimer);
       this.selTimer = setTimeout(() => {
         if (!isExtensionEnabledOnPage(this.getConfig?.())) return;
-        const sel = window.getSelection();
+        const composedTarget = ev.composedPath?.()?.[0] as Node | undefined;
+        const targetRoot = composedTarget?.getRootNode?.() as (Document | ShadowRoot) | undefined;
+        const rootSelection =
+          targetRoot && typeof (targetRoot as unknown as { getSelection?: () => Selection | null }).getSelection === "function"
+            ? (targetRoot as unknown as { getSelection: () => Selection | null }).getSelection()
+            : null;
+        const sel = (rootSelection && rootSelection.toString().trim() ? rootSelection : null) || window.getSelection();
         const text = sel?.toString().trim() || "";
         if (!text || text.length < 1 || text.length > 2000) {
           if (this.iconBtn) this.iconBtn.style.display = "none";
@@ -375,21 +383,19 @@ export class SelectionTranslator {
         }
         if (!this._ensureDomMounted()) return;
         this.currentText = text;
-        let anchorX = ev.clientX;
-        let anchorY = ev.clientY;
+        let anchor = { left: ev.clientX, right: ev.clientX, top: ev.clientY, bottom: ev.clientY };
         try {
           if (sel && sel.rangeCount > 0) {
             const rect = sel.getRangeAt(0).getBoundingClientRect();
             if (rect && (rect.width > 0 || rect.height > 0)) {
-              anchorX = rect.left;
-              anchorY = rect.bottom;
+              anchor = { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom };
             }
           }
         } catch {}
-        this.currentAnchor = { x: anchorX, y: anchorY };
+        this.currentAnchor = anchor;
 
         if (mode === "direct") {
-          this.openCard(text, anchorX, anchorY);
+          this.openCard(text, anchor);
         } else if (this.card && this.iconBtn) {
           this.card.style.display = "none";
           this.iconBtn.style.left = `${Math.max(8, Math.min(window.innerWidth - 36, ev.clientX + 6))}px`;
@@ -427,34 +433,55 @@ export class SelectionTranslator {
         const match = speechSynthesis.getVoices().find((v) => v.name === desiredVoiceName);
         if (match) utter.voice = match;
       }
-      utter.onend = () => { this._speaking = false; };
-      utter.onerror = () => { this._speaking = false; };
+      utter.onend = () => {
+        this._speaking = false;
+        if (this._activeUtterance === utter) this._activeUtterance = null;
+      };
+      utter.onerror = () => {
+        this._speaking = false;
+        if (this._activeUtterance === utter) this._activeUtterance = null;
+      };
+      this._activeUtterance = utter;
       this._speaking = true;
       // Small delay prevents Chromium's cancel()->speak() silent drop race
       this.ttsTimer = setTimeout(() => {
-        try { speechSynthesis.speak(utter); } catch { this._speaking = false; }
+        try {
+          speechSynthesis.speak(utter);
+        } catch {
+          this._speaking = false;
+          if (this._activeUtterance === utter) this._activeUtterance = null;
+        }
       }, 30);
     } catch {
       this._speaking = false;
+      this._activeUtterance = null;
     }
   }
 
-  _clampCardPosition(anchorX = this.currentAnchor.x, anchorY = this.currentAnchor.y): void {
+  _clampCardPosition(anchor = this.currentAnchor): void {
     if (!this.card || this.card.style.display === "none") return;
     positionFloatingBox(
       this.card,
-      { x: anchorX, y: anchorY },
+      anchor,
       { margin: 12, gap: 14, prefer: "below", align: "left", fallbackWidth: 360, fallbackHeight: 240 },
     );
   }
 
-  async openCard(text: string, x: number, y: number): Promise<void> {
+  async openCard(
+    text: string,
+    anchorOrX: number | { left: number; right: number; top: number; bottom: number },
+    y?: number,
+  ): Promise<void> {
     if (!text) return;
     const cfg = this.getConfig?.();
     if (!isExtensionEnabledOnPage(cfg)) return;
     if (!this._ensureDomMounted() || !this.card) return;
+    const anchor =
+      typeof anchorOrX === "number"
+        ? { left: anchorOrX, right: anchorOrX, top: y ?? 0, bottom: y ?? 0 }
+        : anchorOrX;
     this.currentText = text;
-    this.currentAnchor = { x, y };
+    this.currentAnchor = anchor;
     if (this.langSel) {
       this.langSel.value = cfg?.targetLanguage || "zh-CN";
       if (!this.langSel.value) this.langSel.value = "zh-CN";
@@ -463,7 +490,7 @@ export class SelectionTranslator {
     if (this.phoneticEl) this.phoneticEl.style.display = "none";
     if (this.dictEl) this.dictEl.style.display = "none";
     this.card.style.display = "block";
-    this._clampCardPosition(x, y);
+    this._clampCardPosition(anchor);
     if (cfg?.selectionAutoRead) this.speakCurrentText({ autoTriggered: true });
     await this._runTranslate(false);
   }
@@ -507,11 +534,13 @@ export class SelectionTranslator {
                 wrap.appendChild(badge);
               }
               for (const def of part.definitions || []) {
-                const p = document.createElement("div");
-                p.className = "dict-def";
-                p.textContent = `• ${def.definition}`;
-                wrap.appendChild(p);
-                if (def.example) {
+                if (def?.definition) {
+                  const p = document.createElement("div");
+                  p.className = "dict-def";
+                  p.textContent = `• ${def.definition}`;
+                  wrap.appendChild(p);
+                }
+                if (def?.example) {
                   const ex = document.createElement("div");
                   ex.className = "dict-ex";
                   ex.textContent = `"${def.example}"`;
@@ -551,11 +580,9 @@ export class SelectionTranslator {
     clearTimeout(this.selTimer);
     clearTimeout(this.hoverOpenTimer);
     clearTimeout(this.ttsTimer);
-    const wasVisible =
-      (this.iconBtn && this.iconBtn.style.display !== "none") ||
-      (this.card && this.card.style.display !== "none");
-    if (this._speaking || wasVisible) {
+    if (this._speaking) {
       this._speaking = false;
+      this._activeUtterance = null;
       try {
         if (typeof speechSynthesis !== "undefined" && (speechSynthesis.speaking || speechSynthesis.pending)) {
           speechSynthesis.cancel();

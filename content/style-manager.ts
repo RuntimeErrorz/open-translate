@@ -233,6 +233,7 @@ export class StyleManager {
     if (this._canAdoptStyleSheets(adoptTarget) && typeof fetch === "function") {
       this._loadSharedStyleSheet().then((sheet) => {
         if (!isStillActive()) return;
+        if (targetRoot && !targetRoot.host?.isConnected) return;
         if (sheet && this._adoptSheet(adoptTarget, sheet)) {
           this.styleInjectionMode = "adopted";
           const existingLink = targetRoot
@@ -333,7 +334,8 @@ export class StyleManager {
       }
     }
 
-    const customCss = typeof config?.customGlobalCss === "string" ? config.customGlobalCss.trim() : "";
+    const rawCustomCss = typeof config?.customGlobalCss === "string" ? config.customGlobalCss.trim() : "";
+    const customCss = rawCustomCss && !isDangerousRuleCss(rawCustomCss) ? rawCustomCss : "";
     if (customCss !== this._lastCustomCssText || (customCss && !this.customGlobalCssEl?.isConnected)) {
       this._lastCustomCssText = customCss;
       if (customCss) {
@@ -394,10 +396,14 @@ export class StyleManager {
     roots: Array<Document | Element | ShadowRoot | null | undefined> = [document],
   ): void {
     const globalStyles = siteRule?.globalStyles;
-    const initialAttrs: Record<string, Record<string, string | null>> = {
-      ...(siteRule?.initialGlobalAttributes || {}),
-      ...(siteRule?.globalAttributes || {}),
-    };
+    const initialAttrs: Record<string, Record<string, string | null>> = {};
+    for (const source of [siteRule?.initialGlobalAttributes, siteRule?.globalAttributes]) {
+      if (!source || typeof source !== "object") continue;
+      for (const [sel, map] of Object.entries(source)) {
+        if (!map || typeof map !== "object") continue;
+        initialAttrs[sel] = { ...(initialAttrs[sel] || {}), ...map };
+      }
+    }
     const hasStyles = Boolean(globalStyles && typeof globalStyles === "object" && Object.keys(globalStyles).length > 0);
     const hasAttrs = Object.keys(initialAttrs).length > 0;
     if (!hasStyles && !hasAttrs) return;
@@ -424,14 +430,16 @@ export class StyleManager {
             }
             for (const [attr, val] of Object.entries(attrMap)) {
               if (!isSafeRuleAttribute(attr, val)) continue;
+              const prev = el.hasAttribute(attr) ? el.getAttribute(attr) : null;
+              const desired = val === null || val === undefined ? null : String(val);
               if (!backed.has(attr)) {
                 backed.add(attr);
-                const prev = el.hasAttribute(attr) ? el.getAttribute(attr) : null;
                 this.globalAttrBackups.push({ el, attr, prev });
               }
+              if (prev === desired) continue;
               this.markPluginMutation(el);
-              if (val === null || val === undefined) el.removeAttribute(attr);
-              else el.setAttribute(attr, String(val));
+              if (desired === null) el.removeAttribute(attr);
+              else el.setAttribute(attr, desired);
             }
           }
         }

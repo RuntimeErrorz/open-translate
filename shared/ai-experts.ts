@@ -32,7 +32,7 @@ export const BUILTIN_AI_EXPERTS = [
     id: "social",
     name: "推特 / 社交媒体专家",
     description: "口语化、接地气，准确传达网络梗、情绪和讨论语境（自动匹配 X / Reddit / Discord）。",
-    matches: ["x.com", "twitter.com", "reddit.com", "*.reddit.com", "discord.com", "news.ycombinator.com"],
+    matches: ["x.com", "twitter.com", "reddit.com", "*.reddit.com", "discord.com"],
     systemPrompt:
       'You are a native-level social media translator. Translate posts, threads, and comments into natural, idiomatic, conversational {{to}} while preserving tone, humor, and @mentions. Preserve all inline HTML tags like <span id="0">...</span> verbatim. Output only the translation.',
   },
@@ -222,6 +222,20 @@ export function collectActiveGlossaryEntries(
 
 function parseCsvRows(text: unknown): string[][] {
   const input = String(text || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  // Detect TSV vs CSV: if the first non-empty line has an unquoted tab, use tab-only delimiter
+  const firstLine = input.split("\n").find((l) => l.trim().length > 0) || "";
+  let lineInQuotes = false;
+  let hasUnquotedTab = false;
+  for (let k = 0; k < firstLine.length; k++) {
+    const c = firstLine[k];
+    if (c === '"') lineInQuotes = !lineInQuotes;
+    else if (!lineInQuotes && c === "\t") {
+      hasUnquotedTab = true;
+      break;
+    }
+  }
+  const delimiter = hasUnquotedTab ? "\t" : ",";
+
   const rows: string[][] = [];
   let row: string[] = [];
   let field = "";
@@ -262,7 +276,7 @@ function parseCsvRows(text: unknown): string[][] {
       continue;
     }
 
-    if (ch === "," || ch === "\t") {
+    if (ch === delimiter) {
       row.push(field.trim());
       field = "";
       fieldStarted = false;
@@ -359,8 +373,11 @@ function escapeTermRegex(str: unknown): string {
   return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function isAsciiWordTerm(term: string): boolean {
-  return /^[A-Za-z0-9][A-Za-z0-9 ._+/-]*[A-Za-z0-9]$/.test(term) || /^[A-Za-z0-9]+$/.test(term);
+function buildTermPattern(term: string): string {
+  const escaped = escapeTermRegex(term);
+  const lead = /^[A-Za-z0-9_]/.test(term) ? "(?<![A-Za-z0-9_])" : "";
+  const trail = /[A-Za-z0-9_]$/.test(term) ? "(?![A-Za-z0-9_])" : "";
+  return `${lead}${escaped}${trail}`;
 }
 
 const MT_PROTECTED_SEGMENT_RE =
@@ -394,13 +411,10 @@ export function maskMtGlossaryBatch(
     return { maskedTexts: list, tokenLists: list.map(() => []), hasAny: false };
   }
 
-  const compiled = activeEntries.map((entry) => {
-    const escaped = escapeTermRegex(entry.source);
-    const pattern = isAsciiWordTerm(entry.source)
-      ? `(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`
-      : escaped;
-    return { ...entry, re: new RegExp(pattern, "gi") };
-  });
+  const compiled = activeEntries.map((entry) => ({
+    ...entry,
+    re: new RegExp(buildTermPattern(entry.source), "gi"),
+  }));
 
   let hasAny = false;
   const maskedTexts: string[] = [];
@@ -455,7 +469,7 @@ export function restoreMtGlossaryText(text: unknown, tokens?: readonly MtGlossar
       out = out.split(tok.placeholder).join(tok.target);
       continue;
     }
-    const fuzzyRe = new RegExp(`[\\[【(]{1,2}\\s*TERM[_\\s-]*${tok.id}\\s*[\\]】)]{1,2}`, "gi");
+    const fuzzyRe = new RegExp(`[\\[［【(（]{1,2}\\s*TERM[_\\s–—-]*${tok.id}\\s*[\\]］】)）]{1,2}`, "gi");
     out = out.replace(fuzzyRe, () => tok.target);
   }
   return out;

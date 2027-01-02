@@ -7,6 +7,7 @@ import { resolveSceneProviderId } from "../shared/constants.ts";
 import {
   getBuiltinRulesSummary,
   getGeneratedRulesForUrl,
+  matchUrlPattern,
   resolveMergedSiteRule,
   validateSiteRules,
 } from "../shared/site-rules.ts";
@@ -33,20 +34,24 @@ import {
   CONTENT_WRITABLE_CONFIG_KEYS,
   SUBFRAME_WRITABLE_CONFIG_KEYS,
   assertPrivilegedSender,
+  clearEditOverridesData,
   exportConfigData,
   getConfig,
+  getEditOverridesData,
+  importCustomSiteRuleForSiteData,
   importEncryptedConfigData,
   isPrivilegedExtensionSender,
   resetConfigData,
   sanitizeConfigForContent,
   saveConfig,
   scrubErrorMessage,
+  setEditOverrideData,
   upsertCustomSiteRuleData,
   type ExportConfigRequest,
   type ImportConfigRequest,
   type UpsertSiteRuleRequest,
 } from "./sw-config.ts";
-import { applyTabBadge } from "./sw-dnr.ts";
+import { applyTabBadge, syncScopedDnrRules } from "./sw-dnr.ts";
 import {
   abortControllersForTab,
   handleTranslateBatch,
@@ -59,6 +64,15 @@ interface RpcMessage {
   namespace?: string;
   method?: string;
   data?: Record<string, unknown>;
+}
+
+const guardInstanceRegistry = new Map<string, string>();
+
+export function clearGuardTab(tabId: number): void {
+  const prefix = `${tabId}:`;
+  for (const key of guardInstanceRegistry.keys()) {
+    if (key.startsWith(prefix)) guardInstanceRegistry.delete(key);
+  }
 }
 
 export function registerRpcRouter(navStore: NavigationContinuityStore): void {
@@ -131,8 +145,14 @@ export function registerRpcRouter(navStore: NavigationContinuityStore): void {
               if (k === "floatBallBlockUrls") {
                 if (!Array.isArray(v)) continue;
                 filtered[k] = v.filter((x): x is string => typeof x === "string" && x.length <= 200).slice(0, 500);
-              } else {
-                filtered[k] = v;
+              } else if (k === "translationMode") {
+                if (v === "dual" || v === "translation") filtered[k] = v;
+              } else if (k === "translationArea") {
+                if (v === "all" || v === "main") filtered[k] = v;
+              } else if (k === "translationMask") {
+                if (typeof v === "boolean") filtered[k] = v;
+              } else if (k === "inputTargetLanguage") {
+                if (typeof v === "string" && v.length <= 32) filtered[k] = v;
               }
             }
             const saved = await saveConfig(filtered);
@@ -145,13 +165,18 @@ export function registerRpcRouter(navStore: NavigationContinuityStore): void {
           return handleTranslateBatch(msg.data as Partial<TranslateBatchPayload> | undefined, sender);
         case "cancelTranslation": {
           const tabId = isContentSender ? (sender?.tab?.id ?? null) : ((data?.tabId as number | null | undefined) ?? null);
-          abortControllersForTab(tabId, (data?.requestId as string | null | undefined) || null);
+          const reqId = (data?.requestId as string | null | undefined) || null;
+          if (isContentSender && !isTopFrameContent && !reqId) {
+            throw new Error("Subframes must provide requestId to cancel translation");
+          }
+          abortControllersForTab(tabId, reqId);
           return true;
         }
         case "translateImage": {
           if (isContentSender && !isTopFrameContent) {
             throw new Error("Only top frame can run screenshot OCR");
           }
+          await syncScopedDnrRules();
           const config = await getConfig();
           const scene = (data?.scene as SceneName | undefined) || "screenshotArea";
           const providerId = (data?.providerId as string | undefined) || resolveSceneProviderId(config, scene);
@@ -169,11 +194,20 @@ export function registerRpcRouter(navStore: NavigationContinuityStore): void {
           }
         }
         case "captureVisibleTab": {
-          if (isContentSender && sender?.frameId !== undefined && sender.frameId !== 0) {
-            throw new Error("Only top frame can capture visible tab");
+          if (isContentSender) {
+            if (!isTopFrameContent || !sender?.tab?.id) {
+              throw new Error("Only active top frame can capture visible tab");
+            }
+            const tab =
+              typeof chrome.tabs?.get === "function"
+                ? await chrome.tabs.get(sender.tab.id).catch(() => sender.tab)
+                : sender.tab;
+            if (tab && tab.active === false) {
+              throw new Error("Cannot capture screenshot from a background tab");
+            }
           }
           let windowId = sender?.tab?.windowId;
-          if (!windowId && sender?.tab?.id) {
+          if (!windowId && sender?.tab?.id && typeof chrome.tabs?.get === "function") {
             windowId = (await chrome.tabs.get(sender.tab.id)).windowId;
           }
           return chrome.tabs.captureVisibleTab(windowId as number, { format: "jpeg", quality: 92 });
@@ -182,6 +216,7 @@ export function registerRpcRouter(navStore: NavigationContinuityStore): void {
           if (isContentSender && !isTopFrameContent) {
             throw new Error("Only top frame can analyze article context");
           }
+          await syncScopedDnrRules();
           const config = await getConfig();
           const { key, controller } = registerController(sender?.tab?.id ?? null, data?.requestId as string | undefined);
           try {
@@ -200,6 +235,7 @@ export function registerRpcRouter(navStore: NavigationContinuityStore): void {
           }
         }
         case "lookupDictionary": {
+          await syncScopedDnrRules();
           const config = await getConfig();
           const { key, controller } = registerController(sender?.tab?.id ?? null, data?.requestId as string | undefined);
           try {
@@ -214,6 +250,7 @@ export function registerRpcRouter(navStore: NavigationContinuityStore): void {
         }
         case "testService": {
           assertPrivilegedSender(sender, method);
+          await syncScopedDnrRules();
           const config = await getConfig();
           return testTranslationService((data?.providerId as string | undefined) || config.activeProvider, config);
         }
@@ -224,7 +261,7 @@ export function registerRpcRouter(navStore: NavigationContinuityStore): void {
           assertPrivilegedSender(sender, method);
           const before = await getCacheStats();
           await clearAllCache();
-          await chrome.storage?.local?.remove?.("bilingualFlowEditOverrides").catch?.(() => {});
+          await clearEditOverridesData();
           return { clearedCount: before.entries || 0 };
         }
         case "getPermitSnapshot":
@@ -235,6 +272,39 @@ export function registerRpcRouter(navStore: NavigationContinuityStore): void {
           return validateSiteRules(data?.rules ?? msg.data);
         case "upsertCustomSiteRule":
           return upsertCustomSiteRuleData(msg.data as UpsertSiteRuleRequest | undefined, sender, isContentSender);
+        case "importCustomSiteRuleForSite":
+          return importCustomSiteRuleForSiteData(data?.rule, data?.pageUrl, sender, isContentSender);
+        case "registerGuardInstance": {
+          const instanceId = typeof data?.instanceId === "string" ? data.instanceId.trim().slice(0, 128) : "";
+          if (!instanceId) throw new Error("Missing guard instanceId");
+          const cfg = await getConfig();
+          const pageUrl = String(data?.pageUrl || sender?.url || sender?.tab?.url || "");
+          const blocked = cfg.enabled === false || matchUrlPattern(pageUrl, cfg.userBlockUrls);
+          const tabId = typeof sender?.tab?.id === "number" ? sender.tab.id : null;
+          const frameId = typeof sender?.frameId === "number" ? sender.frameId : 0;
+          if (tabId !== null) {
+            const key = `${tabId}:${frameId}`;
+            const prev = guardInstanceRegistry.get(key);
+            guardInstanceRegistry.set(key, instanceId);
+            if (prev && prev !== instanceId && chrome.tabs?.sendMessage) {
+              chrome.tabs
+                .sendMessage(
+                  tabId,
+                  { namespace: "bilingualFlow", action: "retireGuardInstance", activeInstanceId: instanceId },
+                  { frameId },
+                )
+                .catch?.(() => {});
+            }
+          }
+          return { ok: true, blocked, instanceId, tabId, frameId };
+        }
+        case "getEditOverrides":
+          return getEditOverridesData();
+        case "setEditOverride":
+          return setEditOverrideData(data?.key, data?.value);
+        case "clearEditOverrides":
+          assertPrivilegedSender(sender, method);
+          return clearEditOverridesData();
         case "getRemoteRules": {
           const config = await getConfig();
           return getActiveRemoteRules(config);
@@ -312,9 +382,17 @@ export function registerRpcRouter(navStore: NavigationContinuityStore): void {
           const tabId = sender?.tab?.id;
           if (!tabId || (sender?.frameId !== undefined && sender.frameId !== 0)) return false;
           const cfg = await getConfig();
+          const patch: TabFrameState = {
+            url: String(data?.url || sender?.url || sender?.tab?.url || "").slice(0, 2048),
+          };
+          if (data?.active !== undefined) patch.active = Boolean(data.active);
+          if (data?.mode === "dual" || data?.mode === "translation") patch.mode = data.mode;
+          if (data?.area === "all" || data?.area === "main") patch.area = data.area;
+          if (data?.mask !== undefined) patch.mask = Boolean(data.mask);
+          if (data?.articleContext !== undefined) patch.articleContext = data.articleContext as TabFrameState["articleContext"];
           navStore.recordTopFrameState(
             tabId,
-            { ...(data as TabFrameState), url: String(data?.url || sender?.url || sender?.tab?.url || "") },
+            patch,
             { tempTranslateDomainMinutes: Number(cfg.tempTranslateDomainMinutes) || 0 },
           );
           return true;
@@ -353,9 +431,9 @@ export function registerRpcRouter(navStore: NavigationContinuityStore): void {
           }
           return chrome.tabs
             .sendMessage(tabId, {
+              ...(payload || {}),
               namespace: "bilingualFlow",
               action,
-              ...(payload || {}),
               _fromFrameBroadcast: true,
               _senderFrameToken: data?.senderFrameToken || null,
             })

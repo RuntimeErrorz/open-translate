@@ -58,7 +58,10 @@ function releaseUnlockRef(el: Element, attr: string, owner: object | null | unde
   const owners = byAttr?.get(attr);
   if (owners) {
     if (owner) owners.delete(owner);
-    if (owners.size > 0) return; // Still needed by another active translated sibling
+    if (owners.size > 0) {
+      if (el.isConnected && !el.hasAttribute(attr)) el.setAttribute(attr, "1");
+      return; // Still needed by another active translated sibling
+    }
     byAttr?.delete(attr);
     if (byAttr && byAttr.size === 0) unlockRefCounts.delete(el);
   }
@@ -69,11 +72,9 @@ function releaseUnlockRef(el: Element, attr: string, owner: object | null | unde
 
 export function applyUnlockActions(rec: ClampTargetRecord | null | undefined, actions: UnlockAction[] = []): void {
   if (!rec) return;
-  const nextPairs = new Set<UnlockAction>();
   const applied: UnlockAction[] = [];
   for (const item of actions) {
     if (!item?.el?.isConnected || !item.attr) continue;
-    nextPairs.add(item);
     acquireUnlockRef(item.el, item.attr, rec);
     applied.push(item);
   }

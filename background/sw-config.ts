@@ -5,7 +5,7 @@
  */
 
 import { CONFIG_STORAGE_KEY, DEFAULT_CONFIG, mergeConfig } from "../shared/constants.ts";
-import { validateSiteRules } from "../shared/site-rules.ts";
+import { isDangerousRuleCss, validateSiteRules } from "../shared/site-rules.ts";
 import type { OpenTranslateConfig, SiteRule } from "../shared/types.ts";
 import {
   decryptConfigSecrets,
@@ -47,6 +47,7 @@ export const CONTENT_WRITABLE_CONFIG_KEYS = new Set([
   "translationArea",
   "translationMask",
   "floatBallBlockUrls",
+  "floatBallTopPct",
   "inputTargetLanguage",
 ]);
 
@@ -57,9 +58,11 @@ export const ALLOWED_FRAME_BROADCAST_ACTIONS = new Set([
   "toggleTranslatePage",
   "toggleTranslationMode",
   "setTranslationArea",
+  "immediateTranslateToEnd",
 ]);
 
 const EXTRA_REDACT_FIELDS = ["accessKeyId", "secretId", "appId", "appKey", "clientId"] as const;
+const PRESERVE_SECRET_FIELDS = [...PROVIDER_SECRET_FIELDS, ...EXTRA_REDACT_FIELDS] as const;
 const SENSITIVE_QUERY_KEYS = /^(?:key|api[_-]?key|token|access[_-]?token|auth|secret|password|sig|signature)$/i;
 
 export function isPrivilegedExtensionSender(sender: chrome.runtime.MessageSender | null | undefined): boolean {
@@ -70,7 +73,7 @@ export function isPrivilegedExtensionSender(sender: chrome.runtime.MessageSender
     // Top-level extension pages opened in a browser tab (e.g. options_page) include sender.tab.
     // Only allow the top frame of a tab whose URL belongs to this extension's own origin.
     if (sender.frameId !== undefined && sender.frameId !== 0) return false;
-    if (typeof sender.tab.url === "string" && sender.tab.url && !sender.tab.url.startsWith(extOrigin)) {
+    if (typeof sender.tab.url !== "string" || !sender.tab.url.startsWith(extOrigin)) {
       return false;
     }
   }
@@ -107,9 +110,14 @@ export function sanitizeUrlSecrets(rawUrl: string): string {
 
 export function scrubErrorMessage(raw: unknown): string {
   return String(raw || "")
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]")
-    .replace(/\b(?:sk|sk-proj|sk-ant|AIza|gh[pous]|glpat|hf)_[A-Za-z0-9._-]{8,}/g, "[REDACTED_KEY]")
-    .replace(/\b(?:sk-[A-Za-z0-9]{16,})\b/g, "[REDACTED_KEY]");
+    .replace(/\b(Bearer|DeepL-Auth-Key)\s+[A-Za-z0-9._~+/:=-]{8,}/gi, "$1 [REDACTED]")
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED_KEY]")
+    .replace(/\bsk-(?:proj|ant|svcacct|live|test)-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED_KEY]")
+    .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, "[REDACTED_KEY]")
+    .replace(/\b(?:gh[pous]|glpat|hf|github_pat)_[A-Za-z0-9._-]{8,}/g, "[REDACTED_KEY]")
+    .replace(/\bglpat-[A-Za-z0-9._-]{12,}/g, "[REDACTED_KEY]")
+    .replace(/([?&](?:key|api[_-]?key|token|access[_-]?token|auth|secret|password|sig|signature)=)[^&\s"'<>]+/gi, "$1[REDACTED]")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^:@\s/]+:[^@\s/]+@)/gi, "$1[REDACTED]@");
 }
 
 export function sanitizeConfigForContent(config: OpenTranslateConfig): OpenTranslateConfig {
@@ -137,15 +145,47 @@ export function sanitizeConfigForContent(config: OpenTranslateConfig): OpenTrans
 }
 
 let saveConfigChain: Promise<unknown> = Promise.resolve();
+let editOverrideChain: Promise<unknown> = Promise.resolve();
 let cachedConfig: OpenTranslateConfig | null = null;
 let loadConfigPromise: Promise<OpenTranslateConfig> | null = null;
 let configWriteEpoch = 0;
+
+export const EDIT_OVERRIDES_STORAGE_KEY = "bilingualFlowEditOverrides";
+const MAX_EDIT_OVERRIDES = 400;
+const EDIT_OVERRIDE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+
+let internalConfigWriteDepth = 0;
+
+function broadcastPayloadToTabs(payload: Record<string, unknown>): void {
+  if (!chrome.tabs?.query || !chrome.tabs?.sendMessage) return;
+  try {
+    chrome.tabs
+      .query({})
+      .then((tabs) => {
+        for (const tab of tabs || []) {
+          if (typeof tab?.id !== "number") continue;
+          const u = String(tab.url || "");
+          if (u && !/^(?:https?|file):/i.test(u)) continue;
+          chrome.tabs.sendMessage(tab.id, payload).catch?.(() => {});
+        }
+      })
+      .catch?.(() => {});
+  } catch {}
+}
+
+function broadcastSanitizedConfigToTabs(next: OpenTranslateConfig): void {
+  const sanitized = sanitizeConfigForContent(next);
+  broadcastPayloadToTabs({ namespace: "bilingualFlow", action: "configUpdated", config: sanitized });
+}
 
 export function registerConfigStorageListener(): void {
   chrome.storage?.onChanged?.addListener((changes, area) => {
     if (area === "local" && changes[CONFIG_STORAGE_KEY]) {
       configWriteEpoch += 1;
       cachedConfig = mergeConfig(changes[CONFIG_STORAGE_KEY].newValue as Partial<OpenTranslateConfig>);
+      if (internalConfigWriteDepth === 0) {
+        broadcastSanitizedConfigToTabs(cachedConfig);
+      }
     }
   });
 }
@@ -171,26 +211,45 @@ export async function getConfig(): Promise<OpenTranslateConfig> {
   return structuredClone(cfg);
 }
 
+function enqueueConfigTransaction<T>(fn: () => Promise<T>): Promise<T> {
+  const task = saveConfigChain.then(fn, fn);
+  saveConfigChain = task.catch(() => {});
+  return task;
+}
+
+async function writeConfigCommitted(
+  next: OpenTranslateConfig,
+  syncRemoteAlarm: boolean,
+): Promise<OpenTranslateConfig> {
+  internalConfigWriteDepth += 1;
+  try {
+    await chrome.storage.local.set({ [CONFIG_STORAGE_KEY]: next });
+  } finally {
+    internalConfigWriteDepth = Math.max(0, internalConfigWriteDepth - 1);
+  }
+  configWriteEpoch += 1;
+  cachedConfig = next;
+  broadcastSanitizedConfigToTabs(next);
+  if (syncRemoteAlarm) {
+    syncRemoteRulesAlarm(next).catch(() => {});
+  }
+  return structuredClone(next);
+}
+
 export function saveConfig(
   partial: Partial<OpenTranslateConfig> | Record<string, unknown>,
   { replaceAll = false }: { replaceAll?: boolean } = {},
 ): Promise<OpenTranslateConfig> {
-  const run = async (): Promise<OpenTranslateConfig> => {
+  return enqueueConfigTransaction(async () => {
     const cleanPartial = partial && typeof partial === "object" && !Array.isArray(partial) ? partial : {};
     const next = replaceAll
       ? mergeConfig(cleanPartial as Partial<OpenTranslateConfig>)
       : mergeConfig({ ...(await getConfig()), ...cleanPartial } as Partial<OpenTranslateConfig>);
-    configWriteEpoch += 1;
-    cachedConfig = next;
-    await chrome.storage.local.set({ [CONFIG_STORAGE_KEY]: next });
-    if (replaceAll || Object.prototype.hasOwnProperty.call(cleanPartial, "remoteRules")) {
-      syncRemoteRulesAlarm(next).catch(() => {});
-    }
-    return structuredClone(next);
-  };
-  const task = saveConfigChain.then(run, run);
-  saveConfigChain = task.catch(() => {});
-  return task;
+    return writeConfigCommitted(
+      next,
+      replaceAll || Object.prototype.hasOwnProperty.call(cleanPartial, "remoteRules"),
+    );
+  });
 }
 
 export async function exportConfigData(data?: ExportConfigRequest | null): Promise<OpenTranslateConfig> {
@@ -201,8 +260,9 @@ export async function exportConfigData(data?: ExportConfigRequest | null): Promi
     out.glossaries = [];
   }
   if (data?.includeSecrets) {
-    if (data?.password) {
-      out = await encryptConfigSecrets(out, data.password);
+    const pass = typeof data?.password === "string" && data.password.trim() ? data.password : "";
+    if (pass) {
+      out = await encryptConfigSecrets(out, pass);
     }
   } else {
     out = sanitizeConfigForContent(out);
@@ -258,6 +318,9 @@ export async function importEncryptedConfigData(data?: ImportConfigRequest | nul
       throw new Error(`自定义规则无效：${check.errors.join("; ")}`);
     }
   }
+  if (typeof rawCfg.customGlobalCss === "string" && isDangerousRuleCss(rawCfg.customGlobalCss)) {
+    throw new Error("导入配置中的 customGlobalCss 包含不安全的 CSS 指令（@import / url / expression / behavior）");
+  }
   validateImportedUrls(rawCfg);
   const plain = data?.password
     ? await decryptConfigSecrets(rawCfg as unknown as OpenTranslateConfig, data.password)
@@ -267,7 +330,7 @@ export async function importEncryptedConfigData(data?: ImportConfigRequest | nul
     for (const [id, curP] of Object.entries(currentCfg.providers || {})) {
       const incomingP = plain.providers?.[id];
       if (!incomingP || typeof incomingP !== "object" || !curP || typeof curP !== "object") continue;
-      for (const field of PROVIDER_SECRET_FIELDS) {
+      for (const field of PRESERVE_SECRET_FIELDS) {
         const incomingVal = incomingP[field];
         const isEmptySecret = !incomingVal || (field === "headersJson" && String(incomingVal).trim() === "{}");
         if (isEmptySecret && curP[field]) {
@@ -314,49 +377,220 @@ export async function upsertCustomSiteRuleData(
   if (!host) {
     throw new Error("Unsupported page URL for site rule picker");
   }
-  const cfg = await getConfig();
-  const existing: SiteRule[] = Array.isArray(cfg.customSiteRules) ? structuredClone(cfg.customSiteRules) : [];
-  const pickerId = `picker-${host}`;
-  const idx = existing.findIndex(
-    (r) =>
-      r &&
-      (r.id === pickerId ||
-        (Array.isArray(r.matches) && r.matches.length === 1 && String(r.matches[0]).toLowerCase() === host)),
-  );
-  const remove = Boolean(data?.remove);
-  let updatedRule: SiteRule | null = null;
-  if (remove) {
-    if (idx >= 0) {
+  return enqueueConfigTransaction(async () => {
+    const cfg = await getConfig();
+    const existing: SiteRule[] = Array.isArray(cfg.customSiteRules) ? structuredClone(cfg.customSiteRules) : [];
+    const pickerId = `picker-${host}`;
+    const idx = existing.findIndex(
+      (r) =>
+        r &&
+        (r.id === pickerId ||
+          (Array.isArray(r.matches) && r.matches.length === 1 && String(r.matches[0]).toLowerCase() === host)),
+    );
+    const remove = Boolean(data?.remove);
+    let updatedRule: SiteRule | null = null;
+    if (remove) {
+      if (idx >= 0) {
+        const rule = existing[idx];
+        if (Array.isArray(rule[field])) {
+          const filtered = (rule[field] as string[]).filter((s) => s !== selector);
+          if (filtered.length === 0) delete rule[field];
+          else rule[field] = filtered;
+        }
+        const hasRemainingFields = Object.keys(rule).some((k) => k !== "id" && k !== "matches");
+        if (!hasRemainingFields && rule.id === pickerId) {
+          existing.splice(idx, 1);
+        } else {
+          updatedRule = rule;
+        }
+      }
+    } else if (idx < 0) {
+      if (existing.length >= 500) {
+        throw new Error("Custom site rules limit (500) reached");
+      }
+      updatedRule = { id: pickerId, matches: [host], [field]: [selector] };
+      existing.push(updatedRule);
+    } else {
       const rule = existing[idx];
-      if (Array.isArray(rule[field])) {
-        const filtered = (rule[field] as string[]).filter((s) => s !== selector);
-        if (filtered.length === 0) delete rule[field];
-        else rule[field] = filtered;
+      const prevList = Array.isArray(rule[field]) ? (rule[field] as string[]) : [];
+      if (!prevList.includes(selector)) {
+        if (prevList.length >= 200) {
+          throw new Error("Site rule selector limit (200) reached");
+        }
+        rule[field] = [...prevList, selector];
       }
-      const hasRemainingFields = Object.keys(rule).some((k) => k !== "id" && k !== "matches");
-      if (!hasRemainingFields && rule.id === pickerId) {
-        existing.splice(idx, 1);
-      } else {
-        updatedRule = rule;
+      updatedRule = rule;
+    }
+    if (existing.length > 0) {
+      const validation = validateSiteRules(existing);
+      if (!validation.ok) {
+        throw new Error(validation.errors?.[0] || "Site rule validation failed");
       }
     }
-  } else if (idx < 0) {
-    updatedRule = { id: pickerId, matches: [host], [field]: [selector] };
-    existing.push(updatedRule);
+    const next = mergeConfig({ ...cfg, customSiteRules: existing } as Partial<OpenTranslateConfig>);
+    await writeConfigCommitted(next, false);
+    return { saved: true, host, rule: updatedRule };
+  });
+}
+
+export async function importCustomSiteRuleForSiteData(
+  rawRuleInput: unknown,
+  pageUrlInput: unknown,
+  sender: chrome.runtime.MessageSender | null | undefined,
+  isContentSender: boolean,
+): Promise<{ ok: boolean; host: string; rule: SiteRule; config: OpenTranslateConfig }> {
+  if (isContentSender) {
+    if (sender?.frameId !== undefined && sender.frameId !== 0) {
+      throw new Error("Only top frame can import site rules");
+    }
   } else {
-    const rule = existing[idx];
-    const prevList = Array.isArray(rule[field]) ? (rule[field] as string[]) : [];
-    if (!prevList.includes(selector)) {
-      rule[field] = [...prevList, selector];
-    }
-    updatedRule = rule;
+    assertPrivilegedSender(sender, "importCustomSiteRuleForSite");
   }
-  if (existing.length > 0) {
-    const validation = validateSiteRules(existing);
-    if (!validation.ok) {
-      throw new Error(validation.errors?.[0] || "Site rule validation failed");
-    }
+
+  let parsed: unknown = rawRuleInput;
+  if (typeof rawRuleInput === "string") {
+    const trimmed = rawRuleInput.trim();
+    if (!trimmed || trimmed.length > 64_000) throw new Error("规则 JSON 为空或体积超限 (64KB)");
+    parsed = JSON.parse(trimmed);
   }
-  await saveConfig({ customSiteRules: existing });
-  return { saved: true, host, rule: updatedRule };
+  if (Array.isArray(parsed)) {
+    if (parsed.length !== 1) throw new Error("单站点导入仅支持单个规则对象");
+    parsed = parsed[0];
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("规则 JSON 必须为单个对象");
+  }
+
+  const rawUrl = isContentSender ? (sender?.tab?.url || "") : String(pageUrlInput || "");
+  let host = "";
+  try {
+    const parsedUrl = new URL(rawUrl);
+    if (parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:") {
+      host = parsedUrl.hostname.toLowerCase();
+    }
+  } catch {}
+  if (!host) {
+    throw new Error("当前页面不支持导入站点规则");
+  }
+
+  const ruleCopy = structuredClone(parsed) as SiteRule;
+  const pickerId = `picker-${host}`;
+  if (isContentSender) {
+    // Content-scoped import is strictly pinned to the active tab's hostname and strips CSS/attribute injection
+    ruleCopy.matches = [host];
+    ruleCopy.id = typeof ruleCopy.id === "string" && ruleCopy.id.trim() ? ruleCopy.id.trim().slice(0, 80) : pickerId;
+    delete ruleCopy.injectedCss;
+    delete ruleCopy.additionalInjectedCss;
+    delete ruleCopy.immediatelyInjectedCss;
+    delete ruleCopy.globalStyles;
+    delete ruleCopy.additionalGlobalStyles;
+    delete ruleCopy.globalAttributes;
+    delete ruleCopy.initialGlobalAttributes;
+    delete ruleCopy.additionalInitialGlobalAttributes;
+  } else {
+    if (!Array.isArray(ruleCopy.matches) || !ruleCopy.matches.length) ruleCopy.matches = [host];
+    if (!ruleCopy.id) ruleCopy.id = pickerId;
+  }
+
+  const validation = validateSiteRules([ruleCopy]);
+  if (!validation.ok) {
+    throw new Error(validation.errors?.[0] || "站点规则校验失败");
+  }
+
+  return enqueueConfigTransaction(async () => {
+    const cfg = await getConfig();
+    const existing: SiteRule[] = Array.isArray(cfg.customSiteRules) ? structuredClone(cfg.customSiteRules) : [];
+    const idx = existing.findIndex(
+      (r) =>
+        r &&
+        (r.id === ruleCopy.id ||
+          r.id === pickerId ||
+          (Array.isArray(r.matches) && r.matches.length === 1 && String(r.matches[0]).toLowerCase() === host)),
+    );
+    if (idx >= 0) {
+      existing[idx] = ruleCopy;
+    } else {
+      if (existing.length >= 500) throw new Error("Custom site rules limit (500) reached");
+      existing.push(ruleCopy);
+    }
+    const next = mergeConfig({ ...cfg, customSiteRules: existing } as Partial<OpenTranslateConfig>);
+    const saved = await writeConfigCommitted(next, false);
+    return {
+      ok: true,
+      host,
+      rule: ruleCopy,
+      config: isContentSender ? sanitizeConfigForContent(saved) : saved,
+    };
+  });
+}
+
+function enqueueEditOverrideTx<T>(fn: () => Promise<T>): Promise<T> {
+  const task = editOverrideChain.then(fn, fn);
+  editOverrideChain = task.catch(() => {});
+  return task;
+}
+
+export async function getEditOverridesData(): Promise<Record<string, { value: string; at: number }>> {
+  const now = Date.now();
+  const out: Record<string, { value: string; at: number }> = {};
+  try {
+    const data = await chrome.storage?.local?.get?.(EDIT_OVERRIDES_STORAGE_KEY);
+    const raw = data?.[EDIT_OVERRIDES_STORAGE_KEY];
+    if (raw && typeof raw === "object") {
+      for (const [k, entry] of Object.entries(raw as Record<string, { value?: unknown; at?: unknown } | undefined>)) {
+        if (entry && typeof entry.value === "string") {
+          const at = typeof entry.at === "number" && Number.isFinite(entry.at) ? entry.at : now;
+          if (now - at <= EDIT_OVERRIDE_TTL_MS) {
+            out[k] = { value: entry.value, at };
+          }
+        }
+      }
+    }
+  } catch {}
+  return out;
+}
+
+export function setEditOverrideData(key: unknown, value: unknown): Promise<boolean> {
+  const cleanKey = typeof key === "string" ? key.trim() : "";
+  if (!cleanKey || cleanKey.length > 512) return Promise.resolve(false);
+  return enqueueEditOverrideTx(async () => {
+    const now = Date.now();
+    const map = new Map<string, { value: string; at: number }>(Object.entries(await getEditOverridesData()));
+    if (value === null || value === undefined) {
+      map.delete(cleanKey);
+    } else {
+      const strVal = String(value).slice(0, 8000);
+      if (map.has(cleanKey)) map.delete(cleanKey);
+      map.set(cleanKey, { value: strVal, at: now });
+    }
+    for (const [k, v] of map.entries()) {
+      if (now - v.at > EDIT_OVERRIDE_TTL_MS) map.delete(k);
+    }
+    while (map.size > MAX_EDIT_OVERRIDES) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+    await chrome.storage?.local?.set?.({ [EDIT_OVERRIDES_STORAGE_KEY]: Object.fromEntries(map.entries()) });
+    broadcastPayloadToTabs({
+      namespace: "bilingualFlow",
+      action: "editOverridesUpdated",
+      key: cleanKey,
+      value: value === null || value === undefined ? null : String(value).slice(0, 8000),
+      at: now,
+    });
+    return true;
+  });
+}
+
+export function clearEditOverridesData(): Promise<boolean> {
+  return enqueueEditOverrideTx(async () => {
+    await chrome.storage?.local?.remove?.(EDIT_OVERRIDES_STORAGE_KEY).catch?.(() => {});
+    broadcastPayloadToTabs({
+      namespace: "bilingualFlow",
+      action: "editOverridesUpdated",
+      cleared: true,
+    });
+    return true;
+  });
 }

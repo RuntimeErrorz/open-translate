@@ -5,7 +5,7 @@
 
 export const GENERAL_DEFAULTS_OVERLAY = Object.freeze({
   excludeRegexps: [
-    "(&lt;\\\\/?[a-zA-Z0-9]+(?:[^&gt;]*?)&gt;)",
+    "(&lt;/?[a-zA-Z0-9]+(?:(?!&gt;)[\\s\\S])*?&gt;)",
     "(^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,})",
     "(<canvas>)",
   ],
@@ -236,7 +236,7 @@ export const CURATED_HAND_TUNED_RULES = [
       "time",
     ],
     additionalStayOriginalSelectors: ["[data-testid='User-Name']", ".x-middot-group", "a[href^='/']"],
-    likePreSelectors: [
+    additionalLikePreSelectors: [
       "[data-testid='tweetText']",
       "[data-testid='tweetText'] *",
       "[data-testid='longformRichTextComponent'] .longform-unstyled span[data-text]",

@@ -171,7 +171,10 @@ export function resolveTranslationRootsWithVisibility(
   for (const sel of ["main", "[role='main']", "article", "#main-content", "#content", ".post-content", ".article-content"]) {
     try {
       const els = Array.from(doc.querySelectorAll(sel)).filter(
-        (el) => isElementVisibleFn(el, { checkAncestors: true }) && (el.textContent || "").trim().length >= minFrameText,
+        (el) =>
+          !isExcludedReadabilityNode(el) &&
+          isElementVisibleFn(el, { checkAncestors: true }) &&
+          (el.textContent || "").trim().length >= minFrameText,
       );
       if (els.length > 0) {
         semanticCandidates.push(...els);

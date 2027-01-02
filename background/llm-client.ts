@@ -12,8 +12,7 @@ import type {
   ProviderConfig,
   SceneName,
 } from "../shared/types.ts";
-import { buildAzureOpenAiUrl, parseRetryAfterMs } from "./mt-providers.ts";
-import { abortableSleep, assertHttpUrl, isLoopbackUrl, type HttpError } from "./http-utils.ts";
+import { abortableSleep, assertHttpUrl, buildAzureOpenAiUrl, isLoopbackUrl, parseRetryAfterMs, type HttpError } from "./http-utils.ts";
 
 export interface LlmChatMessage {
   role: string;
@@ -62,7 +61,7 @@ export interface BuiltLlmPrompts {
 export type SseDeltaCallback = (delta: string, full: string) => void;
 
 const BATCH_SEP = "\n%%%\n";
-const MARKER_LINE_RE = /^[ \t]*\[\[(p(\d+)|end)\]\][ \t]*$/gm;
+const MARKER_LINE_RE = /^[ \t]*\[\[(p(\d+)|end)\]\][ \t]*\r?$/gim;
 
 export const LLM_PROVIDER_TYPES = new Set([
   "openai-compatible",
@@ -75,15 +74,28 @@ export const LLM_PROVIDER_TYPES = new Set([
 export function hasUsableLlmCredentials(
   id: string,
   providerCfg: ProviderConfig | null | undefined,
-  { allowLocalFallback = false }: { allowLocalFallback?: boolean } = {},
+  {
+    allowLocalFallback = false,
+    hasChatgptOauthTokens = true,
+  }: { allowLocalFallback?: boolean; hasChatgptOauthTokens?: boolean } = {},
 ): boolean {
   if (!providerCfg || !LLM_PROVIDER_TYPES.has(providerCfg.type)) return false;
-  if (providerCfg.type === "chatgpt-oauth") return Boolean(providerCfg.model);
+  if (providerCfg.type === "chatgpt-oauth") return Boolean(providerCfg.model) && hasChatgptOauthTokens;
+  if (providerCfg.type === "azure-openai") {
+    return Boolean(String(providerCfg.apiKey || "").trim() && String(providerCfg.endpoint || providerCfg.apiUrl || "").trim());
+  }
   const key = String(providerCfg.apiKey || "").trim();
   const isDefaultLocal = id === "ollama" || id === "lmstudio";
+  if (providerCfg.type === "openai-compatible") {
+    const apiUrl = String(providerCfg.apiUrl || "").trim();
+    if (!apiUrl) return false;
+    if (key && !(isDefaultLocal && (key === "ollama" || key === "lm-studio"))) return true;
+    if (isDefaultLocal) return allowLocalFallback;
+    return isLoopbackUrl(apiUrl);
+  }
   if (key && !(isDefaultLocal && (key === "ollama" || key === "lm-studio"))) return true;
   if (isDefaultLocal) return allowLocalFallback;
-  return providerCfg.type === "openai-compatible" && isLoopbackUrl(providerCfg.apiUrl);
+  return false;
 }
 
 export function langName(code: string | undefined | null): string {
@@ -91,9 +103,11 @@ export function langName(code: string | undefined | null): string {
 }
 
 export function stripEnclosingCodeFence(text: unknown): string {
-  const s = String(text || "").trim();
-  const m = /^```[a-zA-Z0-9_-]*\r?\n([\s\S]*?)\r?\n```$/.exec(s);
-  return m ? m[1] : s;
+  const s = String(text || "").replace(/\r\n/g, "\n").trim();
+  const m = /^```[a-zA-Z0-9_-]*\n([\s\S]*?)\n```$/.exec(s);
+  if (m) return m[1];
+  const openOnly = /^```[a-zA-Z0-9_-]*\n([\s\S]*)$/.exec(s);
+  return openOnly ? openOnly[1] : s;
 }
 
 export function encodeCompactPlaceholders(htmlText: unknown): string {
@@ -190,22 +204,28 @@ export function buildGlossaryAndContextInstruction(
   glossary: GlossaryEntry[] | null | undefined,
   articleContext: ArticleContext | null | undefined,
   texts: string[],
-  { pageContext = null, omitGlossary = false }: { pageContext?: LightweightPageContext | null; omitGlossary?: boolean } = {},
+  {
+    pageContext = null,
+    omitGlossary = false,
+    omitPageContext = false,
+  }: { pageContext?: LightweightPageContext | null; omitGlossary?: boolean; omitPageContext?: boolean } = {},
 ): string {
   const joined = texts.join("\n").toLowerCase();
   const lines: string[] = [];
 
-  if (articleContext?.theme) {
-    lines.push(`Article Theme: ${articleContext.theme}`);
-  } else if (pageContext?.title) {
-    lines.push(`Page Title (context only, do NOT translate): ${String(pageContext.title).slice(0, 140)}`);
-  }
-  if (articleContext?.styleGuide) {
-    lines.push(`Style Guide: ${articleContext.styleGuide}`);
-  } else if (pageContext?.summary) {
-    lines.push(
-      `Page Excerpt (read-only background context for terminology & tone, do NOT translate): ${String(pageContext.summary).slice(0, 420)}`,
-    );
+  if (!omitPageContext) {
+    if (articleContext?.theme) {
+      lines.push(`Article Theme: ${articleContext.theme}`);
+    } else if (pageContext?.title) {
+      lines.push(`Page Title (context only, do NOT translate): ${String(pageContext.title).slice(0, 140)}`);
+    }
+    if (articleContext?.styleGuide) {
+      lines.push(`Style Guide: ${articleContext.styleGuide}`);
+    } else if (pageContext?.summary) {
+      lines.push(
+        `Page Excerpt (read-only background context for terminology & tone, do NOT translate): ${String(pageContext.summary).slice(0, 420)}`,
+      );
+    }
   }
 
   if (!omitGlossary) {
@@ -225,6 +245,7 @@ export function buildGlossaryAndContextInstruction(
       if (joined.includes(k)) {
         seen.add(k);
         matched.push(`- "${g.source}" => "${g.target}"`);
+        if (matched.length >= 60) break;
       }
     }
     if (matched.length) {
@@ -265,7 +286,7 @@ export function createIncrementalBatchParser(
     while ((m = MARKER_LINE_RE.exec(clean))) {
       const afterPos = clean.indexOf("\n", m.index);
       marks.push({
-        kind: m[1] === "end" ? "end" : "item",
+        kind: m[1].toLowerCase() === "end" ? "end" : "item",
         index: m[2] !== undefined ? Number.parseInt(m[2], 10) : -1,
         start: m.index,
         contentStart: afterPos >= 0 ? afterPos + 1 : m.index + m[0].length,
@@ -384,11 +405,12 @@ export function buildLlmPrompts(
 
   const ctxNote = buildGlossaryAndContextInstruction(
     glossary,
-    templateHasPageCtx ? null : articleContext,
+    articleContext,
     texts,
     {
       pageContext: templateHasPageCtx ? null : pageContext,
       omitGlossary: templateHasGlossary,
+      omitPageContext: templateHasPageCtx,
     },
   );
   const compactHint =
@@ -535,15 +557,31 @@ export async function consumeSseDeltaStream<T = Record<string, unknown>>(
       return;
     }
     if (json?.type === "error" || json?.error) {
-      const errObj = typeof json.error === "object" && json.error !== null ? (json.error as { message?: string; code?: number }) : null;
+      const errObj =
+        typeof json.error === "object" && json.error !== null
+          ? (json.error as { message?: string; code?: number; type?: string })
+          : null;
       const errMsg =
         errObj?.message ||
         (typeof json.error === "string" ? json.error : "") ||
         (typeof json?.message === "string" ? json.message : "") ||
         "LLM stream error";
       const err: HttpError = new Error(errMsg);
-      const statusCode = errObj?.code ?? (typeof json?.status === "number" ? json.status : undefined);
-      if (Number.isInteger(statusCode)) err.status = statusCode;
+      const errType = String(errObj?.type || "").toLowerCase();
+      let statusCode = errObj?.code ?? (typeof json?.status === "number" ? json.status : undefined);
+      if (!Number.isInteger(statusCode)) {
+        if (errType === "rate_limit_error") statusCode = 429;
+        else if (errType === "overloaded_error") statusCode = 529;
+        else if (errType === "authentication_error" || errType === "permission_error" || errType === "invalid_request_error") {
+          statusCode = 400;
+        }
+      }
+      if (Number.isInteger(statusCode)) {
+        err.status = statusCode;
+        if ((statusCode as number) >= 400 && (statusCode as number) < 500 && statusCode !== 429) {
+          err.noRetry = true;
+        }
+      }
       throw err;
     }
     const delta = extractDelta(json as T);
@@ -671,9 +709,19 @@ async function runStreamRequestWithRetry<T = Record<string, unknown>>(
 
 interface OpenAiChatResponse {
   choices?: Array<{
-    message?: { content?: string };
+    message?: { content?: string | Array<{ type?: string; text?: string }> };
     delta?: { content?: string };
   }>;
+}
+
+function extractOpenAiMessageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : ""))
+      .join("");
+  }
+  return "";
 }
 
 export async function callOpenAiCompatible(
@@ -707,7 +755,7 @@ export async function callOpenAiCompatible(
 
   if (!useStream) {
     const data = await fetchJsonWithRetry<OpenAiChatResponse>(url, { method: "POST", headers, body }, { signal, timeoutMs });
-    return data?.choices?.[0]?.message?.content?.trim() || "";
+    return extractOpenAiMessageText(data?.choices?.[0]?.message?.content).trim();
   }
 
   return runStreamRequestWithRetry<OpenAiChatResponse>(
@@ -718,7 +766,7 @@ export async function callOpenAiCompatible(
       signal,
       extractDelta: (json) => json?.choices?.[0]?.delta?.content || "",
       onDelta,
-      extractNonStreamFallback: (data) => data?.choices?.[0]?.message?.content || "",
+      extractNonStreamFallback: (data) => extractOpenAiMessageText(data?.choices?.[0]?.message?.content),
     },
   );
 }
@@ -807,7 +855,8 @@ export async function callGemini(
 ): Promise<string> {
   if (!providerCfg.apiKey) throw new Error("请先在设置页配置 Google Gemini API Key");
   const base = (providerCfg.apiUrl || "https://generativelanguage.googleapis.com/v1beta/models").replace(/\/$/, "");
-  const modelId = encodeURIComponent(providerCfg.model || "gemini-2.5-flash");
+  const rawModel = String(providerCfg.model || "gemini-2.5-flash").replace(/^models\//i, "");
+  const modelId = encodeURIComponent(rawModel);
   const useStream = Boolean(onDelta && providerCfg.stream !== false);
   const url = useStream
     ? `${base}/${modelId}:streamGenerateContent?alt=sse`

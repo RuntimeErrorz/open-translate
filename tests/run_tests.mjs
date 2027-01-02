@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
+import { stripTypeScriptTypes } from "node:module";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 
@@ -51,6 +52,7 @@ if (fs.existsSync(distManifestPath)) {
 assert.equal(fs.existsSync(path.join(ROOT, "epub")), false, "epub directory should be removed");
 assert.equal(fs.existsSync(path.join(ROOT, "pdf")), false, "pdf directory should be removed");
 assert.equal(fs.existsSync(path.join(ROOT, "content/image-translator.js")), false, "image-translator.js should be removed");
+assert.equal(fs.existsSync(path.join(ROOT, "content/image-translator.ts")), false, "image-translator.ts should be removed");
 console.log(`   OK (${declaredPaths.length} manifest paths verified, 0 subtitle/epub/pdf/manga references)`);
 
 // 2. Syntax check every source JS/TS file with node --check
@@ -67,13 +69,18 @@ function walkSourceModules(dir) {
   return out;
 }
 const sourceFiles = walkSourceModules(ROOT);
+let checkedTsCount = 0;
 for (const file of sourceFiles) {
   if (file.endsWith(".js")) {
     execFileSync(process.execPath, ["--check", file], { stdio: "pipe" });
+  } else if (file.endsWith(".ts") && !file.endsWith(".d.ts")) {
+    const src = fs.readFileSync(file, "utf8");
+    stripTypeScriptTypes(src, { mode: "strip" });
+    checkedTsCount += 1;
   }
 }
 const tsCount = sourceFiles.filter((f) => f.endsWith(".ts")).length;
-console.log(`   OK (${sourceFiles.length - tsCount} JS + ${tsCount} TS source files verified)`);
+console.log(`   OK (${sourceFiles.length - tsCount} JS + ${checkedTsCount}/${tsCount} TS source files syntax-checked)`);
 
 // 3. Test shared/constants.js
 console.log("3. Testing shared/constants.js...");
@@ -618,7 +625,8 @@ const failoverCfg = mergeConfig({
 const fbOut = await translateTextsWithMeta(["Fallback check"], failoverCfg, { providerId: "badPrimary", to: "ja" });
 assert.equal(fbOut.providerId, "mock");
 assert.deepEqual(fbOut.translations, ["[ja] Fallback check"]);
-assert.ok(computeTranslationVariant(defaultCfg, "https://arxiv.org/abs/1", { theme: "ML" }).includes("exp:academic"));
+assert.ok(computeTranslationVariant(defaultCfg, "https://arxiv.org/abs/1", { theme: "ML" }, "openai").includes("exp:academic"));
+assert.ok(!computeTranslationVariant(defaultCfg, "https://arxiv.org/abs/1", { theme: "ML" }, "google-free").includes("exp:academic"));
 console.log("   OK");
 
 // 14. Test ChatGPT OAuth helpers, Effort clamping, Codex SSE & Remote Rules

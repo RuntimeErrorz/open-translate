@@ -97,6 +97,7 @@ export class InputBoxTranslator {
   bound: boolean;
   _abortController: AbortController | null;
   _scrollRaf: number | null;
+  _lastUndo: { el: HTMLElement; prevValue: string; appliedValue: string; at: number } | null;
 
   constructor(rpcCall: InputRpcFn, getConfig: InputConfigGetter, onError?: (message: string) => void) {
     this.rpcCall = rpcCall;
@@ -114,6 +115,7 @@ export class InputBoxTranslator {
     this.bound = false;
     this._abortController = null;
     this._scrollRaf = null;
+    this._lastUndo = null;
   }
 
   isEnabled(cfg = this.getConfig()): boolean {
@@ -214,6 +216,7 @@ export class InputBoxTranslator {
         if (!this.barHost || this.barHost.style.display === "none") return;
         const target = this.activeTargetEl;
         if (!target || !target.isConnected) {
+          this._resolveConfirm(false);
           this.barHost.style.display = "none";
           return;
         }
@@ -248,6 +251,26 @@ export class InputBoxTranslator {
         this._normalizeEditable(pathEl instanceof Element ? pathEl : null) ||
         this._normalizeEditable(this._getDeepActiveElement());
       if (!el) return;
+
+      // Undo recovery: if user hits Ctrl/Cmd+Z right after a fallback replacement, restore exact prior text cleanly
+      if (
+        (ev.ctrlKey || ev.metaKey) &&
+        !ev.altKey &&
+        !ev.shiftKey &&
+        typeof ev.key === "string" &&
+        ev.key.toLowerCase() === "z" &&
+        this._lastUndo &&
+        this._lastUndo.el === el &&
+        Date.now() - this._lastUndo.at < 30_000 &&
+        this._readValue(el).trim() === this._lastUndo.appliedValue.trim()
+      ) {
+        const snap = this._lastUndo;
+        this._lastUndo = null;
+        ev.preventDefault();
+        ev.stopPropagation();
+        this._writeValue(el, snap.prevValue);
+        return;
+      }
       const inputMode = (typeof cfg?.inputMode === "string" && cfg.inputMode) || "both";
       const inCodeEditor = Boolean(el.closest?.(".cm-content, .monaco-editor, pre, code"));
 
@@ -266,7 +289,7 @@ export class InputBoxTranslator {
           typeof cfg?.inputStartingTriggerKey === "string" && cfg.inputStartingTriggerKey ? cfg.inputStartingTriggerKey : "/";
         const isStartPrefix = !inCodeEditor && Boolean(startKey && raw.startsWith(startKey) && raw.length > startKey.length);
         let isAliasPrefix = false;
-        if (!isStartPrefix && aliasTrigger && raw.startsWith(aliasTrigger)) {
+        if (!inCodeEditor && !isStartPrefix && aliasTrigger && raw.startsWith(aliasTrigger)) {
           const rest = raw.slice(aliasTrigger.length);
           const sp = rest.search(/\s+/);
           if (sp > 0 && rest.slice(sp).trim()) {
@@ -298,10 +321,11 @@ export class InputBoxTranslator {
       this.spaceTimestamps.push(now);
       if (this.spaceTimestamps.length >= times) {
         this.spaceTimestamps = [];
+        if (!this._readValue(el).trim()) return;
         ev.preventDefault();
         this.translateActiveInput(el);
       }
-    }, listenerOpts);
+    }, { capture: true, signal: this._abortController.signal });
   }
 
   destroy(): void {
@@ -326,6 +350,7 @@ export class InputBoxTranslator {
     }
     this.barShadow = null;
     this.activeTargetEl = null;
+    this._lastUndo = null;
   }
 
   _mountTargetBar(): void {
@@ -416,7 +441,7 @@ export class InputBoxTranslator {
   }
 
   _askConfirmLong(count: number, targetEl: HTMLElement | null = null): Promise<boolean> {
-    if (!this.barShadow || !this.barHost) return Promise.resolve(true);
+    if (!this.barShadow || !this.barHost || !this.barHost.isConnected) return Promise.resolve(true);
     const wrap = this.barShadow.getElementById("inConfirmWrap") as HTMLElement;
     const msg = this.barShadow.getElementById("inConfirmMsg") as HTMLElement;
     msg.textContent = t("input.confirmLong", { count });
@@ -469,8 +494,11 @@ export class InputBoxTranslator {
   }
 
   _setNativeInputValue(el: HTMLInputElement | HTMLTextAreaElement, finalValue: string): void {
-    const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+    const proto =
+      el.tagName === "TEXTAREA"
+        ? (typeof HTMLTextAreaElement !== "undefined" ? HTMLTextAreaElement.prototype : null)
+        : (typeof HTMLInputElement !== "undefined" ? HTMLInputElement.prototype : null);
+    const setter = proto ? Object.getOwnPropertyDescriptor(proto, "value")?.set : undefined;
     if (setter) setter.call(el, finalValue);
     else el.value = finalValue;
     try {
@@ -481,12 +509,36 @@ export class InputBoxTranslator {
     el.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
-  _writeValue(el: HTMLElement, finalValue: string): void {
+  _writeValue(
+    el: HTMLElement,
+    finalValue: string,
+    selectionBounds: { start: number; end: number } | null = null,
+  ): void {
     const isInput = el.tagName === "INPUT" || el.tagName === "TEXTAREA";
+    const beforeNormalized = this._readValue(el).trim();
+    const targetNormalized = finalValue.trim();
     el.focus();
     try {
       if (isInput) {
         const inputEl = el as HTMLInputElement | HTMLTextAreaElement;
+        if (
+          selectionBounds &&
+          typeof inputEl.setSelectionRange === "function" &&
+          selectionBounds.end > selectionBounds.start
+        ) {
+          inputEl.setSelectionRange(selectionBounds.start, selectionBounds.end);
+          if (document.execCommand?.("insertText", false, finalValue)) {
+            return;
+          }
+          const full = inputEl.value || "";
+          const spliced = `${full.slice(0, selectionBounds.start)}${finalValue}${full.slice(selectionBounds.end)}`;
+          this._setNativeInputValue(inputEl, spliced);
+          try {
+            const caret = selectionBounds.start + finalValue.length;
+            inputEl.setSelectionRange(caret, caret);
+          } catch {}
+          return;
+        }
         inputEl.select();
         if (document.execCommand?.("insertText", false, finalValue)) {
           return;
@@ -502,6 +554,11 @@ export class InputBoxTranslator {
           sel.addRange(range);
         }
 
+        const didMutate = (): boolean => {
+          const cur = this._readValue(el).trim();
+          return cur === targetNormalized || (cur !== beforeNormalized && cur.includes(targetNormalized.slice(0, 24)));
+        };
+
         // 1. Modern rich editors (Lexical, Draft.js, Slate, ProseMirror/TipTap) intercept ClipboardEvent("paste")
         //    to update their internal document model cleanly across multi-line text.
         if (typeof ClipboardEvent === "function" && typeof DataTransfer === "function") {
@@ -514,27 +571,36 @@ export class InputBoxTranslator {
               clipboardData: dt,
             });
             const handledByEditor = !el.dispatchEvent(pasteEv);
-            if (handledByEditor) return;
+            if (handledByEditor && didMutate()) return;
           } catch {}
         }
 
-        // 2. Standard execCommand("insertText") works natively on simple contenteditable & Slate/Quill
-        if (document.execCommand?.("insertText", false, finalValue)) {
+        // 2. Synthetic beforeinput (insertFromPaste -> insertReplacementText) for ProseMirror / Lexical / Draft.js
+        for (const inputType of ["insertFromPaste", "insertReplacementText"] as const) {
+          try {
+            const beforeEv = new InputEvent("beforeinput", {
+              bubbles: true,
+              cancelable: true,
+              inputType,
+              data: finalValue,
+            });
+            const handled = !el.dispatchEvent(beforeEv);
+            if (handled && didMutate()) return;
+          } catch {}
+        }
+
+        // 3. Standard execCommand("insertText") works natively on simple contenteditable & Slate/Quill
+        if (document.execCommand?.("insertText", false, finalValue) && didMutate()) {
           return;
         }
 
-        // 3. Synthetic beforeinput + innerText fallback
-        try {
-          const beforeEv = new InputEvent("beforeinput", {
-            bubbles: true,
-            cancelable: true,
-            inputType: "insertReplacementText",
-            data: finalValue,
-          });
-          if (!el.dispatchEvent(beforeEv)) return;
-        } catch {}
+        // 4. Direct innerText + InputEvent fallback
         el.innerText = finalValue;
-        el.dispatchEvent(new Event("input", { bubbles: true }));
+        try {
+          el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertReplacementText", data: finalValue }));
+        } catch {
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+        }
       }
     } catch {
       if (isInput) {
@@ -553,7 +619,25 @@ export class InputBoxTranslator {
     const el = this._normalizeEditable(targetEl || this._getDeepActiveElement());
     if (!el) return;
 
-    const raw = this._readValue(el).trim();
+    const isInput = el.tagName === "INPUT" || el.tagName === "TEXTAREA";
+    const inputEl = el as HTMLInputElement | HTMLTextAreaElement;
+    const fullInitialValue = this._readValue(el);
+    let selectionBounds: { start: number; end: number } | null = null;
+    let rawSource = fullInitialValue;
+    if (
+      isInput &&
+      typeof inputEl.selectionStart === "number" &&
+      typeof inputEl.selectionEnd === "number" &&
+      inputEl.selectionEnd > inputEl.selectionStart
+    ) {
+      const selectedSlice = fullInitialValue.slice(inputEl.selectionStart, inputEl.selectionEnd);
+      if (selectedSlice.trim() && selectedSlice.trim() !== fullInitialValue.trim()) {
+        selectionBounds = { start: inputEl.selectionStart, end: inputEl.selectionEnd };
+        rawSource = selectedSlice;
+      }
+    }
+
+    const raw = rawSource.trim();
     if (!raw) return;
 
     const barLang = (this.barShadow?.getElementById("inLang") as HTMLSelectElement | null)?.value;
@@ -561,17 +645,16 @@ export class InputBoxTranslator {
     const { targetLang, cleanText } = parseInputCommand(raw, effectiveCfg);
     if (!cleanText) return;
 
-    const inputEl = el as HTMLInputElement | HTMLTextAreaElement;
     const rawLimit = Number(cfg?.inputConfirmLength);
     const limit = Number.isFinite(rawLimit) ? rawLimit : 200;
     if (limit > 0 && cleanText.length > limit && typeof document !== "undefined") {
       const confirmed = await this._askConfirmLong(cleanText.length, el);
       if (!confirmed) return;
-      if (!el.isConnected || inputEl.disabled || inputEl.readOnly || this._readValue(el).trim() !== raw) return;
+      if (!el.isConnected || inputEl.disabled || inputEl.readOnly || this._readValue(el) !== fullInitialValue) return;
     }
 
-    const initialRaw = this._readValue(el).trim();
-    if (!initialRaw) return;
+    const initialSnapshot = this._readValue(el);
+    if (!initialSnapshot.trim()) return;
 
     const reqId = ++this.activeReqId;
     this.busy = true;
@@ -597,7 +680,7 @@ export class InputBoxTranslator {
         pageUrl: location.href,
       });
       if (reqId !== this.activeReqId || !this.busy) return; // cancelled via Esc or superseded
-      if (!el.isConnected || inputEl.disabled || inputEl.readOnly || this._readValue(el).trim() !== initialRaw) {
+      if (!el.isConnected || inputEl.disabled || inputEl.readOnly || this._readValue(el) !== initialSnapshot) {
         return; // user edited or detached input while translating; abort cleanly without clobbering
       }
       const translated = res?.translations?.[0];
@@ -605,7 +688,13 @@ export class InputBoxTranslator {
 
       const finalValue =
         cfg?.inputTranslationMode === "dual" ? `${cleanText}\n${translated}` : translated;
-      this._writeValue(el, finalValue);
+      this._writeValue(el, finalValue, selectionBounds);
+      this._lastUndo = {
+        el,
+        prevValue: initialSnapshot,
+        appliedValue: this._readValue(el),
+        at: Date.now(),
+      };
     } catch (err) {
       if (reqId === this.activeReqId) {
         this.onError(`输入框翻译失败：${err instanceof Error ? err.message : String(err)}`);

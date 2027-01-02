@@ -2,14 +2,13 @@
  * Two-stage Content Guard (runs at document_start, all_frames: true).
  * Avoids loading the full translation engine inside hidden/tracker/blocked iframes
  * by performing a cross-frame visibility handshake with the parent frame first,
- * and deduplicating multiple extension injections in the same frame via BroadcastChannel.
+ * and deduplicating multiple extension injections in the same frame via a Service Worker registry.
  */
 (() => {
   if (globalThis.__bfGuardInitialized) return;
   globalThis.__bfGuardInitialized = true;
 
   const PREFIX = "bilingualFlow";
-  const CONFIG_KEY = "bilingualFlowConfig";
   const ASK_MSG = `${PREFIX}#ask#iframe-visibility`;
   const ACK_MSG = `${PREFIX}#ack#iframe-visibility`;
   const RES_MSG = `${PREFIX}#res#iframe-visibility`;
@@ -27,6 +26,8 @@
     "amazon-adsystem.com",
     "js.stripe.com",
     "imasdk.googleapis.com",
+    "login.dingtalk.com",
+    "open.weixin.qq.com",
   ];
 
   const genToken = () =>
@@ -37,7 +38,12 @@
   let retired = false;
   let teardownFn = null as (() => void) | null;
   let parentMsgHandler: ((ev: MessageEvent) => void) | null = null;
-  let handshakeChannel: BroadcastChannel | null = null;
+  let runtimeRetireHandler:
+    | ((
+        msg: { namespace?: string; action?: string; activeInstanceId?: string } | null | undefined,
+        sender: chrome.runtime.MessageSender,
+      ) => boolean | void)
+    | null = null;
   const instanceId = genToken();
 
   function retireGuard(): void {
@@ -47,52 +53,30 @@
       window.removeEventListener("message", parentMsgHandler, { capture: true });
       parentMsgHandler = null;
     }
+    if (runtimeRetireHandler) {
+      try {
+        chrome.runtime?.onMessage?.removeListener?.(runtimeRetireHandler);
+      } catch {}
+      runtimeRetireHandler = null;
+    }
     try {
       teardownFn?.();
     } catch {}
     teardownFn = null;
-    try {
-      handshakeChannel?.close();
-    } catch {}
-    handshakeChannel = null;
   }
 
-  function setupInstanceHandshake(): void {
-    const docEl = document.documentElement;
-    if (docEl) {
-      try {
-        docEl.dataset.bfGuardInstance = instanceId;
-      } catch {}
-    }
-    try {
-      const extId = chrome?.runtime?.id || "default";
-      const bc = new BroadcastChannel(`open-translate-hs:${extId}`);
-      handshakeChannel = bc;
-      bc.addEventListener("message", (ev: MessageEvent) => {
-        const msg = ev.data as { sender?: string; href?: string; extId?: string; type?: string } | null;
-        if (!msg || msg.sender === instanceId || msg.href !== location.href || msg.extId !== extId) return;
-        if (msg.type === "ping") {
-          // Retire ONLY when a verified extension reload on the exact same document writes its instanceId
-          if (document.documentElement?.dataset?.bfGuardInstance === msg.sender) {
-            retireGuard();
-          }
-        }
-      });
-      bc.postMessage({ type: "ping", sender: instanceId, href: location.href, extId });
-      window.addEventListener(
-        "pagehide",
-        (ev: PageTransitionEvent) => {
-          if (!ev?.persisted) {
-            try {
-              bc.close();
-            } catch {}
-          }
-        },
-        { once: true },
-      );
-    } catch {
-      // Opaque origins or restricted frames may block BroadcastChannel
-    }
+  function setupSwRetireListener(): void {
+    if (runtimeRetireHandler || !chrome?.runtime?.onMessage?.addListener) return;
+    runtimeRetireHandler = (msg, sender) => {
+      if (retired) return false;
+      if (chrome.runtime?.id && sender?.id !== chrome.runtime.id) return false;
+      if (msg?.namespace !== PREFIX || msg?.action !== "retireGuardInstance") return false;
+      if (typeof msg.activeInstanceId === "string" && msg.activeInstanceId && msg.activeInstanceId !== instanceId) {
+        retireGuard();
+      }
+      return false;
+    };
+    chrome.runtime.onMessage.addListener(runtimeRetireHandler);
   }
 
   const isInIframe = (): boolean => {
@@ -114,74 +98,43 @@
     }
   }
 
-  function matchWildcardLinear(text: string, pattern: string): boolean {
-    let si = 0;
-    let pi = 0;
-    let starIdx = -1;
-    let matchIdx = 0;
-    while (si < text.length) {
-      if (pi < pattern.length && pattern[pi] === "*") {
-        while (pi < pattern.length && pattern[pi] === "*") pi += 1;
-        starIdx = pi - 1;
-        matchIdx = si;
-      } else if (pi < pattern.length && pattern[pi] === text[si]) {
-        si += 1;
-        pi += 1;
-      } else if (starIdx !== -1) {
-        pi = starIdx + 1;
-        matchIdx += 1;
-        si = matchIdx;
-      } else {
-        return false;
-      }
+  /**
+   * Register this guard instance with the Service Worker over the extension-private
+   * `chrome.runtime` channel (immune to host-page BroadcastChannel/DOM spoofing) and
+   * check user site-block policy without requiring direct `chrome.storage.local` access.
+   */
+  async function registerWithServiceWorker(href: string): Promise<{ blocked: boolean }> {
+    if (!chrome?.runtime?.id || typeof chrome.runtime.sendMessage !== "function") {
+      return { blocked: false };
     }
-    while (pi < pattern.length && pattern[pi] === "*") pi += 1;
-    return pi === pattern.length;
-  }
-
-  function matchUserBlock(href: string, patterns: unknown): boolean {
-    if (!Array.isArray(patterns) || !patterns.length) return false;
-    let host = "";
-    let hostPath = "";
-    try {
-      const u = new URL(href);
-      host = u.hostname.toLowerCase();
-      hostPath = `${host}${u.pathname.toLowerCase()}`;
-    } catch {
-      return false;
-    }
-    const lowerHref = href.toLowerCase();
-    return patterns.some((raw) => {
-      const p = String(raw || "").trim().toLowerCase().replace(/\/+$/, "");
-      if (!p) return false;
-      if (p.startsWith("*.")) {
-        const base = p.slice(2);
-        return host === base || host.endsWith(`.${base}`);
+    return new Promise<{ blocked: boolean }>((resolve) => {
+      let settled = false;
+      const done = (blocked: boolean): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ blocked });
+      };
+      const timer = setTimeout(() => done(false), 300);
+      try {
+        chrome.runtime.sendMessage(
+          {
+            namespace: PREFIX,
+            method: "registerGuardInstance",
+            data: { instanceId, pageUrl: href },
+          },
+          (resp?: { ok?: boolean; value?: { blocked?: boolean } }) => {
+            if (chrome.runtime.lastError || !resp?.ok) {
+              done(false);
+              return;
+            }
+            done(Boolean(resp.value?.blocked));
+          },
+        );
+      } catch {
+        done(false);
       }
-      if (p.includes("*")) {
-        return matchWildcardLinear(lowerHref, p) || matchWildcardLinear(host, p);
-      }
-      if (p.includes("/") && !p.includes("://")) {
-        return hostPath === p || hostPath.startsWith(`${p}/`);
-      }
-      return host === p || host.endsWith(`.${p}`) || lowerHref.startsWith(p);
     });
-  }
-
-  async function isUserBlocked(href: string): Promise<boolean> {
-    try {
-      const storage = chrome?.storage?.local;
-      if (!storage) return false;
-      const data = await Promise.race<Record<string, unknown> | null>([
-        storage.get(CONFIG_KEY) as Promise<Record<string, unknown>>,
-        new Promise<null>((r) => setTimeout(() => r(null), 250)),
-      ]);
-      const cfg = data?.[CONFIG_KEY] as { enabled?: boolean; userBlockUrls?: unknown } | undefined;
-      if (cfg && cfg.enabled === false) return true;
-      return matchUserBlock(href, cfg?.userBlockUrls);
-    } catch {
-      return false;
-    }
   }
 
   let loaded = false;
@@ -239,7 +192,7 @@
       if (retired) return;
       const data = ev.data as { type?: string; checkId?: string; token?: string } | null;
       if (!data || data.type !== ASK_MSG || !data.checkId || !data.token) return;
-      if (!ev.source || typeof (ev.source as Window).postMessage !== "function") return;
+      if (!ev.source || ev.source === window || typeof (ev.source as Window).postMessage !== "function") return;
       const srcWin = ev.source as Window;
 
       // Rate-limit per child WindowProxy to prevent DoS spam from untrusted cross-origin iframes
@@ -348,6 +301,7 @@
         if (data?.checkId !== checkId || data?.token !== token) return;
         if (data?.type === ACK_MSG) {
           clearTimeout(ackTimer);
+          clearTimeout(resTimer);
           resTimer = setTimeout(() => finish(true, "iframe-result-timeout"), 4000);
         } else if (data?.type === RES_MSG) {
           finish(Boolean(data.visible), data.visible ? "iframe-visible" : "iframe-invisible");
@@ -382,13 +336,14 @@
       return;
     }
     if (isBlockedUrl(location.href)) return;
-    // Register parent visibility responder synchronously BEFORE async storage check so child iframes never miss ASK_MSG
+    // Register parent visibility responder & SW retire listener synchronously BEFORE async SW check
     setupParentVisibilityReporter();
-    if (await isUserBlocked(location.href)) {
+    setupSwRetireListener();
+    const reg = await registerWithServiceWorker(location.href);
+    if (retired || reg.blocked) {
       retireGuard();
       return;
     }
-    setupInstanceHandshake();
 
     if (inIframe) {
       negotiateIframeVisibility();

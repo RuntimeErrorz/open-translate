@@ -39,43 +39,40 @@ interface NavigationApi extends EventTarget {
   removeEventListener(type: string, listener: (ev: Event & { navigationType?: string }) => void, options?: boolean | EventListenerOptions): void;
 }
 
-interface Window {
-  __bfHistoryPatched?: boolean;
-  navigation?: NavigationApi;
-  scheduler?: SchedulerApi;
-}
-
-declare var Translator: ChromeAiTranslatorStatic | undefined;
-declare var LanguageDetector: ChromeAiLanguageDetectorStatic | undefined;
-
 declare global {
   var __bfGuardInitialized: boolean | undefined;
   var Translator: ChromeAiTranslatorStatic | undefined;
   var LanguageDetector: ChromeAiLanguageDetectorStatic | undefined;
   var scheduler: SchedulerApi | undefined;
-}
 
-interface ShadowRoot {
-  getSelection?: () => Selection | null;
-}
+  interface Window {
+    __bfHistoryPatched?: boolean;
+    navigation?: NavigationApi;
+    scheduler?: SchedulerApi;
+  }
 
-interface Document {
-  checkVisibility?: (options?: Record<string, boolean>) => boolean;
-}
+  interface ShadowRoot {
+    getSelection?: () => Selection | null;
+  }
 
-interface Element {
-  checkVisibility?: (options?: {
-    checkOpacity?: boolean;
-    checkVisibilityCSS?: boolean;
-    contentVisibilityAuto?: boolean;
-    opacityProperty?: boolean;
-    visibilityProperty?: boolean;
-  }) => boolean;
-}
+  interface Document {
+    checkVisibility?: (options?: Record<string, boolean>) => boolean;
+  }
 
-interface CSSStyleDeclaration {
-  contentVisibility: string;
-  lineClamp: string;
+  interface Element {
+    checkVisibility?: (options?: {
+      checkOpacity?: boolean;
+      checkVisibilityCSS?: boolean;
+      contentVisibilityAuto?: boolean;
+      opacityProperty?: boolean;
+      visibilityProperty?: boolean;
+    }) => boolean;
+  }
+
+  interface CSSStyleDeclaration {
+    contentVisibility: string;
+    lineClamp: string;
+  }
 }
 
 export {};

@@ -8,6 +8,8 @@ import { EXTRACTED_GENERAL_DEFAULTS, GENERATED_SITE_RULES } from "./builtin-rule
 import {
   CURATED_HAND_TUNED_RULES,
   GENERAL_RULE as CORE_GENERAL_RULE,
+  computePatternSpecificity,
+  computeRuleMatchDetail,
   globToRegExp,
   isDangerousRuleCss,
   isSafeRuleAttribute,
@@ -16,14 +18,17 @@ import {
   mergeSiteRules,
   resolveEffectiveTranslationArea,
   resolveMergedSiteRuleWithGenerated,
+  resolveMergedSiteRuleWithGeneratedAndTrace,
   sanitizeRuleCssList,
   validateSiteRules,
   type ResolveSiteRuleOptions,
 } from "./site-rules-core.ts";
-import type { SiteRule } from "./types.ts";
+import type { MergedSiteRuleResult, SiteRule } from "./types.ts";
 
 export {
   CURATED_HAND_TUNED_RULES,
+  computePatternSpecificity,
+  computeRuleMatchDetail,
   globToRegExp,
   isDangerousRuleCss,
   isSafeRuleAttribute,
@@ -32,6 +37,7 @@ export {
   mergeSiteRules,
   resolveEffectiveTranslationArea,
   resolveMergedSiteRuleWithGenerated,
+  resolveMergedSiteRuleWithGeneratedAndTrace,
   sanitizeRuleCssList,
   validateSiteRules,
 };
@@ -62,6 +68,7 @@ interface IndexedRuleEntry {
   rule: SiteRule;
 }
 
+let indexInitialized = false;
 const HOST_INDEX = new Map<string, IndexedRuleEntry[]>();
 const WILDCARD_RULES: IndexedRuleEntry[] = [];
 const SELECTOR_ONLY_RULES: SiteRule[] = [];
@@ -120,38 +127,40 @@ function addHostBucket(key: string, entry: IndexedRuleEntry): void {
   if (!list.includes(entry)) list.push(entry);
 }
 
-GENERATED_RULES_TYPED.forEach((rule, idx) => {
-  const hasMatches = Array.isArray(rule.matches) && rule.matches.length > 0;
-  if (!hasMatches) {
-    if (Array.isArray(rule.selectorMatches) && rule.selectorMatches.length > 0) {
-      SELECTOR_ONLY_RULES.push(rule);
-    }
-    return;
-  }
-  const entry: IndexedRuleEntry = { idx, rule };
-  let addedToWildcard = false;
-  for (const raw of rule.matches || []) {
-    const hostKey = extractPatternIndexHost(raw);
-    if (!hostKey) continue;
-    if (hostKey === "*") {
-      if (!addedToWildcard) {
-        WILDCARD_RULES.push(entry);
-        addedToWildcard = true;
+function ensureRuleIndex(): void {
+  if (indexInitialized) return;
+  indexInitialized = true;
+  GENERATED_RULES_TYPED.forEach((rule, idx) => {
+    const hasMatches = Array.isArray(rule.matches) && rule.matches.length > 0;
+    if (!hasMatches) {
+      if (Array.isArray(rule.selectorMatches) && rule.selectorMatches.length > 0) {
+        SELECTOR_ONLY_RULES.push(rule);
       }
-    } else {
-      addHostBucket(hostKey, entry);
+      return;
     }
-  }
-});
-
-Object.freeze(SELECTOR_ONLY_RULES);
-Object.freeze(WILDCARD_RULES);
+    const entry: IndexedRuleEntry = { idx, rule };
+    let addedToWildcard = false;
+    for (const raw of rule.matches || []) {
+      const hostKey = extractPatternIndexHost(raw);
+      if (!hostKey) continue;
+      if (hostKey === "*") {
+        if (!addedToWildcard) {
+          WILDCARD_RULES.push(entry);
+          addedToWildcard = true;
+        }
+      } else {
+        addHostBucket(hostKey, entry);
+      }
+    }
+  });
+}
 
 /**
  * Extract only the tiny subset of generated rules relevant to `url` (URL matches + selector-only probes)
  * for lightweight SW -> Content Script delivery, using an O(1) host suffix index.
  */
 export function getGeneratedRulesForUrl(url: string): SiteRule[] {
+  ensureRuleIndex();
   if (!url) return [...SELECTOR_ONLY_RULES];
 
   let host = "";
@@ -211,6 +220,10 @@ export function getBuiltinRulesSummary(): { total: number; previewIds: string[] 
 
 export function resolveMergedSiteRule(url: string, opts: ResolveSiteRuleOptions = {}): SiteRule {
   return resolveMergedSiteRuleWithGenerated(url, getGeneratedRulesForUrl(url), opts) || GENERAL_RULE;
+}
+
+export function resolveMergedSiteRuleWithTrace(url: string, opts: ResolveSiteRuleOptions = {}): MergedSiteRuleResult {
+  return resolveMergedSiteRuleWithGeneratedAndTrace(url, getGeneratedRulesForUrl(url), opts);
 }
 
 export function findSiteRule(

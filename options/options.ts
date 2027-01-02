@@ -7,13 +7,16 @@
 
 import { CONFIG_STORAGE_KEY, LANGUAGES, SITE_RULES, THEMES, mergeConfig } from "../shared/constants.ts";
 import { validateSiteRules } from "../shared/site-rules-core.ts";
-import { applyI18nToDom, setUiLocaleOverride, t } from "../shared/i18n.ts";
+import { applyI18nToDom, registerI18nBundle, setUiLocaleOverride, t } from "../shared/i18n.ts";
 import { rpc } from "../shared/rpc.ts";
 import type { OpenTranslateConfig, ProviderConfig, SiteRule } from "../shared/types.ts";
 import { $id, $input, $select, $textarea, csvToArray, errMsg, linesToArray, populateSelect } from "../shared/ui-utils.ts";
+import { OPTIONS_I18N_BUNDLE } from "./options-i18n.ts";
 import { createProvidersController } from "./providers-ui.ts";
 import { createExpertsController } from "./experts-ui.ts";
 import { createBackupController } from "./backup-ui.ts";
+
+registerI18nBundle(OPTIONS_I18N_BUNDLE);
 
 interface LanguagePair {
   from: string;
@@ -169,19 +172,29 @@ function setupNavigation(): { refreshActiveHeading: () => void } {
   };
 }
 
-function setupShortcutRecorders(scheduleAutoSave: (immediate?: boolean, warningMsg?: string) => void): void {
+function setupShortcutRecorders(
+  scheduleAutoSave: (immediate?: boolean, warningMsg?: string, sectionId?: string | null) => void,
+): void {
   const recorders = Array.from(document.querySelectorAll<HTMLInputElement>(".recorder"));
   recorders.forEach((input) => {
     const startRecording = (): void => {
       if (input.classList.contains("recording")) return;
       input.classList.add("recording");
       const prev = input.value;
-      input.value = "请按下组合键…";
+      const prevPlaceholder = input.placeholder;
+      input.dataset.prevVal = prev;
+      input.value = "";
+      input.placeholder = "请按下组合键…";
 
       const onKey = (ev: KeyboardEvent): void => {
+        const hasMod = ev.ctrlKey || ev.altKey || ev.shiftKey || ev.metaKey;
+        if (ev.key === "Tab" && !hasMod) {
+          input.value = prev;
+          cleanup();
+          return;
+        }
         ev.preventDefault();
         ev.stopPropagation();
-        const hasMod = ev.ctrlKey || ev.altKey || ev.shiftKey || ev.metaKey;
         if (ev.key === "Escape" && !hasMod) {
           input.value = prev;
           cleanup();
@@ -190,7 +203,7 @@ function setupShortcutRecorders(scheduleAutoSave: (immediate?: boolean, warningM
         if ((ev.key === "Backspace" || ev.key === "Delete") && !hasMod) {
           input.value = "";
           cleanup();
-          scheduleAutoSave(true);
+          scheduleAutoSave(true, "", "sec-shortcuts");
           return;
         }
         const combo = formatKeyCombo(ev);
@@ -198,17 +211,19 @@ function setupShortcutRecorders(scheduleAutoSave: (immediate?: boolean, warningM
           const dup = recorders.find((other) => other !== input && other.value.trim().toLowerCase() === combo.toLowerCase());
           input.value = combo;
           cleanup();
-          scheduleAutoSave(true, dup ? `注意：快捷键 ${combo} 与其他功能冲突` : "");
+          scheduleAutoSave(true, dup ? `注意：快捷键 ${combo} 与其他功能冲突` : "", "sec-shortcuts");
         }
       };
 
       const onBlur = (): void => {
-        if (input.value === "请按下组合键…") input.value = prev;
+        if (input.classList.contains("recording")) input.value = prev;
         cleanup();
       };
 
       const cleanup = (): void => {
         input.classList.remove("recording");
+        delete input.dataset.prevVal;
+        input.placeholder = prevPlaceholder;
         window.removeEventListener("keydown", onKey, true);
         input.removeEventListener("blur", onBlur);
       };
@@ -370,14 +385,38 @@ function hydrateSimpleFieldsFromConfig(cfg: OpenTranslateConfig): void {
   setVal("modeSel", cfg.translationMode || "dual");
   setVal("areaSel", cfg.translationArea || "all");
   setVal("posSel", cfg.translationPosition || "after");
+  setVal("sceneWebpageSel", cfg.sceneServices?.webpage || "inherit");
+  setVal("sceneHoverSel", cfg.sceneServices?.mouseHover || "inherit");
+  setVal("sceneSelectionSel", cfg.sceneServices?.selection || "inherit");
+  setVal("sceneAreaSel", cfg.sceneServices?.screenshotArea || "inherit");
+  setVal("sceneInputSel", cfg.sceneServices?.inputBox || "inherit");
   setChecked("masterEnabled", cfg.enabled !== false);
   setChecked("translationMask", cfg.translationMask);
   setChecked("showFloatingBall", cfg.showFloatingBall !== false);
+  setVal("floatBallPosition", cfg.floatBallPosition || "right");
+  const transVal = Number.isFinite(Number(cfg.floatBallTransparency)) ? Number(cfg.floatBallTransparency) : 30;
+  setVal("floatBallTransparency", transVal);
+  const transLabel = document.getElementById("floatTransVal");
+  if (transLabel) transLabel.textContent = String(transVal);
+  const transSlider = document.getElementById("floatBallTransparency") as HTMLInputElement | null;
+  if (transSlider) {
+    const min = Number(transSlider.min) || 0;
+    const max = Number(transSlider.max) || 75;
+    const pct = Math.max(0, Math.min(100, ((transVal - min) / (max - min)) * 100));
+    transSlider.style.background = `linear-gradient(to right, var(--primary) 0%, var(--primary) ${pct}%, var(--border) ${pct}%, var(--border) 100%)`;
+  }
   setChecked("enableHoverTranslate", cfg.enableHoverTranslate !== false);
   const syncedSelMode = String(cfg.selectionTriggerMode || cfg.selectionMode || "icon-click");
   setChecked("enableSelectionTranslate", syncedSelMode !== "off");
+  if (syncedSelMode !== "off") setVal("selectionTriggerSel", syncedSelMode === "icon" ? "icon-click" : syncedSelMode);
   setChecked("enableScreenshotArea", cfg.enableScreenshotArea !== false);
   setChecked("enableInputTranslation", cfg.enableInputTranslation !== false);
+  setChecked("enableEditTranslation", cfg.enableEditTranslation !== false);
+  setChecked("autoTranslateSameSite", cfg.autoTranslateSameSite === true);
+  setVal("tempTranslateDomainMinutes", Number(cfg.tempTranslateDomainMinutes) || 0);
+  setChecked("enablePiiMasking", cfg.enablePiiMasking === true);
+  setChecked("debugMode", cfg.debug === true);
+  setVal("customGlobalCss", cfg.customGlobalCss || "");
   setVal("autoDomains", ((cfg.autoTranslateDomains as string[] | undefined) || []).join("\n"));
   setVal("blockUrls", ((cfg.userBlockUrls as string[] | undefined) || []).join("\n"));
   setVal("dualDomains", ((cfg.dualModeDomains as string[] | undefined) || []).join("\n"));
@@ -385,7 +424,22 @@ function hydrateSimpleFieldsFromConfig(cfg: OpenTranslateConfig): void {
   setVal("wholePageDomains", ((cfg.wholePageDomains as string[] | undefined) || []).join("\n"));
   setVal("mainAreaDomains", ((cfg.mainAreaDomains as string[] | undefined) || []).join("\n"));
   setVal("floatBallBlockUrls", ((cfg.floatBallBlockUrls as string[] | undefined) || []).join("\n"));
+  setVal("customSiteRules", Array.isArray(cfg.customSiteRules) && cfg.customSiteRules.length ? JSON.stringify(cfg.customSiteRules, null, 2) : "");
+  setChecked("remoteRulesEnabled", Boolean(cfg.remoteRules?.enabled));
+  setVal("remoteRulesUrl", cfg.remoteRules?.url || "");
+  setVal("remoteRulesHours", Number(cfg.remoteRules?.refreshHours) || 24);
   if (cfg.inputTargetLanguage) setVal("inputTargetLangSel", cfg.inputTargetLanguage);
+  const sc = (cfg.localShortcuts || {}) as Record<string, string>;
+  setVal("scTogglePage", sc.toggleTranslatePage ?? "");
+  setVal("scToggleMode", sc.toggleTranslationMode ?? "");
+  setVal("scToggleArea", sc.toggleTranslationArea ?? "");
+  setVal("scToggleMask", sc.toggleTranslationMask ?? "");
+  setVal("scImmediateEnd", sc.toggleImmediateEnd ?? "");
+  setVal("scHoverDirect", sc.toggleHoverDirect ?? "");
+  setVal("scScreenshot", sc.screenshotAreaTranslate ?? "");
+  setVal("scInputBox", sc.translateInputBox ?? "");
+  setVal("scSearchBilingual", sc.searchBilingual ?? "");
+  setVal("scSidePanel", sc.toggleSidePanel ?? "");
   syncAllSegmentedControls();
   updateThemePreview();
 }
@@ -409,194 +463,294 @@ async function init(): Promise<void> {
   let expertsCtrl!: ReturnType<typeof createExpertsController>;
 
   let lastLocalSaveCompletedAt = 0;
+  let pendingDirtySections = new Set<string>();
+  let pendingFullSave = false;
+  let pendingWarningMsg = "";
 
-  function scheduleAutoSave(immediate = false, warningMsg = ""): void {
-    if (autoSaveTimer !== null) clearTimeout(autoSaveTimer);
-    if (immediate) {
-      autoSaveTimer = null;
-      saveAll(warningMsg);
-      return;
-    }
-    autoSaveTimer = setTimeout(() => {
-      autoSaveTimer = null;
-      saveAll(warningMsg);
-    }, 300);
+  function resolveSectionIdForControl(el: Element | null | undefined): string | null {
+    if (!el) return null;
+    const secEl = el.closest?.("section[id^='sec-']");
+    if (secEl?.id) return secEl.id;
+    const navSec = el.closest?.(".nav-row")?.querySelector<HTMLElement>("[data-sec]")?.dataset.sec;
+    return navSec ? `sec-${navSec}` : null;
   }
 
-  function saveAll(extraWarning = "", providerOverrides: Record<string, ProviderConfig> | null = null): Promise<void> {
-    const run = async (): Promise<void> => {
-      const nextProviders = structuredClone(config.providers || {});
-      if (providerOverrides && typeof providerOverrides === "object") {
-        for (const [pid, pval] of Object.entries(providerOverrides)) {
-          nextProviders[pid] = structuredClone(pval);
-        }
-      }
-      const captureRes = providersCtrl.captureProviderForm(undefined, nextProviders);
+  function scheduleAutoSave(immediate = false, warningMsg = "", sectionId?: string | null): void {
+    if (sectionId) {
+      pendingDirtySections.add(sectionId);
+    } else {
+      pendingFullSave = true;
+    }
+    if (warningMsg) pendingWarningMsg = warningMsg;
+    if (autoSaveTimer !== null) clearTimeout(autoSaveTimer);
+    const flush = (): void => {
+      autoSaveTimer = null;
+      const sections = pendingFullSave ? null : new Set(pendingDirtySections);
+      const warn = pendingWarningMsg;
+      pendingDirtySections.clear();
+      pendingFullSave = false;
+      pendingWarningMsg = "";
+      void saveSections(sections, warn);
+    };
+    if (immediate) {
+      flush();
+      return;
+    }
+    autoSaveTimer = setTimeout(flush, 300);
+  }
 
+  function saveSections(
+    sections: Set<string> | null,
+    extraWarning = "",
+    providerOverrides: Record<string, ProviderConfig> | null = null,
+  ): Promise<void> {
+    if (autoSaveTimer !== null && sections === null) {
+      clearTimeout(autoSaveTimer);
+      autoSaveTimer = null;
+      pendingDirtySections.clear();
+      pendingFullSave = false;
+      pendingWarningMsg = "";
+    }
+    const include = (secId: string): boolean => sections === null || sections.has(secId);
+    const readShortcutVal = (id: string): string => {
+      const el = $input(id);
+      if (el.classList.contains("recording")) return (el.dataset.prevVal || "").trim();
+      return el.value.trim();
+    };
+    const run = async (): Promise<void> => {
       const jsonWarnings: string[] = [];
       if (extraWarning) jsonWarnings.push(extraWarning);
-      if (captureRes?.warning) jsonWarnings.push(captureRes.warning);
+      const patch: Record<string, unknown> = {};
+      const scenePatch: Record<string, string> = {};
 
-      const rawCustomRules = $textarea("customSiteRules").value.trim();
-      let customSiteRules: SiteRule[] = config.customSiteRules || [];
-      if (!rawCustomRules) {
-        customSiteRules = [];
-      } else {
-        const valRes = validateSiteRules(rawCustomRules);
-        if (valRes?.ok) {
-          const parsed = JSON.parse(rawCustomRules) as SiteRule | SiteRule[];
-          customSiteRules = Array.isArray(parsed) ? parsed : [parsed];
-        } else {
-          jsonWarnings.push(`自定义规则无效（已保留原值）：${(valRes?.errors || []).join("; ")}`);
+      if (include("sec-basic")) {
+        const uiLang = $select("uiLanguageSel").value || "auto";
+        setUiLocaleOverride(uiLang);
+        applyI18nToDom(document);
+        document.title = t("options.title");
+        nav.refreshActiveHeading();
+        Object.assign(patch, {
+          uiLanguage: uiLang,
+          targetLanguage: $select("targetLangSel").value,
+          translationMode: $select("modeSel").value,
+          translationArea: $select("areaSel").value,
+          translationPosition: $select("posSel").value,
+          translationMask: $input("translationMask").checked,
+          enableEditTranslation: $input("enableEditTranslation").checked,
+          enableSearchEnhancement: $input("enableSearchEnhancement").checked,
+          autoTranslateSameSite: $input("autoTranslateSameSite").checked,
+          tempTranslateDomainMinutes: Math.max(0, Math.min(1440, Number($input("tempTranslateDomainMinutes").value) || 0)),
+          translateToPageEndImmediately: $input("translateToPageEndImmediately").checked,
+          immediateConcurrency: Math.max(1, Math.min(8, Number($input("immediateConcurrency").value) || 4)),
+          enableRichInlineTags: $input("enableRichInlineTags").checked,
+          enablePreLineTranslation: $input("enablePreLineTranslation").checked,
+          enableCache: $input("enableCache").checked,
+        });
+      }
+
+      if (include("sec-style")) {
+        Object.assign(patch, {
+          theme: $select("themeSel").value,
+          translationFont: $input("translationFont").value.trim() || "inherit",
+          translationFontSize: $input("translationFontSize").value.trim() || "inherit",
+          translationColor: $input("translationColor").value.trim(),
+          translationLineHeight: $input("translationLineHeight").value.trim() || "inherit",
+          translationSpacing: Math.max(0, Math.min(24, Number($input("spacingInput").value) || 0)),
+          lineBreakMaxTextCount: Math.max(0, Number($input("lineBreakMaxTextCount").value) || 0),
+        });
+      }
+
+      if (include("sec-floatBall")) {
+        const rawTrans = Number($input("floatBallTransparency").value);
+        Object.assign(patch, {
+          showFloatingBall: $input("showFloatingBall").checked,
+          floatBallPosition: $select("floatBallPosition").value || "right",
+          floatBallTransparency: Number.isFinite(rawTrans) ? rawTrans : 30,
+          floatBallBlockUrls: linesToArray($textarea("floatBallBlockUrls").value),
+        });
+      }
+
+      if (include("sec-hover")) {
+        scenePatch.mouseHover = $select("sceneHoverSel").value;
+        Object.assign(patch, {
+          enableHoverTranslate: $input("enableHoverTranslate").checked,
+          hoverModifierKey: $select("hoverKey").value,
+          hoverDirectMode: $input("hoverDirectMode").checked,
+        });
+      }
+
+      if (include("sec-selection")) {
+        const voicesParsed = parseJsonOrFallback<Record<string, unknown>>($textarea("selectionVoicesJson").value, {}, "TTS 语音 JSON");
+        if (!voicesParsed.ok) jsonWarnings.push(voicesParsed.error);
+        const selEnabled = $input("enableSelectionTranslate").checked;
+        const selStyle = $select("selectionTriggerSel").value || "icon-click";
+        scenePatch.selection = $select("sceneSelectionSel").value;
+        Object.assign(patch, {
+          selectionTriggerMode: selEnabled ? selStyle : "off",
+          selectionMode: selEnabled ? (selStyle === "direct" ? "direct" : "icon") : "off",
+          selectionDictionary: $input("selectionDictionary").checked,
+          selectionAutoRead: $input("selectionAutoRead").checked,
+          selectionSitePatterns: linesToArray($textarea("selectionSitePatterns").value),
+          selectionBlockUrls: linesToArray($textarea("selectionBlockUrls").value),
+          selectionVoices: voicesParsed.ok ? voicesParsed.value : (config.selectionVoices || {}),
+        });
+      }
+
+      if (include("sec-area")) {
+        const rawHoldKey = $input("screenshotHoldKey").value.trim();
+        let screenshotHoldKey = "z";
+        if (rawHoldKey) {
+          if (/^[a-z]$/i.test(rawHoldKey)) {
+            screenshotHoldKey = rawHoldKey.toLowerCase();
+          } else {
+            screenshotHoldKey = /^[a-z]$/i.test(String(config.screenshotHoldKey || ""))
+              ? String(config.screenshotHoldKey).toLowerCase()
+              : "z";
+            jsonWarnings.push("圈选触发按键需为单个英文字母 a-z，已保留原值");
+          }
         }
+        scenePatch.screenshotArea = $select("sceneAreaSel").value;
+        Object.assign(patch, {
+          enableScreenshotArea: $input("enableScreenshotArea").checked,
+          screenshotHoldKey,
+        });
       }
 
-      const modeUrlParsed = parseJsonOrFallback<Record<string, unknown>>($textarea("modeByUrlJson").value, {}, "按网址模式 JSON");
-      const modeLangParsed = parseJsonOrFallback<Record<string, unknown>>($textarea("modeByLangJson").value, {}, "按语种模式 JSON");
-      const themePatParsed = parseJsonOrFallback<Record<string, unknown>>($textarea("themePatternsJson").value, {}, "按网址主题 JSON");
-      const voicesParsed = parseJsonOrFallback<Record<string, unknown>>($textarea("selectionVoicesJson").value, {}, "TTS 语音 JSON");
-      for (const chk of [modeUrlParsed, modeLangParsed, themePatParsed, voicesParsed]) {
-        if (!chk.ok) jsonWarnings.push(chk.error);
+      if (include("sec-input")) {
+        scenePatch.inputBox = $select("sceneInputSel").value;
+        Object.assign(patch, {
+          enableInputTranslation: $input("enableInputTranslation").checked,
+          enableTripleSpaceInput: $input("enableTripleSpaceInput").checked,
+          inputTargetLanguage: $select("inputTargetLangSel").value,
+          inputMode: $select("inputTriggerModeSel").value || "both",
+          inputTranslationMode: $select("inputModeSel").value,
+          inputStartingKey: $input("inputStartingKey").value.trim() || "//",
+          inputTrailingTriggerTimes: Math.max(2, Math.min(5, Number($input("inputTrailingTimes").value) || 3)),
+          inputConfirmLength: Math.max(0, Number($input("inputConfirmLength").value) || 0),
+          inputShowTargetBar: $input("inputShowTargetBar").checked,
+          enableEnToZhInputTargetLang: $input("enableEnToZhInput").checked,
+          inputBlockUrls: linesToArray($textarea("inputBlockUrls").value),
+        });
       }
 
-      const rawHoldKey = $input("screenshotHoldKey").value.trim();
-      let screenshotHoldKey = "z";
-      if (rawHoldKey) {
-        if (/^[a-z]$/i.test(rawHoldKey)) {
-          screenshotHoldKey = rawHoldKey.toLowerCase();
-        } else {
-          screenshotHoldKey = /^[a-z]$/i.test(String(config.screenshotHoldKey || ""))
-            ? String(config.screenshotHoldKey).toLowerCase()
-            : "z";
-          jsonWarnings.push("圈选触发按键需为单个英文字母 a-z，已保留原值");
+      if (include("sec-services") || providerOverrides) {
+        const nextProviders = structuredClone(config.providers || {});
+        if (providerOverrides && typeof providerOverrides === "object") {
+          for (const [pid, pval] of Object.entries(providerOverrides)) {
+            nextProviders[pid] = structuredClone(pval);
+          }
         }
+        const captureRes = providersCtrl.captureProviderForm(undefined, nextProviders);
+        if (captureRes?.warning) jsonWarnings.push(captureRes.warning);
+        scenePatch.webpage = $select("sceneWebpageSel").value;
+        Object.assign(patch, {
+          activeProvider: $select("activeProviderSel").value,
+          providers: nextProviders,
+        });
       }
 
-      const uiLang = $select("uiLanguageSel").value || "auto";
-      setUiLocaleOverride(uiLang);
-      applyI18nToDom(document);
-      document.title = t("options.title");
-      nav.refreshActiveHeading();
+      if (Object.keys(scenePatch).length > 0) {
+        patch.sceneServices = {
+          ...(config.sceneServices || {}),
+          ...scenePatch,
+        };
+      }
 
-      const selEnabled = $input("enableSelectionTranslate").checked;
-      const selStyle = $select("selectionTriggerSel").value || "icon-click";
-      const rawTrans = Number($input("floatBallTransparency").value);
+      if (include("sec-experts")) {
+        patch.activeExpertId = $select("activeExpertSel").value;
+      }
 
-      // Scoped patch (excludes customExperts / glossaries / builtinGlossaryEnabled so concurrent SidePanel/sub-module saves aren't clobbered)
-      const patch: Record<string, unknown> = {
-        uiLanguage: uiLang,
-        enabled: $input("masterEnabled").checked,
-        activeProvider: $select("activeProviderSel").value,
-        providers: nextProviders,
-        sceneServices: {
-          webpage: $select("sceneWebpageSel").value,
-          mouseHover: $select("sceneHoverSel").value,
-          selection: $select("sceneSelectionSel").value,
-          screenshotArea: $select("sceneAreaSel").value,
-          inputBox: $select("sceneInputSel").value,
-        },
-        targetLanguage: $select("targetLangSel").value,
-        theme: $select("themeSel").value,
-        translationMode: $select("modeSel").value,
-        translationArea: $select("areaSel").value,
-        translationPosition: $select("posSel").value,
-        translationFont: $input("translationFont").value.trim() || "inherit",
-        translationFontSize: $input("translationFontSize").value.trim() || "inherit",
-        translationColor: $input("translationColor").value.trim(),
-        translationLineHeight: $input("translationLineHeight").value.trim() || "inherit",
-        translationSpacing: Math.max(0, Math.min(24, Number($input("spacingInput").value) || 0)),
-        lineBreakMaxTextCount: Math.max(0, Number($input("lineBreakMaxTextCount").value) || 0),
-        translationMask: $input("translationMask").checked,
-        enableEditTranslation: $input("enableEditTranslation").checked,
-        autoTranslateSameSite: $input("autoTranslateSameSite").checked,
-        tempTranslateDomainMinutes: Math.max(0, Math.min(1440, Number($input("tempTranslateDomainMinutes").value) || 0)),
-        translateToPageEndImmediately: $input("translateToPageEndImmediately").checked,
-        immediateConcurrency: Math.max(1, Math.min(8, Number($input("immediateConcurrency").value) || 4)),
-        enablePreLineTranslation: $input("enablePreLineTranslation").checked,
-        enableRichInlineTags: $input("enableRichInlineTags").checked,
-        enableSearchEnhancement: $input("enableSearchEnhancement").checked,
-        enableCache: $input("enableCache").checked,
-        showFloatingBall: $input("showFloatingBall").checked,
-        floatBallPosition: $select("floatBallPosition").value || "right",
-        floatBallTransparency: Number.isFinite(rawTrans) ? rawTrans : 30,
-        floatBallBlockUrls: linesToArray($textarea("floatBallBlockUrls").value),
-        enableHoverTranslate: $input("enableHoverTranslate").checked,
-        hoverModifierKey: $select("hoverKey").value,
-        hoverDirectMode: $input("hoverDirectMode").checked,
-        selectionTriggerMode: selEnabled ? selStyle : "off",
-        selectionMode: selEnabled ? (selStyle === "direct" ? "direct" : "icon") : "off",
-        selectionDictionary: $input("selectionDictionary").checked,
-        selectionAutoRead: $input("selectionAutoRead").checked,
-        selectionSitePatterns: linesToArray($textarea("selectionSitePatterns").value),
-        selectionBlockUrls: linesToArray($textarea("selectionBlockUrls").value),
-        selectionVoices: voicesParsed.ok ? voicesParsed.value : (config.selectionVoices || {}),
-        enableScreenshotArea: $input("enableScreenshotArea").checked,
-        screenshotHoldKey,
-        enableInputTranslation: $input("enableInputTranslation").checked,
-        enableTripleSpaceInput: $input("enableTripleSpaceInput").checked,
-        inputTargetLanguage: $select("inputTargetLangSel").value,
-        inputMode: $select("inputTriggerModeSel").value || "both",
-        inputTranslationMode: $select("inputModeSel").value,
-        inputStartingKey: $input("inputStartingKey").value.trim() || "//",
-        inputTrailingTriggerTimes: Math.max(2, Math.min(5, Number($input("inputTrailingTimes").value) || 3)),
-        inputConfirmLength: Math.max(0, Number($input("inputConfirmLength").value) || 0),
-        inputShowTargetBar: $input("inputShowTargetBar").checked,
-        enableEnToZhInputTargetLang: $input("enableEnToZhInput").checked,
-        inputBlockUrls: linesToArray($textarea("inputBlockUrls").value),
-        activeExpertId: $select("activeExpertSel").value,
-        aiRefined: {
+      if (include("sec-aiRefined")) {
+        patch.aiRefined = {
           enabled: $input("aiRefinedEnabled").checked,
           enableArticleTerminology: $input("aiRefinedTerms").checked,
-          showExtractionResults: true,
+          showExtractionResults: config.aiRefined?.showExtractionResults ?? true,
           showHighlights: $input("aiRefinedHighlights").checked,
-        },
-        autoTranslateDomains: linesToArray($textarea("autoDomains").value),
-        userBlockUrls: linesToArray($textarea("blockUrls").value),
-        dualModeDomains: linesToArray($textarea("dualDomains").value),
-        translationOnlyDomains: linesToArray($textarea("onlyDomains").value),
-        wholePageDomains: linesToArray($textarea("wholePageDomains").value),
-        mainAreaDomains: linesToArray($textarea("mainAreaDomains").value),
-        alwaysTranslateLangs: csvToArray($input("alwaysTranslateLangs").value),
-        neverTranslateLangs: csvToArray($input("neverTranslateLangs").value),
-        translationLanguagePairs: parsePairsInput($input("translationLanguagePairs").value),
-        translationModeUrlPattern: modeUrlParsed.ok ? modeUrlParsed.value : (config.translationModeUrlPattern || {}),
-        translationModeLanguagePattern: modeLangParsed.ok ? modeLangParsed.value : (config.translationModeLanguagePattern || {}),
-        translationThemePatterns: themePatParsed.ok ? themePatParsed.value : (config.translationThemePatterns || {}),
-        customSiteRules,
-        remoteRules: {
-          ...(config.remoteRules || {}),
-          enabled: $input("remoteRulesEnabled").checked,
-          url: $input("remoteRulesUrl").value.trim(),
-          refreshHours: Math.max(1, Number($input("remoteRulesHours").value) || 24),
-        },
-        localShortcuts: {
-          toggleTranslatePage: $input("scTogglePage").value.trim(),
-          toggleTranslationMode: $input("scToggleMode").value.trim(),
-          toggleTranslationArea: $input("scToggleArea").value.trim(),
-          toggleTranslationMask: $input("scToggleMask").value.trim(),
-          toggleImmediateEnd: $input("scImmediateEnd").value.trim(),
-          toggleHoverDirect: $input("scHoverDirect").value.trim(),
-          screenshotAreaTranslate: $input("scScreenshot").value.trim(),
-          translateInputBox: $input("scInputBox").value.trim(),
-          searchBilingual: $input("scSearchBilingual").value.trim(),
-          toggleSidePanel: $input("scSidePanel").value.trim(),
-        },
-        enablePiiMasking: $input("enablePiiMasking").checked,
-        debug: $input("debugMode").checked,
-        customGlobalCss: $textarea("customGlobalCss").value,
-      };
+        };
+      }
+
+      if (include("sec-rules")) {
+        const rawCustomRules = $textarea("customSiteRules").value.trim();
+        let customSiteRules: SiteRule[] = config.customSiteRules || [];
+        if (!rawCustomRules) {
+          customSiteRules = [];
+        } else {
+          const valRes = validateSiteRules(rawCustomRules);
+          if (valRes?.ok) {
+            const parsed = JSON.parse(rawCustomRules) as SiteRule | SiteRule[];
+            customSiteRules = Array.isArray(parsed) ? parsed : [parsed];
+          } else {
+            jsonWarnings.push(`自定义规则无效（已保留原值）：${(valRes?.errors || []).join("; ")}`);
+          }
+        }
+        const modeUrlParsed = parseJsonOrFallback<Record<string, unknown>>($textarea("modeByUrlJson").value, {}, "按网址模式 JSON");
+        const modeLangParsed = parseJsonOrFallback<Record<string, unknown>>($textarea("modeByLangJson").value, {}, "按语种模式 JSON");
+        const themePatParsed = parseJsonOrFallback<Record<string, unknown>>($textarea("themePatternsJson").value, {}, "按网址主题 JSON");
+        for (const chk of [modeUrlParsed, modeLangParsed, themePatParsed]) {
+          if (!chk.ok) jsonWarnings.push(chk.error);
+        }
+        Object.assign(patch, {
+          autoTranslateDomains: linesToArray($textarea("autoDomains").value),
+          userBlockUrls: linesToArray($textarea("blockUrls").value),
+          dualModeDomains: linesToArray($textarea("dualDomains").value),
+          translationOnlyDomains: linesToArray($textarea("onlyDomains").value),
+          wholePageDomains: linesToArray($textarea("wholePageDomains").value),
+          mainAreaDomains: linesToArray($textarea("mainAreaDomains").value),
+          alwaysTranslateLangs: csvToArray($input("alwaysTranslateLangs").value),
+          neverTranslateLangs: csvToArray($input("neverTranslateLangs").value),
+          translationLanguagePairs: parsePairsInput($input("translationLanguagePairs").value),
+          translationModeUrlPattern: modeUrlParsed.ok ? modeUrlParsed.value : (config.translationModeUrlPattern || {}),
+          translationModeLanguagePattern: modeLangParsed.ok ? modeLangParsed.value : (config.translationModeLanguagePattern || {}),
+          translationThemePatterns: themePatParsed.ok ? themePatParsed.value : (config.translationThemePatterns || {}),
+          customSiteRules,
+          remoteRules: {
+            ...(config.remoteRules || {}),
+            enabled: $input("remoteRulesEnabled").checked,
+            url: $input("remoteRulesUrl").value.trim(),
+            refreshHours: Math.max(1, Number($input("remoteRulesHours").value) || 24),
+          },
+        });
+      }
+
+      if (include("sec-shortcuts")) {
+        patch.localShortcuts = {
+          toggleTranslatePage: readShortcutVal("scTogglePage"),
+          toggleTranslationMode: readShortcutVal("scToggleMode"),
+          toggleTranslationArea: readShortcutVal("scToggleArea"),
+          toggleTranslationMask: readShortcutVal("scToggleMask"),
+          toggleImmediateEnd: readShortcutVal("scImmediateEnd"),
+          toggleHoverDirect: readShortcutVal("scHoverDirect"),
+          screenshotAreaTranslate: readShortcutVal("scScreenshot"),
+          translateInputBox: readShortcutVal("scInputBox"),
+          searchBilingual: readShortcutVal("scSearchBilingual"),
+          toggleSidePanel: readShortcutVal("scSidePanel"),
+        };
+      }
+
+      if (include("sec-developer")) {
+        Object.assign(patch, {
+          enabled: $input("masterEnabled").checked,
+          enablePiiMasking: $input("enablePiiMasking").checked,
+          debug: $input("debugMode").checked,
+          customGlobalCss: $textarea("customGlobalCss").value,
+        });
+      }
+
+      if (Object.keys(patch).length === 0) return;
 
       isSavingLocally = true;
       try {
         config = await rpc<OpenTranslateConfig>("saveConfig", patch);
-        updateThemePreview();
+        if (include("sec-basic") || include("sec-style")) {
+          updateThemePreview();
+        }
         if (jsonWarnings.length) {
           flashStatus(`其他设置已保存；${jsonWarnings[0]}`, true);
         } else {
           flashStatus(t("common.saved"));
         }
       } catch (err: unknown) {
-        flashStatus(`保存失败：${errMsg(err)}`, true);
+        flashStatus(`${t("common.saveFailed")}：${errMsg(err)}`, true);
       } finally {
         lastLocalSaveCompletedAt = Date.now();
         isSavingLocally = false;
@@ -605,6 +759,10 @@ async function init(): Promise<void> {
     const next = saveInFlight.then(run, run);
     saveInFlight = next.catch(() => {});
     return next;
+  }
+
+  function saveAll(extraWarning = "", providerOverrides: Record<string, ProviderConfig> | null = null): Promise<void> {
+    return saveSections(null, extraWarning, providerOverrides);
   }
 
   setupShortcutRecorders(scheduleAutoSave);
@@ -810,18 +968,19 @@ async function init(): Promise<void> {
     if (!ctrl || AUTO_SAVE_IGNORE_IDS.has(ctrl.id)) return;
     if (ctrl.dataset.bgId || ctrl.dataset.cgToggle !== undefined) return;
     if (ctrl.classList.contains("recorder")) return;
+    const sectionId = resolveSectionIdForControl(ctrl);
     const tag = ctrl.tagName;
     const type = ("type" in ctrl ? String(ctrl.type || "") : "").toLowerCase();
     if (JSON_TEXTAREA_IDS.has(ctrl.id)) {
-      ctrl.addEventListener("change", () => scheduleAutoSave(true));
+      ctrl.addEventListener("change", () => scheduleAutoSave(true, "", sectionId));
     } else if (tag === "SELECT" || type === "checkbox" || type === "radio") {
-      ctrl.addEventListener("change", () => scheduleAutoSave(true));
+      ctrl.addEventListener("change", () => scheduleAutoSave(true, "", sectionId));
     } else if (type === "range") {
-      ctrl.addEventListener("input", () => scheduleAutoSave(false));
-      ctrl.addEventListener("change", () => scheduleAutoSave(true));
+      ctrl.addEventListener("input", () => scheduleAutoSave(false, "", sectionId));
+      ctrl.addEventListener("change", () => scheduleAutoSave(true, "", sectionId));
     } else {
-      ctrl.addEventListener("input", () => scheduleAutoSave(false));
-      ctrl.addEventListener("change", () => scheduleAutoSave(true));
+      ctrl.addEventListener("input", () => scheduleAutoSave(false, "", sectionId));
+      ctrl.addEventListener("change", () => scheduleAutoSave(true, "", sectionId));
     }
   };
   document.querySelectorAll("aside .nav-switch input, main input, main select, main textarea").forEach(bindEl);
@@ -835,7 +994,12 @@ async function init(): Promise<void> {
     if (autoSaveTimer !== null) {
       clearTimeout(autoSaveTimer);
       autoSaveTimer = null;
-      saveAll();
+      const sections = pendingFullSave ? null : new Set(pendingDirtySections);
+      const warn = pendingWarningMsg;
+      pendingDirtySections.clear();
+      pendingFullSave = false;
+      pendingWarningMsg = "";
+      void saveSections(sections, warn);
     }
   };
   document.addEventListener("visibilitychange", () => {

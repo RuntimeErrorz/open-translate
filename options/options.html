@@ -152,14 +152,14 @@
       <section class="section active" id="sec-basic" data-keywords="通用设置 基本 语言 双语 仅译文 正文 遮罩 编辑 全页 并发 搜索 缓存">
         <div class="card">
           <div class="card-head">
-            <h2>语言与阅读方式</h2>
-            <p class="desc">配置界面显示语种、默认目标语言以及网页阅读布局。</p>
+            <h2 data-i18n="opt.card.langReading">语言与阅读方式</h2>
+            <p class="desc" data-i18n="opt.desc.langReading">配置界面显示语种、默认目标语言以及网页阅读布局。</p>
           </div>
           <div class="grid-2">
             <div class="field">
-              <label for="uiLanguageSel">界面语言</label>
+              <label for="uiLanguageSel" data-i18n="opt.field.uiLanguage">界面语言</label>
               <select id="uiLanguageSel">
-                <option value="auto">跟随浏览器自动选择</option>
+                <option value="auto" data-i18n="opt.opt.autoBrowser">跟随浏览器自动选择</option>
                 <option value="zh-CN">简体中文</option>
                 <option value="zh-TW">繁體中文</option>
                 <option value="en">English</option>
@@ -167,40 +167,40 @@
               </select>
             </div>
             <div class="field">
-              <label for="targetLangSel">默认目标语言</label>
+              <label for="targetLangSel" data-i18n="opt.field.targetLang">默认目标语言</label>
               <select id="targetLangSel"></select>
             </div>
             <div class="field">
-              <label>默认显示模式</label>
+              <label data-i18n="opt.field.displayMode">默认显示模式</label>
               <select id="modeSel" hidden>
-                <option value="dual">双语对照</option>
-                <option value="translation">仅译文</option>
+                <option value="dual" data-i18n="mode.dual">双语对照</option>
+                <option value="translation" data-i18n="mode.translation">仅译文</option>
               </select>
               <div class="seg-control" data-bind="modeSel">
-                <button type="button" data-val="dual">双语对照</button>
-                <button type="button" data-val="translation">仅译文</button>
+                <button type="button" data-val="dual" data-i18n="mode.dual">双语对照</button>
+                <button type="button" data-val="translation" data-i18n="mode.translation">仅译文</button>
               </div>
             </div>
             <div class="field">
-              <label>默认翻译范围</label>
+              <label data-i18n="opt.field.translationArea">默认翻译范围</label>
               <select id="areaSel" hidden>
-                <option value="all">全网页</option>
-                <option value="main">仅正文区</option>
+                <option value="all" data-i18n="opt.opt.areaAll">全网页</option>
+                <option value="main" data-i18n="opt.opt.areaMain">仅正文区</option>
               </select>
               <div class="seg-control" data-bind="areaSel">
-                <button type="button" data-val="all">全网页</button>
-                <button type="button" data-val="main">仅正文区</button>
+                <button type="button" data-val="all" data-i18n="opt.opt.areaAll">全网页</button>
+                <button type="button" data-val="main" data-i18n="opt.opt.areaMain">仅正文区</button>
               </div>
             </div>
             <div class="field">
-              <label>双语译文位置</label>
+              <label data-i18n="opt.field.translationPos">双语译文位置</label>
               <select id="posSel" hidden>
-                <option value="after">原文下方</option>
-                <option value="before">原文上方</option>
+                <option value="after" data-i18n="opt.opt.posAfter">原文下方</option>
+                <option value="before" data-i18n="opt.opt.posBefore">原文上方</option>
               </select>
               <div class="seg-control" data-bind="posSel">
-                <button type="button" data-val="after">原文下方</button>
-                <button type="button" data-val="before">原文上方</button>
+                <button type="button" data-val="after" data-i18n="opt.opt.posAfter">原文下方</button>
+                <button type="button" data-val="before" data-i18n="opt.opt.posBefore">原文上方</button>
               </div>
             </div>
           </div>
@@ -208,27 +208,27 @@
 
         <div class="card">
           <div class="card-head">
-            <h2>阅读与交互</h2>
-            <p class="desc">控制学习遮罩、译文原地润色与搜索引擎双语扩展。</p>
+            <h2 data-i18n="opt.card.readingInteraction">阅读与交互</h2>
+            <p class="desc" data-i18n="opt.desc.readingInteraction">控制学习遮罩、译文原地润色与搜索引擎双语扩展。</p>
           </div>
           <div class="row">
             <div class="row-info">
-              <label class="row-title" for="translationMask">默认开启译文模糊遮罩</label>
-              <div class="row-sub">叠加模糊效果，鼠标悬停或双击编辑时自动清晰显示</div>
+              <label class="row-title" for="translationMask" data-i18n="opt.field.translationMask">默认开启译文模糊遮罩</label>
+              <div class="row-sub" data-i18n="opt.sub.translationMask">叠加模糊效果，鼠标悬停或双击编辑时自动清晰显示</div>
             </div>
             <input type="checkbox" id="translationMask" />
           </div>
           <div class="row">
             <div class="row-info">
-              <label class="row-title" for="enableEditTranslation">允许双击译文在线编辑</label>
-              <div class="row-sub">双击双语译文可手动润色，修改按页面网址持久化记忆</div>
+              <label class="row-title" for="enableEditTranslation" data-i18n="opt.field.editTranslation">允许双击译文在线编辑</label>
+              <div class="row-sub" data-i18n="opt.sub.editTranslation">双击双语译文可手动润色，修改按页面网址持久化记忆</div>
             </div>
             <input type="checkbox" id="enableEditTranslation" />
           </div>
           <div class="row">
             <div class="row-info">
-              <label class="row-title" for="enableSearchEnhancement">搜索结果页双语扩展</label>
-              <div class="row-sub">在 Google、Bing、DuckDuckGo 检索非英文内容时，顶部提供英文扩展查询</div>
+              <label class="row-title" for="enableSearchEnhancement" data-i18n="opt.field.searchEnhancement">搜索结果页双语扩展</label>
+              <div class="row-sub" data-i18n="opt.sub.searchEnhancement">在 Google、Bing、DuckDuckGo 检索非英文内容时，顶部提供英文扩展查询</div>
             </div>
             <input type="checkbox" id="enableSearchEnhancement" />
           </div>
@@ -236,55 +236,55 @@
 
         <div class="card">
           <div class="card-head">
-            <h2>加载与内容处理</h2>
-            <p class="desc">调整整页加载策略、富文本保真度与本地缓存。</p>
+            <h2 data-i18n="opt.card.loadingContent">加载与内容处理</h2>
+            <p class="desc" data-i18n="opt.desc.loadingContent">调整整页加载策略、富文本保真度与本地缓存。</p>
           </div>
           <div class="row">
             <div class="row-info">
-              <label class="row-title" for="autoTranslateSameSite">同站翻页 / 跳转自动延续翻译</label>
-              <div class="row-sub">在当前页面开启翻译后，点击同站下一页或链接时自动保持翻译状态（刷新页面则恢复原文）</div>
+              <label class="row-title" for="autoTranslateSameSite" data-i18n="opt.field.autoSameSite">同站翻页 / 跳转自动延续翻译</label>
+              <div class="row-sub" data-i18n="opt.sub.autoSameSite">在当前页面开启翻译后，点击同站下一页或链接时自动保持翻译状态（刷新页面则恢复原文）</div>
             </div>
             <input type="checkbox" id="autoTranslateSameSite" />
           </div>
           <div class="row">
             <div class="row-info">
-              <label class="row-title" for="tempTranslateDomainMinutes">临时自动翻译当前网站时长（分钟）</label>
-              <div class="row-sub">设为大于 0 时，手动翻译后在该时长内访问同域名均自动翻译；0 表示关闭</div>
+              <label class="row-title" for="tempTranslateDomainMinutes" data-i18n="opt.field.tempDomainMin">临时自动翻译当前网站时长（分钟）</label>
+              <div class="row-sub" data-i18n="opt.sub.tempDomainMin">设为大于 0 时，手动翻译后在该时长内访问同域名均自动翻译；0 表示关闭</div>
             </div>
             <input type="number" id="tempTranslateDomainMinutes" class="row-inline-input" min="0" max="1440" />
           </div>
           <div class="row">
             <div class="row-info">
-              <label class="row-title" for="translateToPageEndImmediately">立即全页并发翻译到底</label>
-              <div class="row-sub">跳过滚动懒加载，立即按并发数从上到下翻译完整页面</div>
+              <label class="row-title" for="translateToPageEndImmediately" data-i18n="opt.field.immediateEnd">立即全页并发翻译到底</label>
+              <div class="row-sub" data-i18n="opt.sub.immediateEnd">跳过滚动懒加载，立即按并发数从上到下翻译完整页面</div>
             </div>
             <input type="checkbox" id="translateToPageEndImmediately" />
           </div>
           <div class="row">
             <div class="row-info">
-              <label class="row-title" for="immediateConcurrency">全页并发数</label>
-              <div class="row-sub">开启立即全页翻译时的同时请求上限，建议 1 至 8</div>
+              <label class="row-title" for="immediateConcurrency" data-i18n="opt.field.immediateConcurrency">全页并发数</label>
+              <div class="row-sub" data-i18n="opt.sub.immediateConcurrency">开启立即全页翻译时的同时请求上限，建议 1 至 8</div>
             </div>
             <input type="number" id="immediateConcurrency" class="row-inline-input" min="1" max="8" />
           </div>
           <div class="row">
             <div class="row-info">
-              <label class="row-title" for="enableRichInlineTags">保留行内 HTML 标签</label>
-              <div class="row-sub">翻译时保留超链接、加粗与行内代码结构，兼容所有翻译引擎</div>
+              <label class="row-title" for="enableRichInlineTags" data-i18n="opt.field.richInlineTags">保留行内 HTML 标签</label>
+              <div class="row-sub" data-i18n="opt.sub.richInlineTags">翻译时保留超链接、加粗与行内代码结构，兼容所有翻译引擎</div>
             </div>
             <input type="checkbox" id="enableRichInlineTags" />
           </div>
           <div class="row">
             <div class="row-info">
-              <label class="row-title" for="enablePreLineTranslation">代码块与歌词逐行翻译</label>
-              <div class="row-sub">对预格式化文本站点按行保留缩进与换行格式</div>
+              <label class="row-title" for="enablePreLineTranslation" data-i18n="opt.field.preLineTranslation">代码块与歌词逐行翻译</label>
+              <div class="row-sub" data-i18n="opt.sub.preLineTranslation">对预格式化文本站点按行保留缩进与换行格式</div>
             </div>
             <input type="checkbox" id="enablePreLineTranslation" />
           </div>
           <div class="row">
             <div class="row-info">
-              <label class="row-title" for="enableCache">启用本地段落缓存</label>
-              <div class="row-sub">使用 IndexedDB 按专家与术语版本隔离缓存译文，减少重复请求</div>
+              <label class="row-title" for="enableCache" data-i18n="opt.field.enableCache">启用本地段落缓存</label>
+              <div class="row-sub" data-i18n="opt.sub.enableCache">使用 IndexedDB 按专家与术语版本隔离缓存译文，减少重复请求</div>
             </div>
             <input type="checkbox" id="enableCache" />
           </div>
@@ -295,81 +295,81 @@
       <section class="section" id="sec-style" data-keywords="译文样式 排版 主题 字体 字号 颜色 行高 间距 换行 预览">
         <div class="card">
           <div class="card-head">
-            <h2>主题与实时预览</h2>
-            <p class="desc">选择双语译文视觉样式，所有排版调整均在此即时呈现。</p>
+            <h2 data-i18n="opt.card.themePreview">主题与实时预览</h2>
+            <p class="desc" data-i18n="opt.desc.themePreview">选择双语译文视觉样式，所有排版调整均在此即时呈现。</p>
           </div>
 
           <div class="preview-box">
             <div class="preview-orig">Original: Design systems align engineering and design into a shared language.</div>
-            <div id="themePreviewTarget" style="margin-top:6px;">译文样式实时预览：设计系统将工程与设计统一到同一套语言规范中。</div>
+            <div id="themePreviewTarget" style="margin-top:6px;" data-i18n="opt.preview.targetSample">译文样式实时预览：设计系统将工程与设计统一到同一套语言规范中。</div>
           </div>
 
           <div class="theme-swatches" id="themeSwatches">
             <button type="button" class="theme-swatch-btn" data-theme="default">
-              <span class="swatch-chip">Aa</span><span>默认双语</span>
+              <span class="swatch-chip">Aa</span><span data-i18n="opt.swatch.default">默认双语</span>
             </button>
             <button type="button" class="theme-swatch-btn" data-theme="weakening">
-              <span class="swatch-chip s-weakening">Aa</span><span>弱化显示</span>
+              <span class="swatch-chip s-weakening">Aa</span><span data-i18n="opt.swatch.weakening">弱化显示</span>
             </button>
             <button type="button" class="theme-swatch-btn" data-theme="underline">
-              <span class="swatch-chip s-underline">Aa</span><span>实线下划线</span>
+              <span class="swatch-chip s-underline">Aa</span><span data-i18n="opt.swatch.underline">实线下划线</span>
             </button>
             <button type="button" class="theme-swatch-btn" data-theme="dashed">
-              <span class="swatch-chip s-dashed">Aa</span><span>虚线下划线</span>
+              <span class="swatch-chip s-dashed">Aa</span><span data-i18n="opt.swatch.dashed">虚线下划线</span>
             </button>
             <button type="button" class="theme-swatch-btn" data-theme="paper">
-              <span class="swatch-chip s-paper">Aa</span><span>暖纸卡片</span>
+              <span class="swatch-chip s-paper">Aa</span><span data-i18n="opt.swatch.paper">暖纸卡片</span>
             </button>
             <button type="button" class="theme-swatch-btn" data-theme="quote">
-              <span class="swatch-chip s-quote">Aa</span><span>左侧引用竖线</span>
+              <span class="swatch-chip s-quote">Aa</span><span data-i18n="opt.swatch.quote">左侧引用竖线</span>
             </button>
           </div>
 
           <div class="field">
-            <label for="themeSel">全部译文主题</label>
+            <label for="themeSel" data-i18n="opt.field.allThemes">全部译文主题</label>
             <select id="themeSel"></select>
           </div>
         </div>
 
         <div class="card">
           <div class="card-head">
-            <h2>自定义排版</h2>
-            <p class="desc">留空或填写 inherit 将默认继承原网页的字体、字号与行高。</p>
+            <h2 data-i18n="opt.card.typography">自定义排版</h2>
+            <p class="desc" data-i18n="opt.desc.typography">留空或填写 inherit 将默认继承原网页的字体、字号与行高。</p>
           </div>
           <div class="grid-2">
             <div class="field">
-              <label for="translationFont">译文字体</label>
+              <label for="translationFont" data-i18n="opt.field.font">译文字体</label>
               <input type="text" id="translationFont" placeholder="inherit / PingFang SC / Georgia" />
             </div>
             <div class="field">
-              <label for="translationFontSize">译文字号</label>
+              <label for="translationFontSize" data-i18n="opt.field.fontSize">译文字号</label>
               <input type="text" id="translationFontSize" placeholder="inherit / 0.94em / 15px" />
             </div>
             <div class="field">
-              <label for="translationColor">译文颜色</label>
+              <label for="translationColor" data-i18n="opt.field.color">译文颜色</label>
               <div class="color-field-row">
-                <input type="color" id="translationColorPicker" class="color-swatch-input" value="#2558d4" title="选取译文颜色" />
-                <input type="text" id="translationColor" placeholder="留空跟随主题，如 #2563eb" />
+                <input type="color" id="translationColorPicker" class="color-swatch-input" value="#2558d4" title="选取译文颜色" data-i18n-title="opt.title.colorPicker" />
+                <input type="text" id="translationColor" placeholder="留空跟随主题，如 #2563eb" data-i18n-placeholder="opt.ph.color" />
               </div>
             </div>
             <div class="field">
-              <label for="translationLineHeight">译文行高</label>
+              <label for="translationLineHeight" data-i18n="opt.field.lineHeight">译文行高</label>
               <input type="text" id="translationLineHeight" placeholder="inherit / 1.65" />
             </div>
             <div class="field">
-              <label for="spacingInput">双语段落间距</label>
+              <label for="spacingInput" data-i18n="opt.field.spacing">双语段落间距</label>
               <div class="input-affix">
                 <input type="number" id="spacingInput" min="0" max="24" />
                 <span class="input-unit">px</span>
               </div>
             </div>
             <div class="field">
-              <label for="lineBreakMaxTextCount">长段换行分段阈值</label>
+              <label for="lineBreakMaxTextCount" data-i18n="opt.field.lineBreakMax">长段换行分段阈值</label>
               <div class="input-affix">
                 <input type="number" id="lineBreakMaxTextCount" min="0" max="2000" />
-                <span class="input-unit">字</span>
+                <span class="input-unit" data-i18n="opt.unit.chars">字</span>
               </div>
-              <span class="field-hint">按字符数拆分超长换行段落，填 0 关闭</span>
+              <span class="field-hint" data-i18n="opt.hint.lineBreakMax">按字符数拆分超长换行段落，填 0 关闭</span>
             </div>
           </div>
         </div>
@@ -379,23 +379,23 @@
       <section class="section" id="sec-floatBall" data-keywords="悬浮球 左侧 右侧 透明度 隐藏 拖拽">
         <div class="card">
           <div class="card-head">
-            <h2>悬浮球外观与位置</h2>
-            <p class="desc">边缘停靠快捷胶囊，支持上下拖动与位置记忆，悬停可展开常用翻译操作。</p>
+            <h2 data-i18n="opt.card.floatBall">悬浮球外观与位置</h2>
+            <p class="desc" data-i18n="opt.desc.floatBall">边缘停靠快捷胶囊，支持上下拖动与位置记忆，悬停可展开常用翻译操作。</p>
           </div>
           <div class="grid-2">
             <div class="field">
-              <label>停靠边缘位置</label>
+              <label data-i18n="opt.field.floatPos">停靠边缘位置</label>
               <select id="floatBallPosition" hidden>
-                <option value="right">屏幕右侧</option>
-                <option value="left">屏幕左侧</option>
+                <option value="right" data-i18n="opt.opt.posRight">屏幕右侧</option>
+                <option value="left" data-i18n="opt.opt.posLeft">屏幕左侧</option>
               </select>
               <div class="seg-control" data-bind="floatBallPosition">
-                <button type="button" data-val="left">屏幕左侧</button>
-                <button type="button" data-val="right">屏幕右侧</button>
+                <button type="button" data-val="left" data-i18n="opt.opt.posLeft">屏幕左侧</button>
+                <button type="button" data-val="right" data-i18n="opt.opt.posRight">屏幕右侧</button>
               </div>
             </div>
             <div class="field">
-              <label for="floatBallTransparency">闲置透明度</label>
+              <label for="floatBallTransparency" data-i18n="opt.field.floatTrans">闲置透明度</label>
               <div class="range-control">
                 <input type="range" id="floatBallTransparency" min="0" max="75" />
                 <span class="range-val"><span id="floatTransVal">30</span>%</span>
@@ -403,8 +403,8 @@
             </div>
           </div>
           <div class="field">
-            <label for="floatBallBlockUrls">隐藏悬浮球的网站</label>
-            <textarea id="floatBallBlockUrls" placeholder="每行一个域名，如 example.com"></textarea>
+            <label for="floatBallBlockUrls" data-i18n="opt.field.floatBlockUrls">隐藏悬浮球的网站</label>
+            <textarea id="floatBallBlockUrls" placeholder="每行一个域名，如 example.com" data-i18n-placeholder="opt.ph.floatBlockUrls"></textarea>
           </div>
         </div>
       </section>
@@ -413,16 +413,16 @@
       <section class="section" id="sec-hover" data-keywords="鼠标悬停 修饰键 直接悬停 单段">
         <div class="card">
           <div class="card-head">
-            <h2>鼠标悬停翻译</h2>
-            <p class="desc">鼠标悬停段落时点按修饰键即可单段对照，也可按 Alt+H 开启无按键直接悬停模式。</p>
+            <h2 data-i18n="opt.card.hover">鼠标悬停翻译</h2>
+            <p class="desc" data-i18n="opt.desc.hover">鼠标悬停段落时点按修饰键即可单段对照，也可按 Alt+H 开启无按键直接悬停模式。</p>
           </div>
           <div class="grid-2">
             <div class="field">
-              <label for="sceneHoverSel">悬停翻译服务</label>
+              <label for="sceneHoverSel" data-i18n="opt.field.sceneHover">悬停翻译服务</label>
               <select id="sceneHoverSel"></select>
             </div>
             <div class="field">
-              <label>触发修饰键</label>
+              <label data-i18n="opt.field.hoverKey">触发修饰键</label>
               <select id="hoverKey" hidden>
                 <option value="Alt">Alt</option>
                 <option value="Control">Control</option>
@@ -437,8 +437,8 @@
           </div>
           <div class="row">
             <div class="row-info">
-              <label class="row-title" for="hoverDirectMode">默认开启无按键直接悬停翻译</label>
-              <div class="row-sub">在网页内可随时按 Alt+H 快速切换</div>
+              <label class="row-title" for="hoverDirectMode" data-i18n="opt.field.hoverDirect">默认开启无按键直接悬停翻译</label>
+              <div class="row-sub" data-i18n="opt.sub.hoverDirect">在网页内可随时按 Alt+H 快速切换</div>
             </div>
             <input type="checkbox" id="hoverDirectMode" />
           </div>
@@ -449,55 +449,55 @@
       <section class="section" id="sec-selection" data-keywords="划词翻译 单词 词典 音标 朗读 TTS 悬停图标">
         <div class="card">
           <div class="card-head">
-            <h2>划词翻译与词典</h2>
-            <p class="desc">选中网页文本后快速翻译、查询英文单词词典并朗读发音。</p>
+            <h2 data-i18n="opt.card.selection">划词翻译与词典</h2>
+            <p class="desc" data-i18n="opt.desc.selection">选中网页文本后快速翻译、查询英文单词词典并朗读发音。</p>
           </div>
           <div class="grid-2">
             <div class="field">
-              <label>划词触发方式</label>
+              <label data-i18n="opt.field.selTrigger">划词触发方式</label>
               <select id="selectionTriggerSel" hidden>
-                <option value="icon-click">点击图标</option>
-                <option value="icon-hover">悬停展开</option>
-                <option value="direct">直接弹出</option>
+                <option value="icon-click" data-i18n="opt.opt.iconClick">点击图标</option>
+                <option value="icon-hover" data-i18n="opt.opt.iconHover">悬停展开</option>
+                <option value="direct" data-i18n="opt.opt.directPopup">直接弹出</option>
               </select>
               <div class="seg-control" data-bind="selectionTriggerSel">
-                <button type="button" data-val="icon-click">点击图标</button>
-                <button type="button" data-val="icon-hover">悬停展开</button>
-                <button type="button" data-val="direct">直接弹出</button>
+                <button type="button" data-val="icon-click" data-i18n="opt.opt.iconClick">点击图标</button>
+                <button type="button" data-val="icon-hover" data-i18n="opt.opt.iconHover">悬停展开</button>
+                <button type="button" data-val="direct" data-i18n="opt.opt.directPopup">直接弹出</button>
               </div>
             </div>
             <div class="field">
-              <label for="sceneSelectionSel">划词翻译服务</label>
+              <label for="sceneSelectionSel" data-i18n="opt.field.sceneSelection">划词翻译服务</label>
               <select id="sceneSelectionSel"></select>
             </div>
           </div>
           <div class="row">
             <div class="row-info">
-              <label class="row-title" for="selectionDictionary">英文单词自动显示音标与词典释义</label>
+              <label class="row-title" for="selectionDictionary" data-i18n="opt.field.selDict">英文单词自动显示音标与词典释义</label>
             </div>
             <input type="checkbox" id="selectionDictionary" />
           </div>
           <div class="row">
             <div class="row-info">
-              <label class="row-title" for="selectionAutoRead">打开划词弹窗时自动朗读原文</label>
+              <label class="row-title" for="selectionAutoRead" data-i18n="opt.field.selAutoRead">打开划词弹窗时自动朗读原文</label>
             </div>
             <input type="checkbox" id="selectionAutoRead" />
           </div>
           <div class="section-divider"></div>
           <div class="grid-2">
             <div class="field">
-              <label for="selectionSitePatterns">仅在指定站点启用划词</label>
-              <textarea id="selectionSitePatterns" placeholder="留空全局生效，每行一个规则，如 *.wikipedia.org"></textarea>
+              <label for="selectionSitePatterns" data-i18n="opt.field.selSitePatterns">仅在指定站点启用划词</label>
+              <textarea id="selectionSitePatterns" placeholder="留空全局生效，每行一个规则，如 *.wikipedia.org" data-i18n-placeholder="opt.ph.selSitePatterns"></textarea>
             </div>
             <div class="field">
-              <label for="selectionBlockUrls">禁用划词的网站</label>
-              <textarea id="selectionBlockUrls" placeholder="每行一个域名，如 docs.google.com"></textarea>
+              <label for="selectionBlockUrls" data-i18n="opt.field.selBlockUrls">禁用划词的网站</label>
+              <textarea id="selectionBlockUrls" placeholder="每行一个域名，如 docs.google.com" data-i18n-placeholder="opt.ph.selBlockUrls"></textarea>
             </div>
           </div>
           <div class="field">
-            <label for="selectionVoicesJson">语音偏好映射</label>
+            <label for="selectionVoicesJson" data-i18n="opt.field.selVoices">语音偏好映射</label>
             <textarea id="selectionVoicesJson" class="mono" placeholder='{"en":"Google US English"}'></textarea>
-            <span class="field-hint">JSON 格式，按语种代码指定浏览器语音名称</span>
+            <span class="field-hint" data-i18n="opt.hint.selVoices">JSON 格式，按语种代码指定浏览器语音名称</span>
           </div>
         </div>
       </section>
@@ -506,18 +506,18 @@
       <section class="section" id="sec-area" data-keywords="圈选翻译 截图 OCR 视觉大模型">
         <div class="card">
           <div class="card-head">
-            <h2>圈选截图 OCR</h2>
-            <p class="desc">按住触发键并拖选任意区域，或按 Alt+X 启动圈选，自动裁剪并调用视觉模型识别图片文字。</p>
+            <h2 data-i18n="opt.card.screenshot">圈选截图 OCR</h2>
+            <p class="desc" data-i18n="opt.desc.screenshot">按住触发键并拖选任意区域，或按 Alt+X 启动圈选，自动裁剪并调用视觉模型识别图片文字。</p>
           </div>
           <div class="grid-2">
             <div class="field">
-              <label for="sceneAreaSel">图像识别与翻译服务</label>
+              <label for="sceneAreaSel" data-i18n="opt.field.sceneArea">图像识别与翻译服务</label>
               <select id="sceneAreaSel"></select>
             </div>
             <div class="field">
-              <label for="screenshotHoldKey">按住拖拽触发按键</label>
+              <label for="screenshotHoldKey" data-i18n="opt.field.holdKey">按住拖拽触发按键</label>
               <input type="text" id="screenshotHoldKey" maxlength="1" placeholder="z" />
-              <span class="field-hint">单个字母键 a 至 z</span>
+              <span class="field-hint" data-i18n="opt.hint.holdKey">单个字母键 a 至 z</span>
             </div>
           </div>
         </div>
@@ -527,80 +527,80 @@
       <section class="section" id="sec-input" data-keywords="输入框翻译 // 斜杠 三连空格 目标栏 长文本 确认">
         <div class="card">
           <div class="card-head">
-            <h2>输入框翻译</h2>
-            <p class="desc">支持在输入框顶部显示目标语种栏、输入 <code>// 内容</code> 后回车、<code>/ja 内容</code>、连按空格或按 Alt+U 触发翻译。</p>
+            <h2 data-i18n="opt.card.inputBox">输入框翻译</h2>
+            <p class="desc" data-i18n="opt.desc.inputBox">支持在输入框顶部显示目标语种栏、输入 // 内容 后回车、/ja 内容、连按空格或按 Alt+U 触发翻译。</p>
           </div>
           <div class="grid-2">
             <div class="field">
-              <label for="sceneInputSel">输入框翻译服务</label>
+              <label for="sceneInputSel" data-i18n="opt.field.sceneInput">输入框翻译服务</label>
               <select id="sceneInputSel"></select>
             </div>
             <div class="field">
-              <label for="inputTargetLangSel">默认目标语言</label>
+              <label for="inputTargetLangSel" data-i18n="opt.field.targetLang">默认目标语言</label>
               <select id="inputTargetLangSel"></select>
             </div>
             <div class="field">
-              <label>触发模式</label>
+              <label data-i18n="opt.field.inputTriggerMode">触发模式</label>
               <select id="inputTriggerModeSel" hidden>
-                <option value="both">全部启用</option>
-                <option value="prefix">仅前导符</option>
-                <option value="trailing">仅连按空格</option>
+                <option value="both" data-i18n="opt.opt.inputBoth">全部启用</option>
+                <option value="prefix" data-i18n="opt.opt.inputPrefix">仅前导符</option>
+                <option value="trailing" data-i18n="opt.opt.inputTrailing">仅连按空格</option>
               </select>
               <div class="seg-control" data-bind="inputTriggerModeSel">
-                <button type="button" data-val="both">全部启用</button>
-                <button type="button" data-val="prefix">仅 //</button>
-                <button type="button" data-val="trailing">仅连按空格</button>
+                <button type="button" data-val="both" data-i18n="opt.opt.inputBoth">全部启用</button>
+                <button type="button" data-val="prefix" data-i18n="opt.opt.inputPrefixShort">仅 //</button>
+                <button type="button" data-val="trailing" data-i18n="opt.opt.inputTrailing">仅连按空格</button>
               </div>
             </div>
             <div class="field">
-              <label>输出方式</label>
+              <label data-i18n="opt.field.inputOutputMode">输出方式</label>
               <select id="inputModeSel" hidden>
-                <option value="translation">替换为译文</option>
-                <option value="dual">原文与译文</option>
+                <option value="translation" data-i18n="opt.opt.inputReplace">替换为译文</option>
+                <option value="dual" data-i18n="opt.opt.inputDual">原文与译文</option>
               </select>
               <div class="seg-control" data-bind="inputModeSel">
-                <button type="button" data-val="translation">替换为译文</button>
-                <button type="button" data-val="dual">原文与译文</button>
+                <button type="button" data-val="translation" data-i18n="opt.opt.inputReplace">替换为译文</button>
+                <button type="button" data-val="dual" data-i18n="opt.opt.inputDual">原文与译文</button>
               </div>
             </div>
             <div class="field">
-              <label for="inputStartingKey">前导触发符号</label>
+              <label for="inputStartingKey" data-i18n="opt.field.inputStartKey">前导触发符号</label>
               <input type="text" id="inputStartingKey" placeholder="//" />
             </div>
             <div class="field">
-              <label for="inputTrailingTimes">连按空格次数</label>
+              <label for="inputTrailingTimes" data-i18n="opt.field.inputTrailingTimes">连按空格次数</label>
               <div class="input-affix">
                 <input type="number" id="inputTrailingTimes" min="2" max="5" />
-                <span class="input-unit">次</span>
+                <span class="input-unit" data-i18n="opt.unit.times">次</span>
               </div>
             </div>
             <div class="field">
-              <label for="inputConfirmLength">长文本确认阈值</label>
+              <label for="inputConfirmLength" data-i18n="opt.field.inputConfirmLen">长文本确认阈值</label>
               <div class="input-affix">
                 <input type="number" id="inputConfirmLength" min="20" max="5000" />
-                <span class="input-unit">字</span>
+                <span class="input-unit" data-i18n="opt.unit.chars">字</span>
               </div>
             </div>
           </div>
           <div class="row">
-            <div class="row-info"><label class="row-title" for="enableTripleSpaceInput">连按空格触发输入框翻译</label></div>
+            <div class="row-info"><label class="row-title" for="enableTripleSpaceInput" data-i18n="opt.field.tripleSpace">连按空格触发输入框翻译</label></div>
             <input type="checkbox" id="enableTripleSpaceInput" />
           </div>
           <div class="row">
-            <div class="row-info"><label class="row-title" for="inputShowTargetBar">在聚焦输入框右上角显示目标语种切换栏</label></div>
+            <div class="row-info"><label class="row-title" for="inputShowTargetBar" data-i18n="opt.field.inputShowBar">在聚焦输入框右上角显示目标语种切换栏</label></div>
             <input type="checkbox" id="inputShowTargetBar" />
           </div>
           <div class="row">
             <div class="row-info">
-              <label class="row-title" for="enableEnToZhInput">自动中英互译</label>
-              <div class="row-sub">输入英文内容时自动翻译为中文</div>
+              <label class="row-title" for="enableEnToZhInput" data-i18n="opt.field.enToZhInput">自动中英互译</label>
+              <div class="row-sub" data-i18n="opt.sub.enToZhInput">输入英文内容时自动翻译为中文</div>
             </div>
             <input type="checkbox" id="enableEnToZhInput" />
           </div>
           <div class="section-divider"></div>
           <div class="field">
-            <label for="inputBlockUrls">禁用输入框翻译的网站</label>
-            <textarea id="inputBlockUrls" placeholder="每行一个域名，如 www.notion.so"></textarea>
+            <label for="inputBlockUrls" data-i18n="opt.field.inputBlockUrls">禁用输入框翻译的网站</label>
+            <textarea id="inputBlockUrls" placeholder="每行一个域名，如 www.notion.so" data-i18n-placeholder="opt.ph.inputBlockUrls"></textarea>
           </div>
         </div>
       </section>
@@ -609,23 +609,23 @@
       <section class="section" id="sec-services" data-keywords="翻译服务 Google Bing ChatGPT OAuth Codex DeepSeek Claude Gemini OpenAI Azure 火山 腾讯 百度 有道 彩云 阿里 DeepLX HTTP">
         <div class="card">
           <div class="card-head">
-            <h2>多场景翻译服务分配</h2>
-            <p class="desc">设置全局默认引擎，也可为网页翻译指定独立服务。</p>
+            <h2 data-i18n="opt.card.sceneServices">多场景翻译服务分配</h2>
+            <p class="desc" data-i18n="opt.desc.sceneServices">设置全局默认引擎，也可为网页翻译指定独立服务。</p>
           </div>
           <div class="grid-2">
             <div class="field">
-              <label for="activeProviderSel">全局默认服务</label>
+              <label for="activeProviderSel" data-i18n="opt.field.activeProvider">全局默认服务</label>
               <select id="activeProviderSel"></select>
             </div>
             <div class="field">
-              <label for="sceneWebpageSel">网页翻译服务</label>
+              <label for="sceneWebpageSel" data-i18n="opt.field.sceneWebpage">网页翻译服务</label>
               <select id="sceneWebpageSel"></select>
             </div>
           </div>
           <div class="actions">
             <button id="testAllServicesBtn" class="btn" type="button">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L3 14h7l-1 8 10-12h-7l1-8z" /></svg>
-              <span>批量测速</span>
+              <span data-i18n="opt.btn.testAllServices">批量测速</span>
             </button>
             <span id="batchTestResult" class="field-hint" role="status" aria-live="polite"></span>
           </div>
@@ -633,31 +633,31 @@
 
         <div class="card">
           <div class="card-head">
-            <h2>服务参数配置</h2>
-            <p class="desc">选择单个服务配置密钥、并发上限、故障备用引擎及连通性测试。</p>
+            <h2 data-i18n="opt.card.serviceParams">服务参数配置</h2>
+            <p class="desc" data-i18n="opt.desc.serviceParams">选择单个服务配置密钥、并发上限、故障备用引擎及连通性测试。</p>
           </div>
           <div class="grid-2">
             <div class="field">
-              <label for="providerEditSel">选择配置服务</label>
+              <label for="providerEditSel" data-i18n="opt.field.providerEdit">选择配置服务</label>
               <select id="providerEditSel"></select>
             </div>
             <div class="field">
-              <label for="pFallbackSel">故障备用引擎</label>
+              <label for="pFallbackSel" data-i18n="opt.field.fallbackProvider">故障备用引擎</label>
               <select id="pFallbackSel"></select>
             </div>
             <div class="field">
-              <label for="pLimit">并发上限</label>
+              <label for="pLimit" data-i18n="opt.field.concurrencyLimit">并发上限</label>
               <input type="number" id="pLimit" min="1" max="50" />
             </div>
             <div class="field">
-              <label for="pBatchSize">单次批量段落数</label>
+              <label for="pBatchSize" data-i18n="opt.field.batchSize">单次批量段落数</label>
               <input type="number" id="pBatchSize" min="1" max="100" />
             </div>
           </div>
 
           <div class="grid-2">
             <div class="field dyn-field" data-for="openai-compatible,claude,gemini,deepl,deeplx,azure-translator,volcengine,tencent,baidu,youdao,caiyun,aliyun,papago,transmart,niutrans,openl,custom-http">
-              <label for="pApiUrl">接口地址</label>
+              <label for="pApiUrl" data-i18n="opt.field.apiUrl">接口地址</label>
               <input type="text" id="pApiUrl" />
             </div>
             <div class="field dyn-field" data-for="azure-openai">
@@ -665,7 +665,7 @@
               <input type="text" id="pEndpoint" placeholder="https://xxx.openai.azure.com" />
             </div>
             <div class="field dyn-field" data-for="azure-openai">
-              <label for="pDeployment">Azure Deployment 名称</label>
+              <label for="pDeployment" data-i18n="opt.field.azureDeployment">Azure Deployment 名称</label>
               <input type="text" id="pDeployment" placeholder="gpt-4o-mini" />
             </div>
             <div class="field dyn-field" data-for="azure-openai">
@@ -674,7 +674,7 @@
             </div>
             <div class="field dyn-field" data-for="openai-compatible,azure-openai,claude,gemini,deepl,deeplx,azure-translator,niutrans,openl">
               <label for="pApiKey">API Key</label>
-              <input type="password" id="pApiKey" placeholder="sk-... 仅存储在本机" />
+              <input type="password" id="pApiKey" autocomplete="new-password" spellcheck="false" placeholder="sk-... 仅存储在本机" data-i18n-placeholder="opt.ph.apiKey" />
             </div>
             <div class="field dyn-field" data-for="volcengine,aliyun">
               <label for="pAccessKeyId">AccessKey ID</label>
@@ -682,7 +682,7 @@
             </div>
             <div class="field dyn-field" data-for="aliyun">
               <label for="pAccessKeySecret">AccessKey Secret</label>
-              <input type="password" id="pAccessKeySecret" />
+              <input type="password" id="pAccessKeySecret" autocomplete="new-password" spellcheck="false" />
             </div>
             <div class="field dyn-field" data-for="tencent">
               <label for="pSecretId">SecretId</label>
@@ -698,7 +698,7 @@
             </div>
             <div class="field dyn-field" data-for="volcengine,tencent,baidu,youdao">
               <label for="pSecretKey">SecretKey</label>
-              <input type="password" id="pSecretKey" />
+              <input type="password" id="pSecretKey" autocomplete="new-password" spellcheck="false" />
             </div>
             <div class="field dyn-field" data-for="papago">
               <label for="pClientId">Client ID</label>
@@ -706,32 +706,33 @@
             </div>
             <div class="field dyn-field" data-for="papago">
               <label for="pClientSecret">Client Secret</label>
-              <input type="password" id="pClientSecret" />
+              <input type="password" id="pClientSecret" autocomplete="new-password" spellcheck="false" />
             </div>
             <div class="field dyn-field" data-for="caiyun,transmart">
               <label for="pToken">Access Token</label>
-              <input type="password" id="pToken" />
+              <input type="password" id="pToken" autocomplete="new-password" spellcheck="false" />
             </div>
             <div class="field dyn-field" data-for="azure-translator,volcengine,tencent,aliyun">
-              <label for="pRegion">服务区域</label>
+              <label for="pRegion" data-i18n="opt.field.region">服务区域</label>
               <input type="text" id="pRegion" placeholder="global / ap-beijing / cn-north-1" />
             </div>
             <div class="field dyn-field" data-for="tencent">
-              <label for="pProjectId">腾讯云 ProjectId</label>
+              <label for="pProjectId" data-i18n="opt.field.tencentProjectId">腾讯云 ProjectId</label>
               <input type="number" id="pProjectId" min="0" placeholder="0" />
             </div>
             <div class="field dyn-field" data-for="openai-compatible,claude,gemini,chatgpt-oauth">
-              <label for="pModel">模型名称</label>
+              <label for="pModel" data-i18n="opt.field.modelName">模型名称</label>
               <input type="text" id="pModel" />
             </div>
             <div class="field dyn-field" data-for="chatgpt-oauth">
-              <label for="pReasoningEffort">推理强度</label>
+              <label for="pReasoningEffort" data-i18n="opt.field.reasoningEffort">推理强度</label>
               <select id="pReasoningEffort">
-                <option value="none">none — 最快</option>
-                <option value="low">low — 默认均衡</option>
+                <option value="none" data-i18n="opt.opt.effortNone">none — 最快</option>
+                <option value="low" data-i18n="opt.opt.effortLow">low — 默认均衡</option>
                 <option value="medium">medium</option>
                 <option value="high">high</option>
                 <option value="xhigh">xhigh</option>
+                <option value="max">max</option>
               </select>
             </div>
             <div class="field dyn-field" data-for="openai-compatible,azure-openai,claude,gemini">
@@ -742,65 +743,65 @@
               </div>
             </div>
             <div class="field dyn-field" data-for="openai-compatible,azure-openai,claude,gemini,deepl,deeplx,azure-translator,volcengine,tencent,baidu,youdao,caiyun,aliyun,papago,transmart,niutrans,openl,custom-http">
-              <label for="pTimeoutMs">请求超时（毫秒）</label>
+              <label for="pTimeoutMs" data-i18n="opt.field.timeoutMs">请求超时（毫秒）</label>
               <input type="number" id="pTimeoutMs" min="1000" max="180000" placeholder="30000" />
             </div>
             <div class="field dyn-field" data-for="custom-http">
-              <label for="pHttpMethod">HTTP 方法</label>
+              <label for="pHttpMethod" data-i18n="opt.field.httpMethod">HTTP 方法</label>
               <select id="pHttpMethod"><option value="POST">POST</option><option value="GET">GET</option></select>
             </div>
             <div class="field dyn-field" data-for="custom-http">
-              <label for="pResponsePath">响应 JSONPath</label>
+              <label for="pResponsePath" data-i18n="opt.field.responsePath">响应 JSONPath</label>
               <input type="text" id="pResponsePath" placeholder="$.translation" />
             </div>
           </div>
 
           <div class="field dyn-field" data-for="custom-http">
-            <label for="pHeadersJson">自定义请求头 JSON</label>
+            <label for="pHeadersJson" data-i18n="opt.field.headersJson">自定义请求头 JSON</label>
             <textarea id="pHeadersJson" class="mono" placeholder='{"X-Auth":"..."}'></textarea>
           </div>
           <div class="field dyn-field" data-for="custom-http">
-            <label for="pBodyTemplate">自定义请求体模板</label>
+            <label for="pBodyTemplate" data-i18n="opt.field.bodyTemplate">自定义请求体模板</label>
             <textarea id="pBodyTemplate" class="mono"></textarea>
-            <span class="field-hint">支持 {{text}}、{{from}}、{{to}} 变量</span>
+            <span class="field-hint" data-i18n="opt.hint.bodyTemplate">支持 {{text}}、{{from}}、{{to}} 变量</span>
           </div>
           <div class="field dyn-field" data-for="openai-compatible,azure-openai,claude,gemini,chatgpt-oauth">
-            <label for="pSystemPrompt">自定义 System Prompt</label>
+            <label for="pSystemPrompt" data-i18n="opt.field.systemPrompt">自定义 System Prompt</label>
             <textarea id="pSystemPrompt"></textarea>
-            <span class="field-hint">支持 {{to}} 目标语言变量</span>
+            <span class="field-hint" data-i18n="opt.hint.systemPrompt">支持 {{to}} 目标语言变量</span>
           </div>
           <div class="field dyn-field" data-for="openai-compatible,azure-openai,claude,gemini,chatgpt-oauth">
-            <label for="pIgnoreResRegexs">拒答重试匹配正则</label>
+            <label for="pIgnoreResRegexs" data-i18n="opt.field.ignoreResRegexs">拒答重试匹配正则</label>
             <textarea id="pIgnoreResRegexs" class="mono" placeholder="I cannot translate|As an AI language model"></textarea>
-            <span class="field-hint">每行一条，命中后自动切换备用服务</span>
+            <span class="field-hint" data-i18n="opt.hint.ignoreResRegexs">每行一条，命中后自动切换备用服务</span>
           </div>
 
           <!-- ChatGPT OAuth Device-Code & Codex CLI Import Panel -->
           <div id="chatgptOauthBox" class="oauth-box hidden">
-            <h2>ChatGPT OAuth 免密钥授权</h2>
-            <p class="desc" style="margin-bottom:12px;">通过 OpenAI Codex 设备码登录 ChatGPT Plus、Pro 或 Team 账号，或粘贴本地 <code>~/.codex/auth.json</code> 一键导入。</p>
-            <div id="oauthStateText" style="font-size:13.5px;font-weight:500;margin-bottom:10px;">状态检查中…</div>
+            <h2 data-i18n="opt.card.chatgptOauth">ChatGPT OAuth 免密钥授权</h2>
+            <p class="desc" style="margin-bottom:12px;" data-i18n="opt.desc.chatgptOauth">通过 OpenAI Codex 设备码登录 ChatGPT Plus、Pro 或 Team 账号，或粘贴本地 ~/.codex/auth.json 一键导入。</p>
+            <div id="oauthStateText" style="font-size:13.5px;font-weight:500;margin-bottom:10px;" data-i18n="opt.oauth.checking">状态检查中…</div>
             <div id="oauthCodeRow" class="hidden" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
-              <span>设备授权码：</span>
+              <span data-i18n="opt.oauth.codeLabel">设备授权码：</span>
               <strong id="oauthUserCode" class="mono" style="font-size:16px;color:var(--primary);"></strong>
-              <button id="oauthCopyCodeBtn" class="btn btn-sm" type="button">复制代码</button>
-              <a id="oauthOpenLink" href="https://auth.openai.com/codex/device" target="_blank" rel="noopener noreferrer" class="btn btn-sm">打开登录页</a>
+              <button id="oauthCopyCodeBtn" class="btn btn-sm" type="button" data-i18n="opt.btn.copyCode">复制代码</button>
+              <a id="oauthOpenLink" href="https://auth.openai.com/codex/device" target="_blank" rel="noopener noreferrer" class="btn btn-sm" data-i18n="opt.btn.openLogin">打开登录页</a>
             </div>
             <div class="actions" style="margin-top:8px;">
-              <button id="oauthStartBtn" class="btn btn-primary" type="button">发起设备码登录</button>
-              <button id="oauthCancelBtn" class="btn hidden" type="button">取消登录</button>
-              <button id="oauthLogoutBtn" class="btn btn-danger hidden" type="button">退出账号</button>
-              <button id="refreshChatgptModelsBtn" class="btn" type="button">刷新可用模型</button>
+              <button id="oauthStartBtn" class="btn btn-primary" type="button" data-i18n="opt.btn.startOauth">发起设备码登录</button>
+              <button id="oauthCancelBtn" class="btn hidden" type="button" data-i18n="opt.btn.cancelOauth">取消登录</button>
+              <button id="oauthLogoutBtn" class="btn btn-danger hidden" type="button" data-i18n="opt.btn.logoutOauth">退出账号</button>
+              <button id="refreshChatgptModelsBtn" class="btn" type="button" data-i18n="opt.btn.refreshModels">刷新可用模型</button>
             </div>
             <div class="field" style="margin-top:14px;">
-              <label for="codexAuthJsonInput">从 Codex CLI 导入</label>
-              <textarea id="codexAuthJsonInput" class="mono" placeholder='粘贴 ~/.codex/auth.json 全文'></textarea>
+              <label for="codexAuthJsonInput" data-i18n="opt.field.codexAuthJson">从 Codex CLI 导入</label>
+              <textarea id="codexAuthJsonInput" class="mono" placeholder='粘贴 ~/.codex/auth.json 全文' data-i18n-placeholder="opt.ph.codexAuthJson"></textarea>
             </div>
-            <button id="importCodexBtn" class="btn" type="button">导入并验证 auth.json</button>
+            <button id="importCodexBtn" class="btn" type="button" data-i18n="opt.btn.importCodex">导入并验证 auth.json</button>
           </div>
 
           <div class="actions">
-            <button id="testOneServiceBtn" class="btn" type="button">测试当前服务连通性</button>
+            <button id="testOneServiceBtn" class="btn" type="button" data-i18n="opt.btn.testOneService">测试当前服务连通性</button>
             <span id="oneTestResult" class="field-hint" role="status" aria-live="polite"></span>
           </div>
         </div>
@@ -810,34 +811,34 @@
       <section class="section" id="sec-experts" data-keywords="AI 专家 角色 提示词 智能选择">
         <div class="card">
           <div class="card-head">
-            <h2>AI 翻译专家</h2>
-            <p class="desc">仅对 AI 大模型服务生效。选择智能选择后，将按当前网站域名自动切换领域专家策略。</p>
+            <h2 data-i18n="opt.card.aiExperts">AI 翻译专家</h2>
+            <p class="desc" data-i18n="opt.desc.aiExperts">仅对 AI 大模型服务生效。选择智能选择后，将按当前网站域名自动切换领域专家策略。</p>
           </div>
           <div class="field">
-            <label for="activeExpertSel">当前生效专家</label>
+            <label for="activeExpertSel" data-i18n="opt.field.activeExpert">当前生效专家</label>
             <select id="activeExpertSel"></select>
           </div>
           <div id="expertsList"></div>
         </div>
         <div class="card">
           <div class="card-head">
-            <h2>新建自定义专家</h2>
+            <h2 data-i18n="opt.card.newExpert">新建自定义专家</h2>
           </div>
           <div class="grid-2">
             <div class="field">
-              <label for="newExpertName">专家名称</label>
-              <input type="text" id="newExpertName" placeholder="如 医学文献专家" />
+              <label for="newExpertName" data-i18n="opt.field.expertName">专家名称</label>
+              <input type="text" id="newExpertName" placeholder="如 医学文献专家" data-i18n-placeholder="opt.ph.expertName" />
             </div>
             <div class="field">
-              <label for="newExpertMatches">匹配域名</label>
-              <input type="text" id="newExpertMatches" placeholder="逗号分隔，如 pubmed.ncbi.nlm.nih.gov" />
+              <label for="newExpertMatches" data-i18n="opt.field.expertMatches">匹配域名</label>
+              <input type="text" id="newExpertMatches" placeholder="逗号分隔，如 pubmed.ncbi.nlm.nih.gov" data-i18n-placeholder="opt.ph.expertMatches" />
             </div>
           </div>
           <div class="field">
-            <label for="newExpertPrompt">专家 System Prompt</label>
-            <textarea id="newExpertPrompt" placeholder="支持 {{to}} 目标语言变量"></textarea>
+            <label for="newExpertPrompt" data-i18n="opt.field.expertPrompt">专家 System Prompt</label>
+            <textarea id="newExpertPrompt" placeholder="支持 {{to}} 目标语言变量" data-i18n-placeholder="opt.hint.systemPrompt"></textarea>
           </div>
-          <button id="addExpertBtn" class="btn btn-primary" type="button">添加自定义专家</button>
+          <button id="addExpertBtn" class="btn btn-primary" type="button" data-i18n="opt.btn.addExpert">添加自定义专家</button>
         </div>
       </section>
 
@@ -845,34 +846,34 @@
       <section class="section" id="sec-glossary" data-keywords="AI 术语库 Glossary CSV">
         <div class="card">
           <div class="card-head">
-            <h2>内置领域术语库</h2>
-            <p class="desc">仅对 AI 大模型服务生效，开启后将在翻译提示词中自动注入对应领域术语。</p>
+            <h2 data-i18n="opt.card.builtinGlossary">内置领域术语库</h2>
+            <p class="desc" data-i18n="opt.desc.builtinGlossary">仅对 AI 大模型服务生效，开启后将在翻译提示词中自动注入对应领域术语。</p>
           </div>
           <div id="builtinGlossaryList"></div>
         </div>
         <div class="card">
           <div class="card-head">
-            <h2>自定义术语库</h2>
+            <h2 data-i18n="opt.card.customGlossary">自定义术语库</h2>
           </div>
           <div id="customGlossaryList"></div>
           <div class="section-divider"></div>
           <div class="grid-2">
             <div class="field">
-              <label for="newGlossaryName">术语库名称</label>
-              <input type="text" id="newGlossaryName" placeholder="如 公司内部术语" />
+              <label for="newGlossaryName" data-i18n="opt.field.glossaryName">术语库名称</label>
+              <input type="text" id="newGlossaryName" placeholder="如 公司内部术语" data-i18n-placeholder="opt.ph.glossaryName" />
             </div>
             <div class="field">
-              <label for="newGlossaryMatches">生效域名</label>
-              <input type="text" id="newGlossaryMatches" placeholder="留空表示全局生效" />
+              <label for="newGlossaryMatches" data-i18n="opt.field.glossaryMatches">生效域名</label>
+              <input type="text" id="newGlossaryMatches" placeholder="留空表示全局生效" data-i18n-placeholder="opt.ph.glossaryMatches" />
             </div>
           </div>
           <div class="field">
-            <label for="newGlossaryCsv">词条内容</label>
-            <textarea id="newGlossaryCsv" placeholder="每行一条，格式为 原文,译文，支持 CSV"></textarea>
+            <label for="newGlossaryCsv" data-i18n="opt.field.glossaryCsv">词条内容</label>
+            <textarea id="newGlossaryCsv" placeholder="每行一条，格式为 原文,译文，支持 CSV" data-i18n-placeholder="opt.ph.glossaryCsv"></textarea>
           </div>
           <div class="actions">
-            <button id="addGlossaryBtn" class="btn btn-primary" type="button">保存术语库</button>
-            <button id="importGlossaryCsvBtn" class="btn" type="button">从 CSV 文件导入</button>
+            <button id="addGlossaryBtn" class="btn btn-primary" type="button" data-i18n="opt.btn.saveGlossary">保存术语库</button>
+            <button id="importGlossaryCsvBtn" class="btn" type="button" data-i18n="opt.btn.importGlossaryCsv">从 CSV 文件导入</button>
             <input type="file" id="glossaryCsvFile" accept=".csv,.txt" style="display:none;" />
           </div>
         </div>
@@ -882,19 +883,19 @@
       <section class="section" id="sec-aiRefined" data-keywords="AI 精翻 上下文 智能提取术语 高亮">
         <div class="card">
           <div class="card-head">
-            <h2>AI 精翻</h2>
-            <p class="desc">两阶段上下文感知翻译：先抽取文章主题、文风与专有名词表，再分发首屏翻译，并在译文中用虚线高亮术语以供悬停或双击查看原文。</p>
+            <h2 data-i18n="opt.card.aiRefined">AI 精翻</h2>
+            <p class="desc" data-i18n="opt.desc.aiRefined">两阶段上下文感知翻译：先抽取文章主题、文风与专有名词表，再分发首屏翻译，并在译文中用虚线高亮术语以供悬停或双击查看原文。</p>
           </div>
           <div class="row">
-            <div class="row-info"><label class="row-title" for="aiRefinedEnabled">开启两阶段上下文预分析</label></div>
+            <div class="row-info"><label class="row-title" for="aiRefinedEnabled" data-i18n="opt.field.aiRefinedEnabled">开启两阶段上下文预分析</label></div>
             <input type="checkbox" id="aiRefinedEnabled" />
           </div>
           <div class="row">
-            <div class="row-info"><label class="row-title" for="aiRefinedTerms">自动提取文章临时术语表并跨批次一致注入</label></div>
+            <div class="row-info"><label class="row-title" for="aiRefinedTerms" data-i18n="opt.field.aiRefinedTerms">自动提取文章临时术语表并跨批次一致注入</label></div>
             <input type="checkbox" id="aiRefinedTerms" />
           </div>
           <div class="row">
-            <div class="row-info"><label class="row-title" for="aiRefinedHighlights">在译文中标注并高亮展示提取出的术语</label></div>
+            <div class="row-info"><label class="row-title" for="aiRefinedHighlights" data-i18n="opt.field.aiRefinedHighlights">在译文中标注并高亮展示提取出的术语</label></div>
             <input type="checkbox" id="aiRefinedHighlights" />
           </div>
         </div>
@@ -904,103 +905,103 @@
       <section class="section" id="sec-rules" data-keywords="站点规则 翻译规则 白名单 黑名单 全文 正文区 主区域 语言策略 远程规则 订阅 JSON 校验">
         <div class="card">
           <div class="card-head">
-            <h2>域名与语言策略</h2>
-            <p class="desc">每行填写一个域名或网址通配模式，语种列表使用逗号分隔。</p>
+            <h2 data-i18n="opt.card.domainLangPolicy">域名与语言策略</h2>
+            <p class="desc" data-i18n="opt.desc.domainLangPolicy">每行填写一个域名或网址通配模式，语种列表使用逗号分隔。</p>
           </div>
           <div class="grid-2">
             <div class="field">
-              <label for="autoDomains">自动翻译白名单</label>
+              <label for="autoDomains" data-i18n="opt.field.autoDomains">自动翻译白名单</label>
               <textarea id="autoDomains" placeholder="arxiv.org&#10;*.wikipedia.org"></textarea>
             </div>
             <div class="field">
-              <label for="blockUrls">永不翻译黑名单</label>
+              <label for="blockUrls" data-i18n="opt.field.blockUrls">永不翻译黑名单</label>
               <textarea id="blockUrls" placeholder="bank.example.com"></textarea>
             </div>
             <div class="field">
-              <label for="dualDomains">始终双语对照网站</label>
-              <textarea id="dualDomains" placeholder="每行一个域名或网址"></textarea>
+              <label for="dualDomains" data-i18n="opt.field.dualDomains">始终双语对照网站</label>
+              <textarea id="dualDomains" placeholder="每行一个域名或网址" data-i18n-placeholder="opt.ph.domainPerLine"></textarea>
             </div>
             <div class="field">
-              <label for="onlyDomains">始终仅译文网站</label>
-              <textarea id="onlyDomains" placeholder="每行一个域名或网址"></textarea>
+              <label for="onlyDomains" data-i18n="opt.field.onlyDomains">始终仅译文网站</label>
+              <textarea id="onlyDomains" placeholder="每行一个域名或网址" data-i18n-placeholder="opt.ph.domainPerLine"></textarea>
             </div>
             <div class="field">
-              <label for="wholePageDomains">始终翻译全网页网站</label>
+              <label for="wholePageDomains" data-i18n="opt.field.wholePageDomains">始终翻译全网页网站</label>
               <textarea id="wholePageDomains" placeholder="reddit.com&#10;*.example.com"></textarea>
             </div>
             <div class="field">
-              <label for="mainAreaDomains">始终仅译正文区网站</label>
+              <label for="mainAreaDomains" data-i18n="opt.field.mainAreaDomains">始终仅译正文区网站</label>
               <textarea id="mainAreaDomains" placeholder="github.com&#10;en.wikipedia.org"></textarea>
             </div>
             <div class="field">
-              <label for="alwaysTranslateLangs">总是自动翻译的语种</label>
-              <input type="text" id="alwaysTranslateLangs" placeholder="逗号分隔，如 ja,ko" />
+              <label for="alwaysTranslateLangs" data-i18n="opt.field.alwaysLangs">总是自动翻译的语种</label>
+              <input type="text" id="alwaysTranslateLangs" placeholder="逗号分隔，如 ja,ko" data-i18n-placeholder="opt.ph.alwaysLangs" />
             </div>
             <div class="field">
-              <label for="neverTranslateLangs">从不自动翻译的语种</label>
-              <input type="text" id="neverTranslateLangs" placeholder="逗号分隔，如 zh-CN,en" />
+              <label for="neverTranslateLangs" data-i18n="opt.field.neverLangs">从不自动翻译的语种</label>
+              <input type="text" id="neverTranslateLangs" placeholder="逗号分隔，如 zh-CN,en" data-i18n-placeholder="opt.ph.neverLangs" />
             </div>
             <div class="field">
-              <label for="translationLanguagePairs">固定直译语种对</label>
-              <input type="text" id="translationLanguagePairs" placeholder="如 zh-CN->zh-TW" />
+              <label for="translationLanguagePairs" data-i18n="opt.field.langPairs">固定直译语种对</label>
+              <input type="text" id="translationLanguagePairs" placeholder="如 zh-CN->zh-TW" data-i18n-placeholder="opt.ph.langPairs" />
             </div>
           </div>
           <div class="grid-2">
             <div class="field">
-              <label for="modeByUrlJson">按网址指定显示模式</label>
+              <label for="modeByUrlJson" data-i18n="opt.field.modeByUrl">按网址指定显示模式</label>
               <textarea id="modeByUrlJson" class="mono" placeholder='{"*://arxiv.org/*":"dual"}'></textarea>
             </div>
             <div class="field">
-              <label for="modeByLangJson">按语种指定显示模式</label>
+              <label for="modeByLangJson" data-i18n="opt.field.modeByLang">按语种指定显示模式</label>
               <textarea id="modeByLangJson" class="mono" placeholder='{"ja":"dual"}'></textarea>
             </div>
           </div>
           <div class="field">
-            <label for="themePatternsJson">按网址指定译文主题</label>
+            <label for="themePatternsJson" data-i18n="opt.field.themeByUrl">按网址指定译文主题</label>
             <textarea id="themePatternsJson" class="mono" placeholder='{"*://github.com/*":"underline"}'></textarea>
           </div>
         </div>
 
         <div class="card">
           <div class="card-head">
-            <h2>远程规则订阅</h2>
-            <p class="desc">配置外部 JSON 规则订阅源并按间隔自动同步更新。</p>
+            <h2 data-i18n="opt.card.remoteRules">远程规则订阅</h2>
+            <p class="desc" data-i18n="opt.desc.remoteRules">配置外部 JSON 规则订阅源并按间隔自动同步更新。</p>
           </div>
           <div class="row">
-            <div class="row-info"><label class="row-title" for="remoteRulesEnabled">启用远程 JSON 规则订阅源</label></div>
+            <div class="row-info"><label class="row-title" for="remoteRulesEnabled" data-i18n="opt.field.remoteRulesEnabled">启用远程 JSON 规则订阅源</label></div>
             <input type="checkbox" id="remoteRulesEnabled" />
           </div>
           <div class="grid-2" style="margin-top:14px;">
             <div class="field">
-              <label for="remoteRulesUrl">远程规则地址</label>
+              <label for="remoteRulesUrl" data-i18n="opt.field.remoteRulesUrl">远程规则地址</label>
               <input type="text" id="remoteRulesUrl" placeholder="https://example.com/rules.json" />
             </div>
             <div class="field">
-              <label for="remoteRulesHours">自动同步间隔</label>
+              <label for="remoteRulesHours" data-i18n="opt.field.remoteRulesHours">自动同步间隔</label>
               <div class="input-affix">
                 <input type="number" id="remoteRulesHours" min="1" max="168" />
-                <span class="input-unit">小时</span>
+                <span class="input-unit" data-i18n="opt.unit.hours">小时</span>
               </div>
             </div>
           </div>
           <div class="actions">
-            <button id="refreshRemoteRulesBtn" class="btn" type="button">立即同步远程规则</button>
+            <button id="refreshRemoteRulesBtn" class="btn" type="button" data-i18n="opt.btn.refreshRemoteRules">立即同步远程规则</button>
             <span id="remoteRulesStatus" class="field-hint"></span>
           </div>
         </div>
 
         <div class="card">
           <div class="card-head">
-            <h2>站点 DOM 适配规则</h2>
+            <h2 data-i18n="opt.card.siteDomRules">站点 DOM 适配规则</h2>
             <p id="builtinRulesSummary" class="desc"></p>
           </div>
           <div class="field">
-            <label for="customSiteRules">自定义适配规则 JSON</label>
+            <label for="customSiteRules" data-i18n="opt.field.customSiteRules">自定义适配规则 JSON</label>
             <textarea id="customSiteRules" class="mono" placeholder='[{"id":"my-site","matches":["*://example.com/*"],"additionalExcludeSelectors":[".ads"]}]'></textarea>
-            <span class="field-hint">支持 additional* 追加语义、selectorMatches 与 likePreSelectors</span>
+            <span class="field-hint" data-i18n="opt.hint.customSiteRules">支持 additional* 追加语义、selectorMatches 与 likePreSelectors</span>
           </div>
           <div class="actions">
-            <button id="validateRulesBtn" class="btn btn-primary" type="button">校验并保存自定义规则</button>
+            <button id="validateRulesBtn" class="btn btn-primary" type="button" data-i18n="opt.btn.validateRules">校验并保存自定义规则</button>
             <span id="rulesValidationMsg" class="field-hint" role="status" aria-live="polite"></span>
           </div>
         </div>
@@ -1010,21 +1011,21 @@
       <section class="section" id="sec-shortcuts" data-keywords="快捷键 录制 悬停 圈选 输入框 遮罩 全页">
         <div class="card">
           <div class="card-head">
-            <h2>应用内快捷键</h2>
-            <p class="desc">点击右侧按键框后直接按下组合键即可录制，按 Backspace 清空，按 Esc 取消。</p>
+            <h2 data-i18n="opt.card.shortcuts">应用内快捷键</h2>
+            <p class="desc" data-i18n="opt.desc.shortcuts">点击右侧按键框后直接按下组合键即可录制，按 Backspace 清空，按 Esc 取消。</p>
           </div>
-          <div class="row"><div class="row-info"><label class="row-title" for="scTogglePage">切换翻译当前网页</label></div><input type="text" class="recorder" id="scTogglePage" readonly /></div>
-          <div class="row"><div class="row-info"><label class="row-title" for="scToggleMode">切换双语对照与仅译文</label></div><input type="text" class="recorder" id="scToggleMode" readonly /></div>
-          <div class="row"><div class="row-info"><label class="row-title" for="scToggleArea">切换全网页与仅正文区</label></div><input type="text" class="recorder" id="scToggleArea" readonly /></div>
-          <div class="row"><div class="row-info"><label class="row-title" for="scToggleMask">切换译文模糊遮罩</label></div><input type="text" class="recorder" id="scToggleMask" readonly /></div>
-          <div class="row"><div class="row-info"><label class="row-title" for="scImmediateEnd">立即全页并发翻译到底</label></div><input type="text" class="recorder" id="scImmediateEnd" readonly /></div>
-          <div class="row"><div class="row-info"><label class="row-title" for="scHoverDirect">开关无按键直接悬停翻译</label></div><input type="text" class="recorder" id="scHoverDirect" readonly /></div>
-          <div class="row"><div class="row-info"><label class="row-title" for="scScreenshot">触发圈选截图 OCR</label></div><input type="text" class="recorder" id="scScreenshot" readonly /></div>
-          <div class="row"><div class="row-info"><label class="row-title" for="scInputBox">翻译当前聚焦输入框</label></div><input type="text" class="recorder" id="scInputBox" readonly /></div>
-          <div class="row"><div class="row-info"><label class="row-title" for="scSearchBilingual">触发当前搜索页双语扩展</label></div><input type="text" class="recorder" id="scSearchBilingual" readonly /></div>
-          <div class="row"><div class="row-info"><label class="row-title" for="scSidePanel">打开翻译侧边栏</label></div><input type="text" class="recorder" id="scSidePanel" readonly /></div>
+          <div class="row"><div class="row-info"><label class="row-title" for="scTogglePage" data-i18n="opt.sc.togglePage">切换翻译当前网页</label></div><input type="text" class="recorder" id="scTogglePage" readonly /></div>
+          <div class="row"><div class="row-info"><label class="row-title" for="scToggleMode" data-i18n="opt.sc.toggleMode">切换双语对照与仅译文</label></div><input type="text" class="recorder" id="scToggleMode" readonly /></div>
+          <div class="row"><div class="row-info"><label class="row-title" for="scToggleArea" data-i18n="opt.sc.toggleArea">切换全网页与仅正文区</label></div><input type="text" class="recorder" id="scToggleArea" readonly /></div>
+          <div class="row"><div class="row-info"><label class="row-title" for="scToggleMask" data-i18n="opt.sc.toggleMask">切换译文模糊遮罩</label></div><input type="text" class="recorder" id="scToggleMask" readonly /></div>
+          <div class="row"><div class="row-info"><label class="row-title" for="scImmediateEnd" data-i18n="opt.sc.immediateEnd">立即全页并发翻译到底</label></div><input type="text" class="recorder" id="scImmediateEnd" readonly /></div>
+          <div class="row"><div class="row-info"><label class="row-title" for="scHoverDirect" data-i18n="opt.sc.hoverDirect">开关无按键直接悬停翻译</label></div><input type="text" class="recorder" id="scHoverDirect" readonly /></div>
+          <div class="row"><div class="row-info"><label class="row-title" for="scScreenshot" data-i18n="opt.sc.screenshot">触发圈选截图 OCR</label></div><input type="text" class="recorder" id="scScreenshot" readonly /></div>
+          <div class="row"><div class="row-info"><label class="row-title" for="scInputBox" data-i18n="opt.sc.inputBox">翻译当前聚焦输入框</label></div><input type="text" class="recorder" id="scInputBox" readonly /></div>
+          <div class="row"><div class="row-info"><label class="row-title" for="scSearchBilingual" data-i18n="opt.sc.searchBilingual">触发当前搜索页双语扩展</label></div><input type="text" class="recorder" id="scSearchBilingual" readonly /></div>
+          <div class="row"><div class="row-info"><label class="row-title" for="scSidePanel" data-i18n="opt.sc.sidePanel">打开翻译侧边栏</label></div><input type="text" class="recorder" id="scSidePanel" readonly /></div>
           <div class="actions">
-            <button id="openChromeShortcutsBtn" class="btn" type="button">打开浏览器全局快捷键设置</button>
+            <button id="openChromeShortcutsBtn" class="btn" type="button" data-i18n="opt.btn.chromeShortcuts">打开浏览器全局快捷键设置</button>
           </div>
         </div>
       </section>
@@ -1033,27 +1034,27 @@
       <section class="section" id="sec-importExport" data-keywords="导入 导出 备份 加密 AES 凭据">
         <div class="card">
           <div class="card-head">
-            <h2>配置备份与恢复</h2>
-            <p class="desc">默认导出剥离所有服务密钥；勾选包含服务凭据并填写口令时，将启用 PBKDF2 与 AES-256-GCM 本地加密。</p>
+            <h2 data-i18n="opt.card.backupRestore">配置备份与恢复</h2>
+            <p class="desc" data-i18n="opt.desc.backupRestore">默认导出剥离所有服务密钥；勾选包含服务凭据并填写口令时，将启用 PBKDF2 与 AES-256-GCM 本地加密。</p>
           </div>
           <div class="row">
-            <div class="row-info"><label class="row-title" for="exportIncludeTerms">导出时包含自定义术语库</label></div>
+            <div class="row-info"><label class="row-title" for="exportIncludeTerms" data-i18n="opt.field.exportTerms">导出时包含自定义术语库</label></div>
             <input type="checkbox" id="exportIncludeTerms" checked />
           </div>
           <div class="row">
             <div class="row-info">
-              <label class="row-title" for="exportIncludeSecrets">包含服务凭据</label>
-              <div class="row-sub">在备份文件中包含 API Key 与 Secret，建议同时设置口令加密</div>
+              <label class="row-title" for="exportIncludeSecrets" data-i18n="opt.field.exportSecrets">包含服务凭据</label>
+              <div class="row-sub" data-i18n="opt.sub.exportSecrets">在备份文件中包含 API Key 与 Secret，建议同时设置口令加密</div>
             </div>
             <input type="checkbox" id="exportIncludeSecrets" />
           </div>
           <div class="field" style="margin-top:16px;">
-            <label for="cryptoPass">加密与解密口令</label>
-            <input type="password" id="cryptoPass" placeholder="可选，用于加密导出或解密导入" />
+            <label for="cryptoPass" data-i18n="opt.field.cryptoPass">加密与解密口令</label>
+            <input type="password" id="cryptoPass" autocomplete="new-password" spellcheck="false" placeholder="可选，用于加密导出或解密导入" data-i18n-placeholder="opt.ph.cryptoPass" />
           </div>
           <div class="actions">
-            <button id="exportBtn" class="btn btn-primary" type="button">导出配置</button>
-            <button id="importBtn" class="btn" type="button">选择文件并导入</button>
+            <button id="exportBtn" class="btn btn-primary" type="button" data-i18n="opt.btn.exportConfig">导出配置</button>
+            <button id="importBtn" class="btn" type="button" data-i18n="opt.btn.importConfig">选择文件并导入</button>
             <input type="file" id="importFile" accept=".json" style="display:none;" />
           </div>
         </div>
@@ -1064,11 +1065,11 @@
         <div class="card">
           <div class="card-head">
             <h2>Open Translate v1.0.0</h2>
-            <p class="desc">原生 ES Module MV3 双语网页翻译扩展，支持原位无损节点替换、富文本行内标签保真、内置站点规则、多引擎与 ChatGPT OAuth 授权、AI 精翻高亮及本地隐私脱敏。</p>
+            <p class="desc" data-i18n="opt.desc.about">原生 ES Module MV3 双语网页翻译扩展，支持原位无损节点替换、富文本行内标签保真、内置站点规则、多引擎与 ChatGPT OAuth 授权、AI 精翻高亮及本地隐私脱敏。</p>
           </div>
-          <p id="cacheStats" class="field-hint" style="color:var(--text-secondary);margin-bottom:12px;">正在统计本地缓存…</p>
+          <p id="cacheStats" class="field-hint" style="color:var(--text-secondary);margin-bottom:12px;" data-i18n="opt.about.countingCache">正在统计本地缓存…</p>
           <div class="actions">
-            <button id="clearCacheBtn" class="btn btn-danger" type="button">清除全部本地翻译缓存</button>
+            <button id="clearCacheBtn" class="btn btn-danger" type="button" data-i18n="opt.btn.clearAllCache">清除全部本地翻译缓存</button>
           </div>
         </div>
       </section>
@@ -1077,35 +1078,35 @@
       <section class="section" id="sec-developer" data-keywords="开发者 隐私脱敏 PII CSS 并发闸门 调试 重置">
         <div class="card">
           <div class="card-head">
-            <h2>隐私防火墙与开发者选项</h2>
+            <h2 data-i18n="opt.card.privacyDev">隐私防火墙与开发者选项</h2>
           </div>
           <div class="row">
-            <div class="row-info"><label class="row-title" for="masterEnabled">扩展总开关</label></div>
+            <div class="row-info"><label class="row-title" for="masterEnabled" data-i18n="opt.field.masterEnabled">扩展总开关</label></div>
             <input type="checkbox" id="masterEnabled" />
           </div>
           <div class="row">
             <div class="row-info">
-              <label class="row-title" for="enablePiiMasking">本地隐私脱敏防火墙</label>
-              <div class="row-sub">发送云端翻译前在本地遮蔽邮箱、密钥、手机号、卡号、证件号与 IP，译后自动还原</div>
+              <label class="row-title" for="enablePiiMasking" data-i18n="opt.field.piiMasking">本地隐私脱敏防火墙</label>
+              <div class="row-sub" data-i18n="opt.sub.piiMasking">发送云端翻译前在本地遮蔽邮箱、密钥、手机号、卡号、证件号与 IP，译后自动还原</div>
             </div>
             <input type="checkbox" id="enablePiiMasking" />
           </div>
           <div class="row">
-            <div class="row-info"><label class="row-title" for="debugMode">开启调试日志</label></div>
+            <div class="row-info"><label class="row-title" for="debugMode" data-i18n="opt.field.debugMode">开启调试日志</label></div>
             <input type="checkbox" id="debugMode" />
           </div>
           <div class="section-divider"></div>
           <div class="field">
-            <label for="customGlobalCss">自定义全局译文 CSS</label>
+            <label for="customGlobalCss" data-i18n="opt.field.customGlobalCss">自定义全局译文 CSS</label>
             <textarea id="customGlobalCss" class="mono" placeholder=".bf-translate-wrapper { ... }"></textarea>
           </div>
           <div class="field">
-            <label>并发信号量闸门状态</label>
+            <label data-i18n="opt.field.permitGate">并发信号量闸门状态</label>
             <pre id="permitSnapshot" class="mono">[]</pre>
           </div>
           <div class="actions">
-            <button id="refreshPermitBtn" class="btn" type="button">刷新闸门状态</button>
-            <button id="resetAllBtn" class="btn btn-danger" type="button">恢复默认设置</button>
+            <button id="refreshPermitBtn" class="btn" type="button" data-i18n="opt.btn.refreshPermit">刷新闸门状态</button>
+            <button id="resetAllBtn" class="btn btn-danger" type="button" data-i18n="opt.btn.resetAll">恢复默认设置</button>
           </div>
         </div>
       </section>

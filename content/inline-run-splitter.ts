@@ -49,6 +49,7 @@ export interface MixedBlockOptions extends InlineLayoutOptions {
   stayOriginalSelectors?: readonly string[];
   excludeSelectorsRegexes?: RegexSpec;
   minTextCount?: number;
+  canTranslateText?: (plain: string) => boolean;
 }
 
 export interface CollectTextNodesOptions {
@@ -465,7 +466,7 @@ export function planMixedBlockInlineRuns(el: Element | null | undefined, opts: M
         .map((n) => (n.nodeType === 3 ? n.nodeValue : n.textContent) || "")
         .join("")
         .trim();
-      if (isTranslatableText(plain, minTextCount)) {
+      if (isTranslatableText(plain, minTextCount) && (!opts.canTranslateText || opts.canTranslateText(plain))) {
         runs.push(trimmed);
       }
     }
@@ -504,20 +505,27 @@ export function planMixedBlockInlineRuns(el: Element | null | undefined, opts: M
 }
 
 export function applyMixedBlockInlineRuns(el: Element, runs: readonly ChildNode[][]): HTMLElement[] {
-  if (!runs?.length) return [];
+  if (!runs?.length || !el?.isConnected) return [];
   const doc = el?.ownerDocument || document;
   if (!doc?.createElement || typeof el.insertBefore !== "function") return [];
 
   const created: HTMLElement[] = [];
   for (const nodes of runs) {
-    if (!nodes?.length || nodes[0]?.parentNode !== el) continue;
+    const attached = nodes?.filter((n) => n?.parentNode === el) || [];
+    if (!attached.length) continue;
     // Use <font> (matching official 1.35.4_0) so author CSS selectors like `div > span` / `li > span`
     // never accidentally style synthetic inline run wrappers.
     const runEl = doc.createElement("font");
     runEl.className = INLINE_RUN_CLASS;
-    el.insertBefore(runEl, nodes[0]);
-    for (const n of nodes) runEl.appendChild(n);
-    created.push(runEl);
+    el.insertBefore(runEl, attached[0]);
+    for (const n of attached) {
+      if (n.parentNode === el) runEl.appendChild(n);
+    }
+    if (runEl.childNodes.length > 0) {
+      created.push(runEl);
+    } else {
+      runEl.remove();
+    }
   }
   return created;
 }
