@@ -13,8 +13,8 @@
     "test:e2e": "npm run build && node tests/e2e_browser.mjs"
   },
   "devDependencies": {
-    "@types/chrome": "^0.1.38",
-    "esbuild": "^0.25.0",
-    "typescript": "^5.8.0"
+    "@types/chrome": "^0.3.10",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.1.2"
   }
 }
